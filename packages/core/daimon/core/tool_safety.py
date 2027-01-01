@@ -1120,17 +1120,20 @@ class ToolSafetyPolicy(BaseModel):
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 
 
+#: What a contained step may do with a company data server's tool.
+StepUse = Literal["read", "write", "unusable"]
+
+
 class CompanyServer(BaseModel):
     """A company data server that a workspace has a signed connection to, as it is declared."""
 
     model_config = ConfigDict(frozen=True)
 
-    #: What the workspace's agents call it.
-    names: frozenset[str]
     #: Its tools for everyone, maybe none.
     tools: frozenset[str]
-    #: The tools only a contained step may use, and what one may do with each.
-    steps: dict[str, Literal["read", "write", "unusable"]]
+    #: The tools only a contained step may use, and what one may do with each, whatever an agent
+    #: calls the server (`declared.step_use`).
+    steps: dict[str, StepUse]
 
 
 class DeclaredPolicy(ToolSafetyPolicy):

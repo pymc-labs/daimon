@@ -25,6 +25,8 @@ from daimon.core.tool_safety import (
     classify_tool,
     operator_denied_key,
 )
+from daimon.core.workflows.lanes import agent_of
+from daimon.core.workflows.signed_step import kept_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -37,7 +39,7 @@ from daimon.core.workflows.spec import (
     containment,
     held_tools,
 )
-from daimon.core.workflows.taint import Catalog, node_scopes, tainted_steps, waiver_of
+from daimon.core.workflows.taint import Catalog, node_scopes, step_tools, tainted_steps, waiver_of
 from pydantic import JsonValue
 
 Writes = Literal["refuse", "propose", "allow", "policy", "ask"]
@@ -146,12 +148,31 @@ def unset_rule(writes: StepWrites, tool: str) -> bool:
 def preapproved(node: AgentNode, tool: str) -> bool:
     """Whether publishing approved this tool for the step: listed, with its writes allowed. A
     step with no `tools` list approves only what its `writes` names, never by `*` or a word.
-    A contained step approves only a tool it holds (`held_tools`)."""
-    if containment(node) is not None and tool not in held_tools(node):
+    A contained step approves only a tool of a list that fits its profile."""
+    if containment(node) is not None and tool not in held_tools(node, (tool,)):
         return False
     if isinstance(node.tools, list):
         return tool in node.tools and write_rule(node.writes, tool) == "allow"
     return isinstance(node.writes, Mapping) and node.writes.get(tool) == "allow"
+
+
+def company_tools(
+    spec: Spec, node: object, catalog: Catalog | None
+) -> dict[str, Literal["read", "write"]]:
+    """The company data tools a contained step could use as it is published, each with its kind:
+    those it lists that its agent's company server declares for such steps in this workspace, less
+    what the operator, an admin (`declared_policy`), the agent's own rules (`step_tools`) or the
+    step's own `writes` keep from it. A write needs the yes of publishing. Once it runs, the
+    connections gate says it (`connected.tools_now`). Empty without a catalog, and for every other
+    node."""
+    if not isinstance(node, AgentNode):
+        return {}
+    known, held = step_tools(catalog, agent_of(spec, node)), dict[str, Literal["read", "write"]]()
+    for tool in kept_tools(node):
+        use = known.get(tool, "unusable")
+        if use == "read" or use == "write" and preapproved(node, tool):
+            held[tool] = use
+    return held
 
 
 def asks_now(node: AgentNode) -> bool:

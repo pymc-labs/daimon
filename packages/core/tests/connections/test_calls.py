@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import get_args
+from typing import Any, cast, get_args
 
 import httpx
 import pytest
@@ -33,9 +33,12 @@ from daimon.core.connections.calls import (
     ByAgent,
     CallDeps,
     CallReason,
+    Stop,
     Verdict,
     call,
     list_tools,
+    readable,
+    reads_let_through,
     recent,
     record,
     step_let_through,
@@ -66,6 +69,8 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import append_event, list_events
+from daimon.core.workflows.signed_step import kept_tools
+from daimon.core.workflows.spec import AgentNode
 from daimon.testing.connection_server import run_asks
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
@@ -205,7 +210,7 @@ class Scene:
 
     async def build(self, *, sign_in: store.SignIn = "none") -> None:
         async with self.sessions.begin() as session:
-            tenant = await make_tenant(session)
+            tenant = await make_tenant(session, workspace_id="g-1")
             adder = await make_account(session, tenant=tenant)
             colleague = await make_account(session, tenant=tenant)
             self.conn = await store.create_connection(
@@ -656,7 +661,11 @@ class Records:
 
     async def list_tools(self) -> list[dict[str, JsonValue]]:
         self.asked.append("its tools")
-        return [{"name": "finish"}, {"name": "pay"}]
+        return [
+            {"name": "read_item", "annotations": {"readOnlyHint": True}},
+            {"name": "finish"},
+            {"name": "pay"},
+        ]
 
     async def call_tool_result(
         self, name: str, arguments: Mapping[str, JsonValue]
@@ -714,6 +723,49 @@ async def test_only_a_running_steps_own_tool_may_end_it(scene: Scene) -> None:
     assert records.asked.count("finish") == 1 and "pay" not in records.asked
 
 
+@pytest.mark.parametrize("by", ["target", "name"])
+@pytest.mark.parametrize(
+    ("tool", "step"),
+    [
+        ("read_item", {"tools": ["docs/finish"]}),
+        ("read_item", {"writes": {"docs/finish": "allow", "docs/read_item": "refuse"}}),
+        ("finish", {"tools": ["docs/read_item"]}),
+    ],
+    ids=["unlisted", "refused", "an unlisted end"],
+)
+async def test_a_closed_step_has_no_tool_but_those_it_holds(
+    scene: Scene, tool: str, step: dict[str, object], by: str
+) -> None:
+    """Its server lists and declares them all. Whyever the step does not hold one, no call runs it,
+    nothing says that it would run, and the server is not asked for its list, nor is that kept."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact = await records.reach()
+    held = kept_tools(AgentNode.model_validate({
+        "kind": "agent", "instructions": "x", "contained": {"profile": "closed"},
+        "tools": ["docs/read_item", "docs/finish"], "writes": "allow",
+    } | step))  # fmt: skip
+    assert len(held) == 1
+
+    where = exact if by == "target" else "docs"
+    for rule in ("allow", "alone"):
+        caller = records.closed(*held, rule=rule)
+        for via in ("use_tool", "make_change"):
+            refused = await call(records.deps, caller, where, tool, {}, via=via)
+            assert refused == Refused("Docs has no tool with that name.")
+        for ask in (True, False):
+            let = await reads_let_through(records.deps, caller, exact, [tool], ask=ask)
+            assert let == frozenset()
+        assert isinstance(await readable(records.deps, caller, "docs", tool), Refused)
+    assert records.asked == []
+    async with scene.sessions() as session:
+        kept = await store.list_tools(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id
+        )
+    assert "read_item" not in [row.name for row in kept]
+
+
 @pytest.mark.parametrize(
     ("tool", "level", "rule", "runs"),
     [
@@ -748,22 +800,113 @@ async def test_an_admins_level_holds_for_a_running_steps_tool(
                 level=level,
             )  # fmt: skip
 
-    listed = [str(entry["name"]) for entry in await step_let_through(records.deps, step, exact)]
+    listed = [
+        str(entry["name"]) for entry in (await step_let_through(records.deps, step, exact))[0]
+    ]
     result = await call(records.deps, step, exact, tool, {}, via="use_tool")
 
     assert (tool in listed, isinstance(result, dict)) == (runs, runs), result
     assert records.asked == ([tool] if runs else [])
 
 
-async def test_a_contained_steps_call_of_an_ordinary_connection_only_reads(scene: Scene) -> None:
+@pytest.mark.parametrize("by", ["target", "name"])
+@pytest.mark.parametrize("taken", ["the tool", "the connection"])
+async def test_a_steps_call_is_decided_again_after_the_last_wait(
+    scene: Scene, taken: str, by: str
+) -> None:
+    """While its connection opened, an admin took the right away."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact, step = await records.reach(), records.closed("docs/read_item", "docs/finish")
+
+    async def take() -> None:
+        async with scene.sessions.begin() as session:
+            ids = {"tenant_id": scene.conn.tenant_id, "connection_id": scene.conn.id}
+            if taken == "the connection":
+                await store.set_paused(session, **ids, paused=True, by=None)
+                return
+            await review.note_listing(session, scene.conn, [{"name": "finish"}])
+            await store.set_level(session, **ids, name="finish", level="none")
+
+    where = exact if by == "target" else "docs"
+    found = await call(records.deps, step, where, "finish", {}, via="use_tool", sending=take)
+    assert isinstance(found, Refused) and records.asked == [], found
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_closed_step_has_nothing_on_an_ordinary_connection(
+    scene: Scene, platform: str
+) -> None:
+    """Whatever it lists, by the name it gives or at the connection itself. The server is never
+    asked, for its tools or for what it knows."""
     await scene.build()
     await scene.for_agent()
     exact = replace(await scene.reach(scene.adder), called="docs")
     step = Records(scene).closed("docs/search", "docs/delete")
-    assert isinstance(await call(scene.deps, step, exact, "search", {}, via="use_tool"), dict)
-    refused = await call(scene.deps, step, exact, "delete", {}, via="use_tool")
-    assert isinstance(refused, Refused)
-    assert scene.server.methods.count("tools/call") == 1
+    step = replace(step, turn=replace(step.turn, place=replace(step.turn.place, platform=platform)))
+    assert step.turn.where == ("closed" if platform == "discord" else "nowhere")
+    for tool in ("search", "delete"):
+        for where in ("docs", exact):
+            refused = await call(scene.deps, step, where, tool, {}, via="use_tool")
+            assert refused == Refused("Docs has no tool with that name.")
+        for ask in (True, False):
+            assert not await reads_let_through(scene.deps, step, exact, [tool], ask=ask)
+        assert isinstance(await readable(scene.deps, step, "docs", tool), Refused)
+    assert await list_tools(scene.deps, step, exact) == []
+    assert await step_let_through(scene.deps, step, exact) == (
+        [], Refused("Docs has no tool with that name.")
+    )  # fmt: skip
+    assert await read_knowledge(scene.deps, step, "docs", "docs://faq") == Refused(
+        "Docs has only tools."
+    )
+    assert scene.server.methods == []
+
+
+async def test_a_closed_steps_list_has_the_levels_its_calls_have(scene: Scene) -> None:
+    """A read no admin set, and not one that an admin made ask."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact, step = await records.reach(), records.closed("docs/read_item")
+
+    async def levels() -> object:
+        found = await list_tools(records.deps, step, exact)
+        assert isinstance(found, list)
+        return [(tool.name, tool.level) for tool in found]
+
+    assert await levels() == [("read_item", "full")]
+    async with scene.sessions.begin() as session:
+        await review.note_listing(session, scene.conn, [{"name": "read_item"}])
+        await store.set_level(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
+            name="read_item", level="ask",
+        )  # fmt: skip
+    assert await levels() == []
+
+
+async def test_why_a_step_lacks_a_tool_is_first_what_may_pass(scene: Scene) -> None:
+    """One that is no step's is refused for good, and the others' rules could not be read now."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact, step = await records.reach(), records.closed("docs/pay", "docs/read_item")
+
+    async def busy(*_: object) -> Rule:
+        raise Stop("rule_denied", "Not now.", again=True)
+
+    found = await step_let_through(records.deps, replace(step, verdict=busy), exact)
+    assert found == ([], Refused("Not now.", again=True))
+
+    def unread() -> AsyncSession:
+        raise OSError
+
+    upstream = replace(records.deps.upstream, sessions=cast(Any, unread))
+    tools, why = await step_let_through(replace(records.deps, upstream=upstream), step, exact)
+    assert (tools, why is not None and why.again) == ([], True), "nor what the agent may use"
+    found = await step_let_through(records.deps, step, exact)
+    assert [tool["name"] for tool in found[0]] == ["read_item"]
+    assert found[1] == Refused("Docs has no tool with that name.")
 
 
 async def test_an_exact_call_keeps_its_signed_server(scene: Scene) -> None:
@@ -788,7 +931,7 @@ async def test_a_steps_list_hides_what_a_rule_stops(scene: Scene) -> None:
         return "deny" if tool.name == "read_item" else "alone"
 
     async def names(who: ByAgent) -> list[object]:
-        return [tool["name"] for tool in await step_let_through(records.deps, who, exact)]
+        return [tool["name"] for tool in (await step_let_through(records.deps, who, exact))[0]]
 
     assert await names(step) == ["read_item", "finish"]
     assert await names(replace(step, verdict=rule)) == ["finish"]

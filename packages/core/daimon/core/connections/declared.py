@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 import uuid
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import product
 from typing import Final, Literal
@@ -39,10 +39,11 @@ from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
-from daimon.core.stores.tenants import tenant_by_workspace
+from daimon.core.stores.tenants import get_tenant, tenant_by_workspace
 from daimon.core.tool_safety import (
     CompanyServer,
     DeclaredPolicy,
+    StepUse,
     ToolSafetyPolicy,
     operator_denied_key,
 )
@@ -72,6 +73,16 @@ def servers(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
 def server_of(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdentityServer | None:
     """The declaration behind a signed connection; None where the settings have none."""
     return next((s for s in servers(identity) if s.name == conn.signed_server), None)
+
+
+def serving(
+    identity: McpIdentitySettings, conn: ConnectionRow, workspace: str
+) -> SignedIdentityServer | None:
+    """The declaration behind a signed connection while it names this `platform:id` workspace; a row
+    outlives that until the next `refresh`."""
+    server = server_of(identity, conn)
+    here = server is not None and not conn.withdrawn and workspace in (server.workspaces or ())
+    return server if here else None
 
 
 def _door_of(identity: McpIdentitySettings, conn: ConnectionRow) -> DoorServer | None:
@@ -185,12 +196,12 @@ def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: st
 
 
 def step_listing(
-    identity: McpIdentitySettings, conn: ConnectionRow, names: Collection[str]
+    identity: McpIdentitySettings, conn: ConnectionRow, workspace: str, names: Collection[str]
 ) -> tuple[Listed, ...]:
     """A contained step's tools `names` of this connection, as its declaration has them: the
     reviewed words and arguments, never the server's own listing. None for any other tool."""
-    server = _door_of(identity, conn)
-    if server is None:
+    server = serving(identity, conn, workspace)
+    if not isinstance(server, DoorServer):
         return ()
     return tuple(
         {
@@ -225,21 +236,36 @@ async def declared_policy(
     names = {door.name: {door.name} for door in doors}
     if doors:
         conns = await store.list_connections(session, tenant_id=tenant_id)
+        tenant = await get_tenant(session, tenant_id)
+        workspace = "" if tenant is None else f"{tenant.platform}:{tenant.external_id}"
         signed = {conn.id: names.get(conn.signed_server or "") for conn in conns}
-        called = {conn.id: {conn.key} for conn in conns}
-        for move in await connection_moves.list_moves(session, tenant_id=tenant_id):
+        called = {conn.id: {conn.key, conn.signed_server or conn.key} for conn in conns}
+        moves = await connection_moves.list_moves(session, tenant_id=tenant_id)
+        for move in moves:
             conn_id = move.connection_id
-            if conn_id is None or conn_id not in called or move.undone_at is not None:
+            if conn_id is None or conn_id not in called:
                 continue
             called[conn_id].add(move.name)
-            if (known := signed[conn_id]) is not None:
+            if move.undone_at is None and (known := signed[conn_id]) is not None:
                 known.add(move.name)
         for conn in conns:
-            own = None if conn.withdrawn else _door_of(settings.mcp_identity, conn)
-            if own is not None:
-                rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-                levels: dict[str, Level | None] = {row.name: row.level for row in rows}
-                company[own.name] = _company(policy, own, called[conn.id], levels)
+            if (own := _door_of(settings.mcp_identity, conn)) is None:
+                continue
+            if serving(settings.mcp_identity, conn, workspace) is None:
+                # Still a company server, which offers nothing here.
+                company[own.name] = CompanyServer(tools=frozenset(), steps={})
+                continue
+            rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+            levels: dict[str, Level | None] = {row.name: row.level for row in rows}
+            company[own.name] = CompanyServer(
+                tools=frozenset(dict(own.door.tools)),
+                steps={
+                    name: step_use(policy, called[conn.id], name, tool.kind)
+                    if step_may_use(levels.get(name))
+                    else "unusable"
+                    for name, tool in own.door.step_tools.items()
+                },
+            )
     for server in doors:
         for (tool, kind), name in product(server.door.tools, sorted(names[server.name])):
             both, key = (server.name, name), f"{name}/{tool}"
@@ -266,29 +292,16 @@ async def declared_policy(
     )
 
 
-def _company(
-    policy: ToolSafetyPolicy,
-    server: DoorServer,
-    names: set[str],
-    levels: Mapping[str, Level | None],
-) -> CompanyServer:
-    """The server as its declaration has it, less what the operator, under its own name or any of
-    `names`, or an admin's level keeps from a contained step."""
-    named = {server.name, *names}
-
-    def use(tool: str, kind: Literal["read", "write"]) -> Literal["read", "write", "unusable"]:
-        # A read that the operator has asked about: nobody is there to say yes.
-        asks = kind == "read" and any(
-            policy.effects.get(f"{n}/{tool}", policy.effects.get(n)) == "write" for n in named
-        )
-        denied = any(operator_denied_key(policy, server_name=n, tool_name=tool) for n in named)
-        return "unusable" if asks or denied or not step_may_use(levels.get(tool)) else kind
-
-    return CompanyServer(
-        names=frozenset(names),
-        tools=frozenset(dict(server.door.tools)),
-        steps={name: use(name, tool.kind) for name, tool in server.door.step_tools.items()},
+def step_use(policy: ToolSafetyPolicy, names: Collection[str], tool: str, use: StepUse) -> StepUse:
+    """What the operator, under any of the server's `names`, leaves a contained step of `use`. A
+    call is judged by its declared name and by every name the connection has or had
+    (`agent_safety.step_verdict`)."""
+    # A read that the operator has asked about: nobody is there to say yes.
+    asks = use == "read" and any(
+        policy.effects.get(f"{n}/{tool}", policy.effects.get(n)) == "write" for n in names
     )
+    denied = any(operator_denied_key(policy, server_name=n, tool_name=tool) for n in names)
+    return "unusable" if asks or denied else use
 
 
 def _plain(name: str) -> str:
@@ -425,5 +438,6 @@ __all__ = [
     "servers",
     "shown",
     "step_listing",
+    "step_use",
     "within",
 ]

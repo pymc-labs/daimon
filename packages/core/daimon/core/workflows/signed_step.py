@@ -14,31 +14,41 @@ TEST_REFUSED: Final = "A test run can't use this step: its server records what t
 
 
 def signed_tools(node: object) -> frozenset[str]:
-    """The company data tools a contained step holds; empty for every other node."""
-    held = held_tools(node) if isinstance(node, AgentNode) else frozenset[str]()
-    return frozenset(tool for tool in held if not own_tool(tool))
+    """The company data tools a contained step lists, so whether it is such a step; empty for every
+    other node. What it may use of them is for publishing (`unattended.company_tools`) and, as it
+    runs, for the connections gate (`connected.tools_now`) to say."""
+    if not isinstance(node, AgentNode) or not isinstance(node.tools, list):
+        return frozenset()
+    return frozenset(tool for tool in held_tools(node, node.tools) if not own_tool(tool))
+
+
+def kept_tools(node: object) -> frozenset[str]:
+    """Those of them that its own `writes` do not refuse: all that it asks the gate for."""
+    writes = node.writes if isinstance(node, AgentNode) else None
+    rules = writes if isinstance(writes, dict) else {}
+    return frozenset(tool for tool in signed_tools(node) if rules.get(tool) != "refuse")
 
 
 def signed_names(node: object) -> frozenset[str]:
-    """Their names, as Daimon's own server lists them to the step."""
+    """Their names, for what is kept of a call: a listed name is the author's word, no content."""
     return frozenset(tool.partition("/")[2] for tool in signed_tools(node))
 
 
 def tools_problem(
     tools: Collection[str],
     known: Mapping[str, Literal["read", "write", "unusable"]],
-    approved: Collection[str],
+    held: Collection[str],
 ) -> str | None:
     """Why a contained step may not hold these company data tools, by code. `known` are all its
-    servers declare for such steps (`taint.step_tools`), `approved` those of `tools` whose writes
-    publishing approved (`unattended.preapproved`)."""
+    servers declare for such steps (`taint.step_tools`), `held` those it may use of `tools`
+    (`unattended.company_tools`)."""
     kinds = {known.get(tool, "unusable") for tool in tools}
     if "unusable" in kinds:
         return "contained_tool"
     if len({tool.partition("/")[0] for tool in tools}) != 1:
         return "contained_server"
-    # Only a write ends a step: a read passes no write approval.
-    return None if any(known[tool] == "write" for tool in approved) else "contained_end"
+    # Only a write ends a step.
+    return None if any(known[tool] == "write" for tool in held) else "contained_end"
 
 
 def item_id(item: object) -> str | None:

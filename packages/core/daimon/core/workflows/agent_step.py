@@ -33,6 +33,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import Refused
 from daimon.core.connections.turn_line import connections_line
 from daimon.core.content_free_logs import marked
 from daimon.core.defaults.loader import split_frontmatter
@@ -96,6 +97,7 @@ from daimon.core.workflows.action_step import (
 )
 from daimon.core.workflows.brief import (
     NUDGE,
+    CompanyTools,
     contained_nudge,
     render_brief,
     step_inputs,
@@ -107,6 +109,7 @@ from daimon.core.workflows.connected import (
     BehindOf,
     behind_of,
     connection_address,
+    tools_now,
     turn_of_run,
 )
 from daimon.core.workflows.expressions import ExpressionError
@@ -131,7 +134,7 @@ from daimon.core.workflows.runs import (
     running_agent_work,
 )
 from daimon.core.workflows.signed_step import ITEM_REFUSED as SIGNED_ITEM_REFUSED
-from daimon.core.workflows.signed_step import TEST_REFUSED, item_id, signed_tools
+from daimon.core.workflows.signed_step import TEST_REFUSED, item_id, kept_tools, signed_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -229,12 +232,13 @@ def _contained_refusal(work: StepWork, node: AgentNode) -> str | None:
     A declared step passes the checks publish makes, so a draft's test run holds no more
     than a published one. A step stored before `contained` is held only to what it was
     then: its tools and built-ins are set here (`tools_of`), and a lookup one's item. One
-    that lists the marker tools of two old shapes fits neither."""
+    that lists the marker tools of two old shapes fits neither. What a company server's step may
+    use, the gate says next (`AgentStepExecutor._company`)."""
     old = legacy_step(node)
     if old is None:
         if node.contained is None:
             return None
-        if contained_step_problems(work.spec, work.step.node_id, work.catalog):
+        if contained_step_problems(work.spec, work.step.node_id):
             return CONTAINED_REFUSED
         if signed_tools(node):
             if work.run.mode != "live":
@@ -499,14 +503,17 @@ def step_policy(
     return policy.model_copy(update={"unattended_writes": allowed})
 
 
-def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
+def tools_of(
+    node: AgentNode, other: OtherTools = "refuse", company: Collection[str] = ()
+) -> StepTools:
     """What the step's agent sees. One that may ask for other tools (`other`) sees all of its
-    agent's, so it can name them; `step_decider` lets through only the approved ones."""
+    agent's, so it can name them; `step_decider` lets through only the approved ones. `company` are
+    a contained step's tools of its company server."""
     node = as_declared(node)
     if node.contained is not None:
         # What it lists and nothing more: not even the step tools, so it ends only with
         # its ending tool. One whose list does not fit its profile holds no built-in either.
-        kept = held_tools(node)
+        kept = held_tools(node, company)
         return StepTools(
             PROFILE_BUILTINS[node.contained.profile] if kept else frozenset(),
             frozenset(ServerTool(*key.split("/", 1)) for key in kept),
@@ -529,10 +536,12 @@ def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
     )
 
 
-def step_session_tools(stored: AgentNode, other: OtherTools = "refuse") -> StepTools:
+def step_session_tools(
+    stored: AgentNode, other: OtherTools = "refuse", company: Collection[str] = ()
+) -> StepTools:
     """`tools_of` for a step's session; `stored` is the step as stored. A declared `lookup`
     step adds nothing of its agent's (`StepTools.bare`); one stored before `contained` does."""
-    return replace(tools_of(stored, other), bare=is_declared_lookup(stored))
+    return replace(tools_of(stored, other, company), bare=is_declared_lookup(stored))
 
 
 def _loadable(node: AgentNode, names: Iterable[str]) -> list[str]:
@@ -695,7 +704,7 @@ def step_decider(
     node = as_declared(node)
     contained = node.contained is not None
     # A company data tool is never called by its own server's name.
-    held = held_tools(node) - signed_tools(node)
+    held = held_tools(node)
     web = tools_of(node).builtins if contained else frozenset[str]()
     # Daimon's memory tools stand for the built-ins a Claude step reads its memory with.
     memory = not MEMORY_BUILTINS.isdisjoint(tools_of(node).builtins)
@@ -1071,7 +1080,8 @@ class StepLimits:
     work: StepWork
     policy: ToolSafetyPolicy
     tools: StepTools
-    #: The calls a person said yes to, by `server/tool`: at publish, or one by one.
+    #: The calls a person said yes to, by `server/tool`: at publish, or one by one. Of a company
+    #: server's tools for contained steps only a change needs one (`agent_safety.step_verdict`).
     approved: frozenset[str] = frozenset()
 
 
@@ -1089,9 +1099,12 @@ async def running_step_limits(
         found = await running_agent_work(
             s, settings, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
         )
-    if found is None:
-        return None
-    work = found[0]
+    return None if found is None else await limits_of(sm, settings, found[0])
+
+
+async def limits_of(sm: Sessions, settings: Settings, work: StepWork) -> StepLimits:
+    """The limits every call of this agent step is held to. Of a company server's tools they say
+    what the step lists: the connections gate has the rest."""
     node = work.node
     assert isinstance(node, AgentNode)
     scopes = await step_scopes(sm, settings, work, node)
@@ -1100,7 +1113,7 @@ async def running_step_limits(
         said = (await waits.yeses(s, work.step.id)).tools
     approved = said | {tool for tool in named_tools(node) if preapproved(node, tool)}
     policy = step_policy(settings.tool_safety, node.writes, scopes, test=test, more=said)
-    tools = tools_of(node, other_tools_of(work.spec, node))
+    tools = tools_of(node, other_tools_of(work.spec, node), kept_tools(node))
     return StepLimits(work, policy, tools, frozenset() if test else approved)
 
 
@@ -1132,7 +1145,8 @@ async def running_step_tools(
 ) -> StepTools | None:
     """`tools_of` the agent step running in the lane of `execution_id` (`running_agent_node`),
     as its session got them, for Daimon's server to list what that session enables; None when
-    none runs. A failed read raises: the listing fails rather than guess."""
+    none runs. A failed read raises: the listing fails rather than guess. A company server's tools
+    are not in it: they are listed apart, by its declaration."""
     async with sm() as s:
         found = await running_agent_node(
             s, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
@@ -1267,8 +1281,9 @@ class AgentStepExecutor:
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     async def _connected(self, work: StepWork, node: AgentNode) -> str:
-        """The line naming the connections the step can use that its tools reach."""
-        if self.targets is None:
+        """The line naming the connections the step can use that its tools reach. A contained step
+        on a company server has that server's own tools, never `use_tool`."""
+        if self.targets is None or signed_tools(node):
             return ""
         agent_id = (await self.targets(work))[0]
         async with self.sm() as s:
@@ -1276,6 +1291,30 @@ class AgentStepExecutor:
         listed = tools_of(node, other_tools_of(work.spec, node)).tool_allowlist
         only = None if listed is None else {tool.server for tool in listed}
         return await connections_line(self.sm, self.settings, turn, only=only)
+
+    async def _company(
+        self, work: StepWork, node: AgentNode, agent_id: str
+    ) -> CompanyTools | engine.Failed:
+        """What a contained step may use of its company server now, as the connections gate says it
+        for the agent that admission gave: asked once for each start, and for no other step. What
+        may pass by itself is retried."""
+        if not signed_tools(node):
+            return {}
+        found: CompanyTools | Refused = Refused("This process reaches no connections.")
+        if self.connections is not None:
+            limits = await limits_of(self.sm, self.settings, work)
+            found = await tools_now(
+                self.connections, work, agent_id, limits.policy, limits.approved
+            )
+        if not isinstance(found, Refused):
+            return found
+        if found.again:
+            return engine.Failed(
+                "retryable", mail_step_storage.TOOLS_UNREAD, mail_step_storage.TOOLS_UNREAD_REASON
+            )
+        return engine.Failed(
+            "fatal", mail_step_storage.TOOLS_GONE, mail_step_storage.TOOLS_GONE_REASON
+        )
 
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
         if is_content_free(work.node):
@@ -1312,13 +1351,6 @@ class AgentStepExecutor:
             return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
         if refusal := _contained_refusal(work, stored):
             return engine.Failed("fatal", refusal)
-        # After the refusal above: terms are never issued for tools the profile does not allow.
-        terms = for_step(
-            stored,
-            run_id=work.run.id,
-            step_id=work.step.id,
-            execution_id=lane_grant(work.run.id, lane),
-        )
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
@@ -1334,6 +1366,17 @@ class AgentStepExecutor:
         native = place.admitted.native if place.admitted is not None else None
         if refusal := lookup_provider_refusal(stored, provider=native):
             return engine.Failed("gate", refusal.message, refusal.reason)
+        # After every refusal: terms are never issued for tools the profile does not allow.
+        company = await self._company(work, stored, place.agent_id)
+        if isinstance(company, engine.Failed):
+            return company
+        terms = for_step(
+            stored,
+            company,
+            run_id=work.run.id,
+            step_id=work.step.id,
+            execution_id=lane_grant(work.run.id, lane),
+        )
         # As stored: a step from before `contained` loads only what it could then.
         skills = await self._skills(work, stored)
         if isinstance(skills, engine.Failed):
@@ -1350,6 +1393,7 @@ class AgentStepExecutor:
             untrusted_source=work.run.trigger_kind if work.run.untrusted_inputs else None,
             place=place,
             skills=skills,
+            company=company,
         )
         brief = await self._connected(work, node) + brief
         resume = attempt.session_id is not None
@@ -1409,7 +1453,7 @@ class AgentStepExecutor:
             self.connections,
         )
         step = StepTurn(
-            tools=step_session_tools(stored, other_tools_of(work.spec, node)),
+            tools=step_session_tools(stored, other_tools_of(work.spec, node), company),
             decide=decide,
             workflow_run_id=work.run.id,
             workflow_step_id=work.step.id,

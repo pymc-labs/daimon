@@ -117,8 +117,7 @@ class Catalog(BaseModel):
     #: Each agent's own model, by key; an agent absent here has the deployment's default.
     models: dict[str, str] = Field(default_factory=dict[str, str])
     #: Each agent's company data servers that it may use now, by its name for them, and what a
-    #: contained step may do with the tools each keeps for one. An agent absent here comes from a
-    #: saved version, which keeps no connection.
+    #: contained step may do with the tools each keeps for one. A saved version has none.
     company: dict[str, dict[str, StepTools]] = Field(
         default_factory=dict[str, dict[str, StepTools]]
     )
@@ -263,16 +262,21 @@ def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write",
 
 def step_tools(catalog: Catalog | None, agent: str | None) -> StepTools:
     """The same of the tools kept for contained steps by the company data servers of this agent,
-    the default one for None. Of an agent from a saved version, those of the workspace's own signed
-    connections by their names: the call itself finds the connection."""
+    the default one for None, less what the agent's own rules keep from a step that nobody
+    watches. A saved version keeps no connection, so its catalog says nothing of them: a step that
+    starts asks the gate (`connected.tools_now`)."""
     if catalog is None:
         return {}
-    servers = catalog.company.get(agent or catalog.default_agent or "")
-    if servers is None:
-        policy = catalog.policy
-        known = policy.company.values() if isinstance(policy, DeclaredPolicy) else ()
-        servers = {name: server.steps for server in known for name in server.names}
-    return {f"{name}/{tool}": use for name, steps in servers.items() for tool, use in steps.items()}
+    key = agent or catalog.default_agent or ""
+    servers = catalog.company.get(key, {})
+    found: StepTools = {
+        f"{name}/{tool}": use for name, steps in servers.items() for tool, use in steps.items()
+    }
+    for tool, rule in catalog.rules.get(key, {}).items():
+        # One that asks leaves a change to publishing, and a read to nobody.
+        if tool in found and (rule == "deny" or found[tool] == "read"):
+            found[tool] = "unusable"
+    return found
 
 
 def reads_company_data(node: AnyNode, catalog: Catalog | None) -> bool:

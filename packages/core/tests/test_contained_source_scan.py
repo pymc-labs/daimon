@@ -81,6 +81,7 @@ _READERS = {
     ("core/connections/named_context.py", "__call__"): "`turn.run._connections` skips it",
     ("core/connections/turn_line.py", "app_reads_company_data"): "a person's coding tool",
     ("core/workflows/connected.py", "behind"): "a workflow step",
+    ("core/workflows/connected.py", "step_server"): "a workflow step",
 }
 
 
@@ -598,7 +599,7 @@ _CALL_STEPS: dict[tuple[str, str], dict[str, str]] = {
     },
     ("core/connections/calls.py", "call"): {
         "_listed": "what the server lists now", "_ready": "reads_let_through",
-        "_same_target": "reads_let_through", "_step_listing": _NEVER,
+        "_same_target": "reads_let_through", "_steps_own": _NEVER,
         "open_upstream": _LATE, "sending": _LATE, "call_tool_result": _LATE,
     },
     # Inside a memory tool: `_own_opens`. `test_contained_own_tools.py` calls every tool.

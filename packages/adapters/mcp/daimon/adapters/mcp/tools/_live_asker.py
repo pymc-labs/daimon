@@ -25,7 +25,7 @@ from daimon.adapters.mcp.tools._call_place import placed_turn
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.agent_chat_turns import conversation_of_scope
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal
-from daimon.core.connections.agent_safety import inner_verdict
+from daimon.core.connections.agent_safety import inner_verdict, step_verdict
 from daimon.core.connections.agent_use import AgentTurn, owner_turn, turn_of
 from daimon.core.connections.calls import ByAgent, CallDeps, Verdict
 from daimon.core.connections.decide import Rule
@@ -250,8 +250,12 @@ def caller_of(
     said: Callable[[ToolVerdict], None] | None = None,
 ) -> ByAgent:
     """Who uses a connection in the agent's running turn, under the rules of its step, if it runs
-    one: the same for a list and for the call. `said` is `inner_verdict`'s."""
+    one: the same for a list and for the call. `said` is `inner_verdict`'s; a contained step has a
+    verdict of its own (`step_verdict`), which ends the call where a rule cannot be read."""
     step = asking.step
+    if step is not None and asking.turn.step == "closed":
+        mine = step_verdict(deps.upstream.sessions, step.policy, asking.turn, step.approved)
+        return ByAgent(asking.turn, mine)
     verdict = inner_verdict(
         deps.upstream.sessions, policy if step is None else step.policy, asking.turn, said=said
     )

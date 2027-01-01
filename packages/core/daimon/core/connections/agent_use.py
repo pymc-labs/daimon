@@ -581,6 +581,12 @@ class AgentUse:
         return Refused(f"{WAITING.format(names=found.handle)} {self.how}")
 
     @property
+    def unread(self) -> bool:
+        """Whether what the room or the person's Spaces open could not be read, so that a
+        connection which is not here may be here later."""
+        return self.room.kind == "unreadable" or self.spaces_unread
+
+    @property
     def missing(self) -> str:
         """The answer to a name that opens nothing here: the same for a connection hidden here and
         for one that does not exist."""
@@ -715,7 +721,7 @@ async def agent_use(
         return await _read(sessions, settings, turn, now)
     except Exception:  # named boundary: what can't be read is never used
         log.warning("connection.agent_use_read_failed", exc_info=True)
-        return Refused(UNCHECKED)
+        return Refused(UNCHECKED, again=True)
 
 
 async def _read(

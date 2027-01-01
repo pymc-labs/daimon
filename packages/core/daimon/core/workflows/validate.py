@@ -55,7 +55,7 @@ from daimon.core.workflows.graph import (
 )
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.people import names_person
-from daimon.core.workflows.signed_step import tools_problem
+from daimon.core.workflows.signed_step import signed_tools, tools_problem
 from daimon.core.workflows.spec import (
     MACHINE_TRIGGERS,
     MAX_AGENT_TIMEOUT,
@@ -110,7 +110,13 @@ from daimon.core.workflows.taint import (
     waiver_of,
 )
 from daimon.core.workflows.tool_declarations import CONTAINED_TOOLS, own_tool, tools_fit
-from daimon.core.workflows.unattended import bound_by, other_tools_of, preapproved, unset_rule
+from daimon.core.workflows.unattended import (
+    bound_by,
+    company_tools,
+    other_tools_of,
+    preapproved,
+    unset_rule,
+)
 from pydantic import BaseModel, JsonValue, ValidationError
 
 DEFAULT_RUN_BUDGET_USD: Final = 5.0
@@ -1159,8 +1165,10 @@ def _check_data_tools(
             continue
         agent = agent_of(spec, node) or ""
         known = data_tools(catalog)
+        held: Collection[str] = ()
         if isinstance(node, AgentNode) and node.contained is not None:
             known = {**known, **step_tools(catalog, agent)}
+            held = company_tools(spec, node, catalog)
         scoped = {s.tool for s in node.writes_to or []}
         for tool in named_tools(node):
             if (use := known.get(tool)) is None:
@@ -1176,6 +1184,8 @@ def _check_data_tools(
                 problem = f"{label} uses company data, which workflows can't use in this chat app"
             elif isinstance(node, AgentNode) and not isinstance(node.tools, list):
                 problem = f"{label} uses company data, so list each tool this step may use"
+            elif tool in held:
+                continue
             elif use == "unusable":
                 problem = f"A workflow can't use {label}: it needs a person or is turned off here"
             elif use == "write" and isinstance(node, ActionNode):
@@ -1194,7 +1204,8 @@ def contained_step_problems(spec: Spec, node_id: str, catalog: Catalog | None = 
 
     Publish reports these and a tool server's admission checks them again as the step runs
     (the engine itself checks the tools), so a step that holds more than its profile allows
-    reaches nothing."""
+    reaches nothing. Without `catalog`, as when a step starts, a company server's tools are held to
+    the list's shape alone."""
     outer = spec.nodes.get(node_id)
     node = outer.do if isinstance(outer, ForEachNode) else outer
     if not isinstance(node, AgentNode) or (step := as_declared(node)).contained is None:
@@ -1204,14 +1215,11 @@ def contained_step_problems(spec: Spec, node_id: str, catalog: Catalog | None = 
     if not isinstance(outer, ForEachNode):
         problems.append("contained_item")
     tools = step.tools if isinstance(step.tools, list) else []
-    if profile == "closed" and tools and not any(own_tool(tool) for tool in tools):
-        # What its server says of each. With no catalog read nobody can say.
-        approved = [tool for tool in tools if preapproved(step, tool)]
-        found = (
-            tools_problem(tools, step_tools(catalog, agent_of(spec, step)), approved)
-            if catalog is not None
-            else "contained_unread"
-        )
+    signed = profile == "closed" and tools and not any(own_tool(tool) for tool in tools)
+    if signed and catalog is not None:
+        # What its server says of each.
+        held = company_tools(spec, step, catalog)
+        found = tools_problem(tools, step_tools(catalog, agent_of(spec, step)), held)
         problems += [found] if found else []
     elif not tools_fit(profile, tools):
         problems.append("contained_tool")
@@ -1272,7 +1280,10 @@ def _check_contained(
                 node_id,
             )
         return
-    for code in contained_step_problems(spec, node_id, catalog):
+    codes = contained_step_problems(spec, node_id, catalog)
+    if catalog is None and signed_tools(node):
+        codes.append("contained_unread")
+    for code in codes:
         report.error(code, _CONTAINED_MESSAGES[code], node_id)
 
 

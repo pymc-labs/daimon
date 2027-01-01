@@ -50,7 +50,7 @@ from daimon.core.config import (
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections import approval, calls, chat_cards, manage, views
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Deps, Done, Person, Refused
+from daimon.core.connections.model import Deps, Done, Offered, Person, Reach, Refused
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -91,7 +91,9 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
+from daimon.core.turn.unattended_capabilities import StepTools
 from daimon.core.turn_hold import TurnHold
+from daimon.core.workflows.agent_step import StepLimits
 from daimon.testing.builders import new_routine, revision_of, set_routine_private
 from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_account, make_dm_conversation
@@ -668,6 +670,36 @@ async def test_a_connections_tool_is_offered_only_where_its_call_runs(
     assert sorted(target.tools) == held
     let = await calls.reads_let_through(deps, caller, target.reach, target.tools, ask=True)
     assert sorted(let) == shown
+
+
+@pytest.mark.parametrize(
+    ("step", "approved", "answer"),
+    [("closed", True, "alone"), ("closed", False, "deny"), ("live", True, "deny")],
+    ids=["contained", "a change it did not approve", "any other"],
+)
+async def test_publishing_answers_a_rule_that_asks_about_a_contained_steps_change(
+    scene: Scene, step: Literal["closed", "live"], approved: bool, answer: str
+) -> None:
+    """Of another live step its own decider says so, and not this verdict."""
+    await scene.turns.turn()
+    asking, conn = await live_asker(scene.turns.runtime, scene.identity()), await scene.connection()
+    deps = scene.turns.runtime.connections
+    assert asking is not None and deps is not None
+    async with scene.sessions.begin() as session:
+        await set_rule(
+            session, tenant_id=conn.tenant_id, agent_id=AGENT, agent_name="Analyst",
+            tool_key="tracker/create_issue", server_url=conn.url, rule="ask", set_by="admin",
+            actor=Subject(is_admin=True),
+        )  # fmt: skip
+    place = replace(asking.turn.place, entry="routine", attended=False)
+    turn = replace(asking.turn, place=place, asks=False, own=False, asked=False, step=step)
+    limits = StepLimits(
+        cast(Any, None), ToolSafetyPolicy(unattended_writes=("tracker/create_issue",)),
+        StepTools(), frozenset({"tracker/create_issue"} if approved else ()),
+    )  # fmt: skip
+    caller = caller_of(deps, limits.policy, replace(asking, turn=turn, step=limits))
+    tool = Offered("create_issue", "", {}, "change", "ask")
+    assert await caller.verdict(Reach(conn), tool, {}) == answer
 
 
 async def test_a_run_nobody_attends_is_left_no_tool_that_asks_first(scene: Scene) -> None:

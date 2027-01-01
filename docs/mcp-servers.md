@@ -193,7 +193,7 @@ off Claude.
 
 | Step | What to provide or expect |
 | --- | --- |
-| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. Add `titles` to name a tool on the progress card. |
+| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. Add `titles` to name a tool on the progress card. Add `step_tools` for tools that only a contained workflow step may use, each named with 1 to 64 letters, digits, `_`, `.` or `-`. |
 | Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer and one workspace on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
 | Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
 | Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
