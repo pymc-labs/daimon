@@ -47,6 +47,7 @@ from sqlalchemy import (
     column,
     func,
     literal,
+    literal_column,
     not_,
     null,
     or_,
@@ -103,7 +104,8 @@ class MessageRows:
     body: str | None = None
     #: The column that links a row to its card intent; None where there is none.
     intent: str | None = None
-    #: Extra values `take_over` sets, in the platform's own columns.
+    #: Extra values `take_over` sets, in the platform's own columns. `created_at` and the key
+    #: are the order in which the pass goes through the rows: nothing may ever change them.
     on_takeover: Mapping[str, Any] = field(default_factory=dict[str, Any])
     #: The names of further columns `scan` reads for the platform.
     extra: tuple[str, ...] = ()
@@ -111,7 +113,7 @@ class MessageRows:
     def __post_init__(self) -> None:
         # A copy: what is checked here is what a takeover will write.
         object.__setattr__(self, "on_takeover", MappingProxyType(dict(self.on_takeover)))
-        if taken := self.on_takeover.keys() & {*_SHARED, *self.key}:
+        if taken := self.on_takeover.keys() & {*_SHARED, *self.key, "created_at"}:
             raise ValueError(f"on_takeover may not set {', '.join(sorted(taken))}")
 
 
@@ -132,6 +134,7 @@ class Owed:
     """A message that still owes its sender something, as `scan` found it."""
 
     key: Key
+    created_at: datetime
     owner_key: int
     #: Not decided yet.
     waiting: bool
@@ -139,8 +142,8 @@ class Owed:
     decided_at: datetime | None
     #: The intent of the reply it was offered to.
     marked: UUID | None
-    #: Whether its notice window has started.
-    stamped: bool
+    #: When its notice window started; None while no pass has seen it as it is now.
+    seen_at: datetime | None
     window_closed: bool
     mine: bool
     #: Whether its owner is registered as a writer, alive or not.
@@ -150,11 +153,19 @@ class Owed:
     #: The columns named by `MessageRows.extra`.
     extra: Mapping[str, Any]
 
+    @property
+    def stamped(self) -> bool:
+        return self.seen_at is not None
+
 
 async def standing(session: AsyncSession, *, me: int) -> tuple[bool, bool]:
     """Whether this process counts as alive, and whether it is registered as a writer."""
     is_alive, is_writer = (await session.execute(select(alive(me), writer(me)))).one()
     return is_alive, is_writer
+
+
+async def database_time(session: AsyncSession) -> datetime:
+    return (await session.execute(select(_now()))).scalar_one()
 
 
 async def scan(
@@ -164,9 +175,16 @@ async def scan(
     me: int,
     scope: ColumnElement[bool],
     window_s: float,
+    as_of: datetime | None = None,
+    after: Owed | None = None,
+    limit: int | None = None,
 ) -> list[Owed]:
     """The messages in `scope` that are mine or a dead process's to finish, oldest first.
 
+    At most `limit` of them, behind `after`, the last one of the page before. `as_of` is a bound
+    on `created_at`, and the moment as of which a window is judged that had started by then. One
+    that started later is judged now, and so is everything else: who owns a message and who is
+    alive.
     Nothing is locked: a row may have moved by the time it is acted on. The table must
     have a `created_at`. A waiting message is returned when its owner is a writer, or when it
     is mine and offered to a reply. Any other one is left out: its own process, or the
@@ -174,6 +192,15 @@ async def scan(
     """
     c = rows.table.c
     key = [c[name] for name in rows.key]
+    place = [c.created_at, *key]
+    judged_at, page = _now(), list[ColumnElement[bool]]()
+    if as_of is not None:
+        moment = literal(as_of, DateTime(timezone=True))
+        page.append(c.created_at <= moment)
+        judged_at = case((c.pass_seen_at <= moment, moment), else_=_now())
+    if after is not None:
+        last = zip(place, (after.created_at, *after.key), strict=True)
+        page.append(tuple_(*place) > tuple_(*(literal(value, part.type) for part, value in last)))
     found = await session.execute(
         select(
             c.owner_key,
@@ -181,15 +208,17 @@ async def scan(
             c.ending,
             c.decided_at,
             c.offered_intent_id,
-            c.pass_seen_at.is_not(None),
-            func.coalesce(c.pass_seen_at < _now() - timedelta(seconds=window_s), False),
+            c.pass_seen_at,
+            func.coalesce(c.pass_seen_at < judged_at - timedelta(seconds=window_s), False),
             writer(c.owner_key),
             null() if rows.body is None else c[rows.body],
+            c.created_at,
             *key,
             *(c[name] for name in rows.extra),
         )
         .where(
             scope,
+            *page,
             c.picker_id.is_(None),
             c.shown_at.is_(None),
             or_(
@@ -201,17 +230,19 @@ async def scan(
             ),
             or_(c.owner_key == me, and_(c.owner_key != me, not_(alive(c.owner_key)))),
         )
-        .order_by(c.created_at, *key)
+        .order_by(*place)
+        .limit(limit)
     )
     return [
         Owed(
             key=tuple(rest[: len(key)]),
+            created_at=created_at,
             owner_key=owner,
             waiting=not handled,
             ending=ending,
             decided_at=decided_at,
             marked=marked,
-            stamped=stamped,
+            seen_at=seen_at,
             window_closed=closed,
             mine=owner == me,
             owner_writer=owner_writer,
@@ -224,10 +255,11 @@ async def scan(
             ending,
             decided_at,
             marked,
-            stamped,
+            seen_at,
             closed,
             owner_writer,
             body,
+            created_at,
             *rest,
         ) in found
     ]
@@ -717,31 +749,32 @@ async def stamp(
     offered_intent_id: UUID | None,
     decided_at: datetime | None,
     proceed: Callable[[], bool] | None = None,
-) -> bool:
-    """Start the notice window of a row that is still in the state the pass read.
+) -> datetime | None:
+    """Start the notice window of a row that is still in the state the pass read; when that was.
 
     A row that moved on since then has a clock of its own, which must not start early.
     """
     c = rows.table.c
-    return bool(
-        await _move(
-            session,
-            rows,
-            [key],
-            and_(
-                c.owner_key == owner,
-                c.handled.is_(handled),
-                c.ending.is_not_distinct_from(ending),
-                c.offered_intent_id.is_not_distinct_from(offered_intent_id),
-                c.decided_at.is_not_distinct_from(decided_at),
-                c.picker_id.is_(None),
-                c.shown_at.is_(None),
-                c.pass_seen_at.is_(None),
-            ),
-            {"pass_seen_at": _now()},
-            proceed=proceed,
-        )
-    )
+    if not await _move(
+        session,
+        rows,
+        [key],
+        and_(
+            c.owner_key == owner,
+            c.handled.is_(handled),
+            c.ending.is_not_distinct_from(ending),
+            c.offered_intent_id.is_not_distinct_from(offered_intent_id),
+            c.decided_at.is_not_distinct_from(decided_at),
+            c.picker_id.is_(None),
+            c.shown_at.is_(None),
+            c.pass_seen_at.is_(None),
+        ),
+        {"pass_seen_at": _now()},
+        proceed=proceed,
+    ):
+        return None
+    here = tuple_(*(c[name] for name in rows.key)).in_(_among(rows, [key]))
+    return (await session.execute(select(c.pass_seen_at).where(here))).scalar_one()
 
 
 async def _lock(session: AsyncSession, rows: MessageRows, keys: Collection[Key]) -> list[Key]:
@@ -897,7 +930,9 @@ def _mine_to_decide(rows: MessageRows, me: int) -> ColumnElement[bool]:
 
 def _owes_notice(rows: MessageRows) -> ColumnElement[bool]:
     c = rows.table.c
-    return and_(c.handled.is_(True), c.ending.in_(NOTICE_ENDINGS), c.shown_at.is_(None))
+    # Literals: a plan made for any parameters could not use a partial index on these endings.
+    endings: list[ColumnElement[str]] = [literal_column(f"'{ending}'") for ending in NOTICE_ENDINGS]
+    return and_(c.handled.is_(True), c.ending.in_(endings), c.shown_at.is_(None))
 
 
 def _with_notice(rows: MessageRows, ending: str, *, shown: bool = False) -> dict[str, Any]:

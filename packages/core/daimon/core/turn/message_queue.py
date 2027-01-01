@@ -45,7 +45,7 @@ from daimon.core.stores.message_endings import (
     still_offered,
 )
 from daimon.core.turn import steering
-from daimon.core.turn.message_endings import Bag, MessagePass, Platform, end
+from daimon.core.turn.message_endings import Bag, MessagePass, Platform, cancel_once, end
 from daimon.core.turn.thread_queue import HeldThreads
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -132,23 +132,15 @@ _CALLS_AT_ONCE = 4
 #: The loop keeps only weak references to tasks, and an abandoned call has no other owner.
 _running: set[asyncio.Future[Any]] = set()
 
-#: The calls `_cancel` cancelled.
-_cancelled: weakref.WeakSet[asyncio.Future[Any]] = weakref.WeakSet()
-
 #: The transactions whose work is over, and which now commit or roll back and let go.
 _letting_go: set[asyncio.Future[Any]] = set()
 
 
 def _cancel(task: asyncio.Future[Any]) -> None:
-    """Cancel a call, unless that would only break off its clean-up, as the pass's module does:
-    once it was cancelled here, and once its transaction is on its way out. Its connection
-    would be missing from the pool until the garbage collector found it.
-
-    `task.cancelling()` cannot tell: a time-out inside the call that is due in this same step
-    has counted there too, and it would swallow a cancel that was left out."""
-    if task not in _cancelled and task not in _letting_go:
-        _cancelled.add(task)
-        task.cancel()
+    """`cancel_once`, but not for a transaction of the queue's that is on its way out. Its
+    connection would be missing from the pool until the garbage collector found it."""
+    if task not in _letting_go:
+        cancel_once(task)
 
 
 class _Calls:

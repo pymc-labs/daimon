@@ -7,10 +7,11 @@ commit to a real table that their fixture creates and drops.
 """
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from secrets import randbits
 from typing import Any
 from uuid import UUID
@@ -267,9 +268,11 @@ SILENCED = {
 
 async def _stamp_as_read(db: AsyncSession, read: Mapping[str, Any], key: Key = A) -> bool:
     state = ("handled", "ending", "offered_intent_id", "decided_at")
-    return await stamp(
+    seen_at = await stamp(
         db, ROWS, key, owner=read["owner_key"], **{name: read[name] for name in state}
     )
+    assert seen_at is None or seen_at == (await _row(db, key))["pass_seen_at"]
+    return seen_at is not None
 
 
 CASES: dict[str, Case] = {
@@ -1270,7 +1273,7 @@ async def test_a_message_an_old_release_reopened_loses_its_old_decision(db: Asyn
     assert (row["ending"], row["decided_at"], row["shown_at"]) == (None, None, None)
 
 
-@pytest.mark.parametrize("name", ["ending", "owner_key", "id"])
+@pytest.mark.parametrize("name", ["ending", "owner_key", "id", "created_at"])
 def test_a_platform_may_not_set_what_a_takeover_sets(name: str) -> None:
     with pytest.raises(ValueError, match=f"on_takeover may not set {name}"):
         MessageRows(table=T, key=("scope", "id"), on_takeover={name: "x"})
@@ -1300,12 +1303,16 @@ async def scanned(db: AsyncSession) -> AsyncSession:
     return db
 
 
+MINUTE = timedelta(minutes=1)
+
+
 def _day(day: int) -> datetime:
     return datetime(2026, 1, day, tzinfo=UTC)
 
 
-async def _scan(db: AsyncSession, rows: MessageRows) -> list[Owed]:
-    return await scan(db, rows, me=ME, scope=rows.table.c.scope == "s", window_s=WINDOW_S)
+async def _scan(db: AsyncSession, rows: MessageRows, **options: Any) -> list[Owed]:
+    scope = rows.table.c.scope == "s"
+    return await scan(db, rows, me=ME, scope=scope, window_s=WINDOW_S, **options)
 
 
 async def test_the_scan_reads_what_is_owed_oldest_first(scanned: AsyncSession) -> None:
@@ -1315,15 +1322,19 @@ async def test_the_scan_reads_what_is_owed_oldest_first(scanned: AsyncSession) -
     early = {**WAITING, "pass_seen_at": None, "body": None, "created_at": _day(1)}
     for key, row in ((A, late), (B, middle), (C, early)):
         await _put(scanned, key, row, SCANNED)
-    assert await _scan(scanned, rows) == [
+    seen_at = (await _row(scanned, B, SCANNED))["pass_seen_at"]
+    found = await _scan(scanned, rows)
+    assert [row.stamped for row in found] == [False, True, True]
+    assert found == [
         Owed(
             key=("s", "c"),
+            created_at=_day(1),
             owner_key=ME,
             waiting=True,
             ending=None,
             decided_at=None,
             marked=None,
-            stamped=False,
+            seen_at=None,
             window_closed=False,
             mine=True,
             owner_writer=True,
@@ -1332,12 +1343,13 @@ async def test_the_scan_reads_what_is_owed_oldest_first(scanned: AsyncSession) -
         ),
         Owed(
             key=("s", "b"),
+            created_at=_day(2),
             owner_key=DEAD_WRITER,
             waiting=True,
             ending=None,
             decided_at=None,
             marked=OFFER,
-            stamped=True,
+            seen_at=seen_at,
             window_closed=False,
             mine=False,
             owner_writer=True,
@@ -1346,12 +1358,13 @@ async def test_the_scan_reads_what_is_owed_oldest_first(scanned: AsyncSession) -
         ),
         Owed(
             key=("s", "a"),
+            created_at=_day(3),
             owner_key=DEAD_READER,
             waiting=False,
             ending="unknown",
             decided_at=LONG_AGO,
             marked=None,
-            stamped=True,
+            seen_at=LONG_AGO,
             window_closed=True,
             mine=False,
             owner_writer=False,
@@ -1366,6 +1379,75 @@ async def test_the_scan_puts_messages_of_one_moment_in_key_order(scanned: AsyncS
         await _put(scanned, key, {**WAITING, "created_at": _day(1)}, SCANNED)
     found = await _scan(scanned, MessageRows(table=SCANNED, key=("scope", "id")))
     assert [row.key for row in found] == [A, B, C]
+
+
+async def test_a_page_of_the_scan_goes_on_behind_the_last_message_of_the_one_before(
+    scanned: AsyncSession,
+) -> None:
+    rows = MessageRows(table=SCANNED, key=("scope", "id"))
+    for name, day in {"e": 1, "a": 2, "d": 2, "b": 2, "c": 3}.items():
+        await _put(scanned, ("s", name), {**WAITING, "created_at": _day(day)}, SCANNED)
+    pages: list[str] = []
+    last: Owed | None = None
+    for _ in range(4):
+        page = await _scan(scanned, rows, after=last, limit=2)
+        pages.append("".join(row.key[1] for row in page))
+        last = page[-1] if page else last
+    assert pages == ["ea", "bd", "c", ""]
+
+
+async def test_a_scan_as_of_a_moment_judges_arrivals_and_windows_then(
+    scanned: AsyncSession,
+) -> None:
+    """A window of one minute that closed between the two moments, and a message in between."""
+    rows = MessageRows(table=SCANNED, key=("scope", "id"))
+    noon = _day(2)
+    seen = noon - MINUTE / 2
+    await _put(scanned, A, {**WAITING, "created_at": _day(1), "pass_seen_at": seen}, SCANNED)
+    await _put(scanned, B, {**WAITING, "created_at": noon, "pass_seen_at": seen}, SCANNED)
+    await _put(scanned, C, {**WAITING, "created_at": noon + MINUTE, "pass_seen_at": seen}, SCANNED)
+    then = await _scan(scanned, rows, as_of=noon)
+    assert [(row.key, row.window_closed) for row in then] == [(A, False), (B, False)]
+    later = await _scan(scanned, rows, as_of=noon + 2 * MINUTE)
+    assert [(row.key, row.window_closed) for row in later] == [(A, True), (B, True), (C, True)]
+
+
+async def test_a_window_that_started_after_the_moment_of_a_scan_is_judged_now(
+    scanned: AsyncSession,
+) -> None:
+    rows = MessageRows(table=SCANNED, key=("scope", "id"))
+    for key, seen in ((A, _day(2)), (B, _day(2) + MINUTE), (C, JUST_NOW)):
+        await _put(scanned, key, {**OWED, "created_at": _day(1), "pass_seen_at": seen}, SCANNED)
+    found = await _scan(scanned, rows, as_of=_day(2))
+    assert [(row.key, row.window_closed) for row in found] == [(A, False), (B, True), (C, False)]
+
+
+async def test_a_plan_of_the_scan_for_any_parameters_can_use_an_index_of_the_open_messages(
+    scanned: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """Usable, no more: the plan is forced to be generic, and scans of the table are discouraged."""
+    rows = MessageRows(table=SCANNED, key=("scope", "id"), body="body")
+    await _put(scanned, A, {**OWED, "created_at": _day(1)}, SCANNED)
+    with statements(db_engine) as sent:
+        page = await _scan(scanned, rows, as_of=_day(2), limit=1)
+        await _scan(scanned, rows, as_of=_day(2), after=page[0], limit=1)
+    assert len(sent) == 2
+    assert all("IN ('failed', 'unknown', 'refused')" in statement for statement in sent)
+    await scanned.execute(
+        text(
+            f"CREATE INDEX open_messages ON {SCANNED.name} (created_at, scope, id) WHERE handled"
+            " IS FALSE OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'))"
+        )
+    )
+    await scanned.execute(text("SET LOCAL enable_seqscan = off"))
+    await scanned.execute(text("SET LOCAL plan_cache_mode = force_generic_plan"))
+    connection = await scanned.connection()
+    for statement in sent:
+        values = ", ".join(["NULL"] * len(set(re.findall(r"\$\d+", statement))))
+        await connection.exec_driver_sql(f"PREPARE a_scan AS {statement}")
+        plan = await connection.exec_driver_sql(f"EXPLAIN EXECUTE a_scan({values})")
+        assert "Index Scan using open_messages" in "\n".join(line for (line,) in plan)
+        await connection.exec_driver_sql("DEALLOCATE a_scan")
 
 
 async def test_the_scan_reads_an_offer_of_my_own_whatever_i_am(scanned: AsyncSession) -> None:
@@ -1741,7 +1823,7 @@ CALLED_OFF: dict[str, tuple[Mapping[str, Any], Write, object]] = {
             decided_at=None,
             proceed=go,
         ),
-        False,
+        None,
     ),
 }
 

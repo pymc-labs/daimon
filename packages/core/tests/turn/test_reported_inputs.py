@@ -467,6 +467,37 @@ async def test_a_turn_s_end_does_not_wait_for_a_call_that_ignores_its_cancel(kep
         assert reply.settled
 
 
+async def test_a_settling_with_a_time_out_of_its_own_is_cancelled_all_the_same() -> None:
+    """Both are due in one step, the turn's bound first. The call's own has then asked for a
+    cancel that it will take back, so that one may not count as the reply's."""
+
+    async def steer(*_: object) -> str:
+        return "processed"
+
+    async def nothing() -> None:
+        pass
+
+    async def record(_key: str) -> None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(10):
+                await asyncio.Event().wait()
+        await asyncio.Event().wait()  # It goes on with its next question.
+
+    reply = steering.begin()
+    steering.bind("ann", "s")
+    reply.keeps_record, reply.on_taken = True, record
+    reply.open("s", steer, nothing)
+    offer = reply.offer("ann", "more", "m", may_send=lambda: True)
+    assert offer is not None and await offer == "processed"
+    with stopped_clock() as clock:
+        waiting = asyncio.create_task(reply.settle_within(9.9))
+        await clock.advance(10)
+        await clock.finish(waiting)
+        await clock.settle()
+    settling = reply._settling
+    assert settling is not None and settling.cancelled()
+
+
 async def test_a_question_refused_on_its_way_does_not_make_the_first_post_unsent() -> None:
     """The first answer was lost, so the turn may have the message: it must not run again."""
     posts: list[str] = []
