@@ -21,7 +21,11 @@ from daimon.core.stores.github_request_actions import (
     approve_connection_request,
     decline_admin_request,
 )
-from daimon.core.stores.github_request_choices import WAITING_TEXT
+from daimon.core.stores.github_request_choices import (
+    UNKNOWN_ADMIN_TEXT,
+    WAITING_TEXT,
+    NotAnAdmin,
+)
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,10 +37,12 @@ RETRY_TEXT = "This request couldn't be saved just now. Try the button again."
 async def _decision_transaction(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> AsyncIterator[AsyncSession]:
-    """Give chat handlers a retryable card for a concurrent database abort."""
+    """Words for an admin of the platform: one Daimon doesn't know yet, or a database abort."""
     try:
         async with sessionmaker.begin() as session:
             yield session
+    except NotAnAdmin as error:
+        raise ValueError(UNKNOWN_ADMIN_TEXT) from error
     except DBAPIError as error:
         if sqlstate(error) in ("40001", "40P01"):
             raise ValueError(RETRY_TEXT) from error
