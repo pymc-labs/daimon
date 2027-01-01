@@ -20,7 +20,6 @@ from daimon.adapters.web.admin_common import (
     person_of,
     refused,
 )
-from daimon.adapters.web.caller import role_of, roles_of
 from daimon.adapters.web.credits import person_meter
 from daimon.adapters.web.me import identity_json
 from daimon.adapters.web.paging import PageRequest, cut, page_of
@@ -32,6 +31,7 @@ from daimon.core.stores import web_invites
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores.domain import WebIdentityRow, WebPersonRow, WebPersonStatus
 from daimon.core.web_admin import WebAdminError, link_url
+from daimon.core.web_roles_rules import role_of, roles_of
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession

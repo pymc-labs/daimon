@@ -81,6 +81,7 @@ async def _request(
             target_name="Daimon",
             requested_work=requested_work,
             responder_name="Daimon",
+            responder_agent_id=AGENT_ID,
             platform="web",
             parent_channel_id=f"web:{ws.person.id}",
             origin_thread_id=f"web:{thread_id}",

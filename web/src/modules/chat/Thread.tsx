@@ -37,7 +37,7 @@ export type ThreadProps = {
 /** A chat thread: its messages and cards, a streaming reply, and the composer that sends the next one. */
 export function Thread({ id, agent, compact, placeholder, picker, fill, after, empty, above, send: opts, readOnly }: ThreadProps) {
   const qc = useQueryClient()
-  const { messages, busy, reconnecting, next, loadingEarlier } = useThread(id)
+  const { agent: writer = agent, messages, busy, reconnecting, next, loadingEarlier } = useThread(id)
   const { out, card } = useCredit()
   const can = useCan()
   const bottom = useRef<HTMLDivElement>(null)
@@ -63,6 +63,9 @@ export function Thread({ id, agent, compact, placeholder, picker, fill, after, e
   useLayoutEffect(() => { if (!loadingEarlier) anchor.current = null }, [loadingEarlier])
   useLayoutEffect(() => { if (stick.current && !anchor.current) bottom.current?.scrollIntoView({ block: "end" }) }, [messages, out])
 
+  // The agent that wrote a reply. The header can name a new agent before these messages do, so an
+  // unnamed reply goes by theirs; one that answers no more shows its name alone.
+  const by = (m: Msg) => [writer, agent].find((a) => a.name === (m.agent ?? writer.name)) ?? { ...agent, name: m.agent!, avatar: "" }
   const last = messages[messages.length - 1]
   const settledReply = last && last.role === "assistant" && !last.streaming ? last.content : ""
   const pad = compact ? "px-3" : "mx-auto max-w-[720px] px-4"
@@ -94,8 +97,8 @@ export function Thread({ id, agent, compact, placeholder, picker, fill, after, e
           {messages.map((m, i) => (m.role === "user" ? <UserMessage key={m.id} m={m} /> : (
             <div key={m.id}>
               <AssistantMessage
-                m={m} agent={agent} first={messages[i - 1]?.role !== "assistant"} last={i === messages.length - 1} busy={busy}
-                onAnswer={(c, a) => answer(qc, id, c.id, a)} onSwitchBack={() => switchBack(qc, id)}
+                m={m} agent={by(m)} first={messages[i - 1]?.role !== "assistant" || by(messages[i - 1]!).name !== by(m).name} last={i === messages.length - 1} busy={busy}
+                onAnswer={(c, a) => answer(qc, id, c.id, a)} onSwitchBack={(a) => switchBack(qc, id, a)}
               />
               {after?.(m, i === messages.length - 1)}
             </div>
@@ -112,7 +115,7 @@ export function Thread({ id, agent, compact, placeholder, picker, fill, after, e
         {above}
         {!readOnly && (
           <Composer
-            key={id} onSend={(t, f) => { stick.current = true; void send(qc, id, t, f, opts) }} onStop={() => stop(id)} busy={busy} disabled={out}
+            key={id} agent={agent.id} onSend={(t, f, to) => { stick.current = true; void send(qc, id, t, f, { ...opts, agent: to }) }} onStop={() => stop(id)} busy={busy} disabled={out}
             canAttach={can("files.attach")} autoFocus={!compact} fill={fill}
             placeholder={placeholder ?? (out ? "Out of credit" : `Message ${agent.name}`)} picker={picker}
           />

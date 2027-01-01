@@ -240,8 +240,10 @@ async def list_approved(
     thread_id: str,
     executing_agent_id: uuid.UUID,
     requester_account_id: uuid.UUID,
+    card_id: uuid.UUID | None = None,
 ) -> list[HostCallCardRow]:
-    """Approved calls one person's wake turn runs, oldest first; others' wait for theirs."""
+    """Approved calls one person's wake turn runs, oldest first, or only `card_id`; others'
+    wait for theirs."""
     records = await session.scalars(
         select(HostCallCard)
         .where(
@@ -251,6 +253,7 @@ async def list_approved(
             HostCallCard.executing_agent_id == executing_agent_id,
             HostCallCard.requester_account_id == requester_account_id,
             HostCallCard.status == "approved",
+            *([] if card_id is None else [HostCallCard.id == card_id]),
         )
         .order_by(HostCallCard.created_at)
     )
@@ -307,6 +310,16 @@ async def fail_approved(session: AsyncSession, *, card_id: uuid.UUID, outcome: s
         .returning(HostCallCard.id)
     )
     return failed is not None
+
+
+async def list_unbegun(session: AsyncSession, *, platform: str) -> list[HostCallCardRow]:
+    """Every approved call of `platform` that no turn has begun, in any workspace."""
+    found = await session.scalars(
+        select(HostCallCard).where(
+            HostCallCard.platform == platform, HostCallCard.status == "approved"
+        )
+    )
+    return [_row(record) for record in found]
 
 
 async def delete_for_platform_user(

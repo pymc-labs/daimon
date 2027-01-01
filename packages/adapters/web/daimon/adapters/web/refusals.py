@@ -36,6 +36,32 @@ def _refusal(
 
 
 _NO_ANSWER = "No answer was given."
+#: For a saved key whose request does not say which agent asked.
+KEY_SAVED = "The key is saved.\nAsk again and the current agent will pick it up."
+_NOBODY = "No agent is available to you."
+#: The same, where a control is refused instead of a message.
+NOBODY_LINE = f"{_NOBODY} Ask an admin."
+
+
+def nobody() -> WebRefusalCard:
+    """The agent that answers this chat is not open to this person."""
+    return _refusal(_NOBODY, _NO_ANSWER, "Ask an admin.")
+
+
+def not_read(name: str | None) -> WebRefusalCard:
+    """Another agent answers than the one the message was written to: `name`, or None where
+    the person may not know it. The message stays in the chat, and no agent reads it."""
+    return _refusal(
+        "Your message wasn't read.",
+        f"{name or 'Another agent'} answers here now.",
+        f"Send it again to ask {name or 'that agent'}.",
+    )
+
+
+def not_run(notice: str) -> WebRefusalCard:
+    """The card for work that waited here and did not run; `notice` is core's own words."""
+    what, _, todo = notice.partition("\n")
+    return _refusal("This did not go on.", what, todo)
 
 
 def _shared(err: AdmissionDenied) -> WebRefusalCard:
@@ -153,11 +179,15 @@ def busy() -> WebRefusalCard:
     return _refusal("Too many chats are running.", "No answer was given.", "Try again in a moment.")
 
 
-def refusal_for(err: Exception, *, agent: str | None = None, admin: bool = False) -> WebRefusalCard:
-    """The card for a turn that could not start; `agent` and `admin` word a provider refusal."""
+def refusal_for(
+    err: Exception, *, agent: str | None = None, agent_id: str | None = None, admin: bool = False
+) -> WebRefusalCard:
+    """The card for a turn that could not start; `agent` and `admin` word a provider refusal.
+    Its button is for `agent_id`."""
     if isinstance(err, AdmissionDenied):
         if err.reason == "backend_unsupported":
-            return backend_refusal(err, agent=agent, admin=admin)
+            card = backend_refusal(err, agent=agent, admin=admin)
+            return card if card.action is None else card.model_copy(update={"agent_id": agent_id})
         if err.cause == "no_credit_yet":
             return backend_refusal(err, agent=agent, admin=admin)
         if err.reason in _SHARED_COPY:

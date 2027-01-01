@@ -392,7 +392,7 @@ def bounded_turns(
         if remaining <= 0:
             break
         text = turn.text[:remaining]
-        selected.append(TranscriptTurn(role=turn.role, text=text))
+        selected.append(replace(turn, text=text))
         remaining -= len(text)
     return list(reversed(selected))
 

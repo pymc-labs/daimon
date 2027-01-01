@@ -14,7 +14,7 @@ from decimal import Decimal
 
 import structlog
 from daimon.adapters.web.chat_json import message_json
-from daimon.adapters.web.stream import TurnStream
+from daimon.adapters.web.stream import Event, TurnStream
 from daimon.adapters.web.stream_events import ReplyView, events_between, snapshot_events, view_of
 from daimon.core.stores.domain import (
     WebArtifactRef,
@@ -75,10 +75,28 @@ class WebTurnLifecycle(TurnLifecycle):
         self.cost_usd: Decimal | None = None
         # The requests `cost_usd` sums, which price it again when the reply is read.
         self.usage_refs: list[dict[str, str]] = []
+        # Who writes the reply, once admitted, in a chat bound to no agent.
+        self.agent_name: str | None = None
         self.finished = False
         self._provider_finished = False
         self._ended_saved = False
-        stream.snapshot = lambda: snapshot_events(self._view)
+        stream.snapshot = lambda: [*self._named(), *snapshot_events(self._view)]
+
+    def _named(self) -> list[Event]:
+        """The live reply's writer as an event, where the reply names one."""
+        return [] if self.agent_name is None else [{"type": "agent", "name": self.agent_name}]
+
+    async def written_by(self, name: str, *, named: bool) -> None:
+        """`name` was admitted to write the reply; `named` puts it on the reply itself."""
+        self.stream.writer = name
+        if named:
+            self.agent_name = name
+        await self.name_segment()
+
+    async def name_segment(self) -> None:
+        """Say who writes the segment that starts, before anything in it."""
+        for event in self._named():
+            await self.stream.publish(event)
 
     @property
     def elapsed_ms(self) -> int:

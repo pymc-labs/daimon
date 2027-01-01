@@ -97,6 +97,8 @@ def message_json(row: WebMessageRow) -> dict[str, Any]:
     if row.role == "assistant":
         msg["steps"] = [step.model_dump(exclude_none=True) for step in blocks.steps]
         msg["feedback"] = row.feedback
+        if blocks.agent_name is not None:
+            msg["agent"] = blocks.agent_name
         if row.status in ("stopped", "interrupted"):
             msg["stopped"] = True
         if row.status == "running":

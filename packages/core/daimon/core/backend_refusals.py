@@ -174,7 +174,9 @@ async def switch_back_to_claude(
             await clear_channel_backend(session, channel, actor=backend_actor, expected=pin)
             return "Cleared this channel's provider pin."
     if agent.source is not None and agent.source.ref.id.startswith(DAIMON_ID_PREFIXES):
-        return await _convert_record_to_claude(sessionmaker, agent, actor=actor, edit=edit)
+        return await _convert_record_to_claude(
+            sessionmaker, agent, record_id=agent.source.ref.id, actor=actor, edit=edit
+        )
     await change_model(
         agent,
         ModelRef(provider=DEFAULT_BACKEND, id=DEFAULT_AGENT_MODEL),
@@ -189,6 +191,7 @@ async def _convert_record_to_claude(
     sessionmaker: async_sessionmaker[AsyncSession],
     agent: BackendAgent,
     *,
+    record_id: str,
     actor: AgentActor,
     edit: AgentEditDeps,
 ) -> str:
@@ -209,9 +212,13 @@ async def _convert_record_to_claude(
             name=agent.name,
             subject=actor.subject,
             public_url=edit.public_url,
+            expected_record_id=record_id,
             account_id=actor.account_id,
             settings=edit.settings,
         )
+    except AgentBackendRefused as error:
+        # The line without its action: there is no preview here to make again.
+        raise AgentEditError(refusal_card(error)[0], kind="stale") from error
     except UserFacingError as error:
         raise AgentEditError(str(error), kind="conflict") from error
     moved = f"Moved {agent.name} to {provider_name(DEFAULT_BACKEND)}."

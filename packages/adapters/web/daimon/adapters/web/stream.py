@@ -54,6 +54,7 @@ class TurnStream:
         self.closed_at: float | None = None
         self.waiting = False  # a card is open: nothing more until it is answered
         self.reply_id: uuid.UUID | None = None  # the reply the live events build
+        self.writer: str | None = None  # the agent the turn was admitted for
         # The live reply as events, for a reader whose `after` was dropped.
         self.snapshot: Callable[[], list[Event]] = list
         self._events: deque[tuple[int, Event]] = deque(maxlen=KEEP_EVENTS)

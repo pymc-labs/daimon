@@ -24,7 +24,7 @@ from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.authz import Subject
-from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_backend import AgentBackendRefused, backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_skills_lenient
@@ -194,10 +194,14 @@ async def convert_agent_to_anthropic(
     name: str,
     subject: Subject,
     public_url: str | None,
+    expected_record_id: str | None = None,
     account_id: uuid.UUID | None = None,
     settings: Settings | None = None,
 ) -> ConvertedAgent:
     """Move the Daimon record `name` back to a Managed Agents agent on Claude.
+
+    A caller that chose a record gives its id as `expected_record_id`: another record that
+    took the name since is refused before anything changes. None acts by name alone.
 
     The new agent carries a marker naming the record, so a re-run after a crash
     adopts it instead of creating a second one. The record's catalog skills are
@@ -214,6 +218,8 @@ async def convert_agent_to_anthropic(
             if exc.category != "not_found":
                 raise
             raise UserFacingError(f"No Daimon agent named {name}.") from exc
+        if expected_record_id is not None and record.ref.id != expected_record_id:
+            raise AgentBackendRefused("stale_revision")
         _refuse_a_reader(name, record.spec.metadata or {})
         await _refuse_held_to_hosts(
             sessionmaker, tenant_id=tenant_id, name=name, agent_id=record.ref.id

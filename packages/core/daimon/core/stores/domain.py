@@ -1118,6 +1118,7 @@ class CredentialRequestRow(BaseModel):
     target_ma_agent_id: str | None = None
     target_name: str | None = None
     responder_name: str | None = None
+    responder_agent_id: str | None = None
     replaces_updated_at: datetime | None = None
     outcome: str | None = None
     created_at: datetime
@@ -2252,6 +2253,8 @@ class WebRefusalCard(BaseModel):
     help: str
     # The one button the card offers an admin; None for everyone else.
     action: Literal["switch_back_to_claude"] | None = None
+    # The agent the button is for; None on a card made before it was kept.
+    agent_id: str | None = None
 
 
 class WebCredentialCard(BaseModel):
@@ -2287,6 +2290,10 @@ class WebMessageBlocks(BaseModel):
     notices: tuple[str, ...] = ()
     # A page's code wrote this message (`daimon.ask`), not the person: untrusted text.
     from_page: bool = False
+    # No agent's turn has started on this message. It is shown, and no new session reads it.
+    unread: bool = False
+    # Who wrote this reply, where that is not simply the chat's agent (`record_agent`).
+    agent_name: str | None = None
 
 
 WebMessageStatus = Literal["running", "done", "stopped", "interrupted"]

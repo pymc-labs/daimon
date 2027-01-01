@@ -16,7 +16,7 @@ export type FileOut = { id: string; name: string; size: number; kind: "csv" | "x
 export type Card =
   | { id: string; kind: "approval"; state: "pending" | "approved" | "always" | "denied"; title: string; consequence?: string; details: string[]; fold_details?: boolean; footer?: string | null; always_allowed: boolean; buttons?: [string, string] | null }
   | { id: string; kind: "credential"; state: "pending" | "saved" | "skipped"; headline: string; fact: string; key: string }
-  | { id: string; kind: "refusal"; title: string; body: string; help?: string; action?: "switch_back_to_claude" | null }
+  | { id: string; kind: "refusal"; title: string; body: string; help?: string; action?: "switch_back_to_claude" | null; agent_id?: string | null }
 
 export type CardAnswer = { answer: "approve" | "always" | "deny" | "save" | "skip"; value?: string }
 
@@ -25,6 +25,8 @@ export type Msg = {
   role: "user" | "assistant"
   content: string
   created_at: string
+  /** The agent that wrote this reply, where the chat's agent can change; absent, it is the chat's agent. */
+  agent?: string
   steps?: Step[]
   files?: FileOut[]
   /** What the reply could not send, each a line of Markdown. */
@@ -53,6 +55,8 @@ export type StreamEvent =
   | { type: "delta"; text: string }
   | { type: "text"; text: string }
   | { type: "card"; card: Card }
+  /** The agent that writes the live reply, where the chat's agent can change. */
+  | { type: "agent"; name: string }
   | { type: "done"; message: Msg }
   | { type: "settled"; message: Msg | null }
 

@@ -53,9 +53,9 @@ export function NewChat() {
   // A failed start clears itself, so the composer is never left disabled.
   const start = useMutation({
     mutationFn: ({ agentId }: { agentId: string; text: string; files: File[] }) => api.post<ChatSession>("/api/chat/sessions", { agent_id: agentId }),   // not idempotent: no retry
-    onSuccess: (s, { text, files }) => {
+    onSuccess: (s, { agentId, text, files }) => {
       hydrate(s.id, { messages: [] })
-      send(qc, s.id, text, files)
+      send(qc, s.id, text, files, { agent: agentId })
       navigate(`/chat/${s.id}`)
     },
   })
@@ -106,7 +106,9 @@ export function ChatView() {
   const detail = useSessionDetail(id)
   const { data } = detail
   const { data: sessions } = useSessions()
-  const session = sessions?.find((s) => s.id === id) ?? data?.session
+  const listed = sessions?.find((s) => s.id === id) ?? data?.session
+  // The list keeps who answered last; the chat itself says who answers now.
+  const session = listed && data && data.session.agent.id !== listed.agent.id ? { ...listed, agent: data.session.agent } : listed
   const agent = session?.agent
   const { data: me } = useMe()
   const [renaming, setRenaming] = useState<ChatSession | null>(null)
@@ -134,7 +136,7 @@ export function ChatView() {
           </span>
           {session.artifact && <Link to={`/artifacts/${session.artifact.id}`} className="hidden items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground sm:flex"><AppWindow className="size-3.5" />{session.artifact.title}</Link>}
           {session.artifact && <RevokeAsks id={session.artifact.id} />}
-          <ThreadModel sid={session.id} model={session.agent.model ?? ""} />
+          <ThreadModel sid={session.id} agent={session.agent.id} model={session.agent.model ?? ""} />
           {me?.role === "visitor" && <Pill className="hidden sm:inline-flex">Held to this chat</Pill>}
           {meter && <HeaderMeter meter={meter} />}
           <DropdownMenu>

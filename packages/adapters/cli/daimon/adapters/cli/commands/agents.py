@@ -1539,6 +1539,7 @@ async def agents_convert(
             name=name,
             subject=Subject(is_admin=True, operator=True),
             public_url=public_url,
+            expected_record_id=None,  # an operator acts by name
             settings=rt.settings,
         )
     else:

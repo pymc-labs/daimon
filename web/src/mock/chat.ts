@@ -269,7 +269,7 @@ function scripted(pid: string, sid: string, text: string, ag: string) {
   if (sc === "provider") {
     return turn(pid, sid, async function* (m) {
       await sleep(500)
-      yield { type: "card", card: { id: `c_${uid()}`, kind: "refusal", title: "GPT-6 Luna can't answer right now.", body: `${name} can't run right now.`, help: "Switch back to Claude, or try again later.", action: me()?.capabilities.includes("people.manage") ? "switch_back_to_claude" : null } }
+      yield { type: "card", card: { id: `c_${uid()}`, kind: "refusal", title: "GPT-6 Luna can't answer right now.", body: `${name} can't run right now.`, help: "Switch back to Claude, or try again later.", action: me()?.capabilities.includes("people.manage") ? "switch_back_to_claude" : null, agent_id: ag } }
       m.content = ""
     }, 0)
   }

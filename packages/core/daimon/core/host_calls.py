@@ -27,6 +27,7 @@ from mux.profiles.selfhosted import LOOP
 
 if TYPE_CHECKING:
     from daimon.core.config import McpSettings
+    from daimon.core.continuity.continuation import ContinuationRequest
     from daimon.core.posted_controls import PostedCard
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.stores.host_call_cards import HostCallCardRow
@@ -233,11 +234,13 @@ async def post_call_card(
 
 @dataclass(frozen=True)
 class CallPress:
-    """What a press did. An open (not closed) press only answers the presser."""
+    """What a press did. An open (not closed) press only answers the presser; `won` is the
+    one press that answered the card."""
 
     text: str
     closed: bool
     approved: bool = False
+    won: bool = False
 
 
 def wake_key(card_id: uuid.UUID) -> uuid.UUID:
@@ -279,6 +282,27 @@ async def card_behind(
     )
 
 
+def build_call_continuation(card: HostCallCardRow) -> ContinuationRequest:
+    """The wake an approved card owes: the agent that asked runs its calls."""
+    from daimon.core.continuity.continuation import ContinuationRequest
+
+    return ContinuationRequest(
+        tenant_id=card.tenant_id,
+        platform=card.platform,  # pyright: ignore[reportArgumentType]
+        parent_channel_id=card.channel_id,
+        thread_id=card.thread_id,
+        requester_account_id=card.requester_account_id,
+        requester_external_user_id=card.requester_platform_user_id,
+        target_ma_agent_id=card.executing_ma_agent_id,
+        target_name=card.agent_name,
+        requested_work=WAKE_SEED,
+        reason="confirmed_call",
+        # The presser is here: the wake turn is theirs, as attended as a mention.
+        attended=True,
+        idempotency_key=wake_key(card.id),
+    )
+
+
 async def press_host_call(
     *,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -299,7 +323,6 @@ async def press_host_call(
     An approve claims and queues its wake in one transaction;
     with `queue_wake` off the caller runs the wake turn itself (the web press's reply).
     """
-    from daimon.core.continuity.continuation import ContinuationRequest
     from daimon.core.continuity.wakes import enqueue_wake
     from daimon.core.dm_access import private_chat_over
     from daimon.core.stores import host_call_cards as cards
@@ -340,29 +363,13 @@ async def press_host_call(
             outcome=APPROVED_TEXT if to == "approved" else DENIED_TEXT,
         )
         if claimed is not None and to == "approved" and queue_wake:
-            await enqueue_wake(
-                session,
-                ContinuationRequest(
-                    tenant_id=claimed.tenant_id,
-                    platform=claimed.platform,  # pyright: ignore[reportArgumentType]
-                    parent_channel_id=claimed.channel_id,
-                    thread_id=claimed.thread_id,
-                    requester_account_id=claimed.requester_account_id,
-                    requester_external_user_id=claimed.requester_platform_user_id,
-                    target_ma_agent_id=claimed.executing_ma_agent_id,
-                    target_name=claimed.agent_name,
-                    requested_work=WAKE_SEED,
-                    reason="confirmed_call",
-                    # The presser is here: the wake turn is theirs, as attended as a mention.
-                    attended=True,
-                    idempotency_key=wake_key(claimed.id),
-                ),
-                available_at=now,
-            )
+            await enqueue_wake(session, build_call_continuation(claimed), available_at=now)
     if claimed is None:
         return CallPress(EXPIRED_TEXT if card.expires_at <= now else ANSWERED_TEXT, closed=True)
     log.info("host_call.pressed", card_id=str(card_id), action=action)
-    return CallPress(claimed.outcome or ANSWERED_TEXT, closed=True, approved=to == "approved")
+    return CallPress(
+        claimed.outcome or ANSWERED_TEXT, closed=True, approved=to == "approved", won=True
+    )
 
 
 #: Calls one Daimon tool over MCP with `token`; raises on transport or tool failure.
@@ -383,6 +390,8 @@ class ConfirmedCallRunner:
     clock: Callable[[], dt.datetime]
     #: The relay's `CallTool` for one connector key (`daimon.core.connector_relay`).
     call_connector: Callable[[str], CallTool] | None = None
+    #: The one approved call to run; None for every one of the person's in the thread.
+    card_id: uuid.UUID | None = None
 
 
 def confirmed_call_prefix(runner: ConfirmedCallRunner) -> Callable[[], Awaitable[str]]:
@@ -479,6 +488,7 @@ async def run_confirmed_calls(runner: ConfirmedCallRunner) -> str:
             thread_id=runner.thread_id,
             executing_agent_id=runner.executing_agent_id,
             requester_account_id=origin[0].account_id,
+            card_id=runner.card_id,
         )
     if not rows:
         return ""
@@ -615,8 +625,10 @@ def wake_prefix(
     platform: str,
     thread_id: str,
     target_ma_agent_id: str,
+    card_id: uuid.UUID | None = None,
 ) -> Callable[[], Awaitable[str]] | None:
-    """A `confirmed_call` wake's prefix hook: its thread's approved calls, in its own lease."""
+    """A `confirmed_call` wake's prefix hook: its thread's approved calls, or only `card_id`,
+    in its own lease."""
     from daimon.core.connector_relay import relay_url
     from daimon.core.ma_identity import derive_agent_uuid
 
@@ -636,5 +648,6 @@ def wake_prefix(
             call_tool=mcp_call_tool(str(mcp.public_url)),
             clock=lambda: dt.datetime.now(dt.UTC),
             call_connector=lambda key: mcp_call_tool(relay_url(str(mcp.public_url), key)),
+            card_id=card_id,
         )
     )

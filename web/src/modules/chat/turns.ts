@@ -7,10 +7,11 @@ import { toast } from "sonner"
 
 import { api, ApiError, qs, stream, upload } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
-import type { ChatSession, CreditMeter, Me } from "@/lib/types"
+import type { AgentRef, ChatSession, CreditMeter, Me } from "@/lib/types"
 import type { Card, CardAnswer, Msg, SessionDetail, StreamEvent } from "./types"
 
-type Thread = { messages: Msg[]; busy: boolean; reconnecting: boolean; next?: number; loadingEarlier: boolean }
+/** `agent` is the chat's agent as of these messages: it wrote each reply that names no other. */
+type Thread = { agent?: AgentRef; messages: Msg[]; busy: boolean; reconnecting: boolean; next?: number; loadingEarlier: boolean }
 const threads = new Map<string, Thread>()
 const ctrls = new Map<string, AbortController>()
 const subs = new Set<() => void>()
@@ -23,12 +24,22 @@ const set = (sid: string, fn: (t: Thread) => Thread) => {
 export const useThread = (sid?: string) =>
   useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f) } }, () => (sid && threads.get(sid)) || EMPTY)
 
+type Page = Pick<SessionDetail, "messages" | "next"> & Partial<Pick<SessionDetail, "session">>
+
+/** The thread under the agent a page came with. When that is another one, the replies already here keep the name they were shown under. */
+function under(t: Thread, d: Page): Thread {
+  const was = t.agent, agent = d.session?.agent ?? was
+  if (!was || !agent || was.id === agent.id) return { ...t, agent }
+  return { ...t, agent, messages: t.messages.map((m) => (m.role === "assistant" && !m.agent ? { ...m, agent: was.name } : m)) }
+}
+
 /** The newest page of a chat, with any earlier messages already loaded kept in front of it. */
-export function withDetail(t: Thread, d: Pick<SessionDetail, "messages" | "next">): Thread {
+export function withDetail(old: Thread, d: Page): Thread {
+  const t = under(old, d)
   const at = d.messages.length ? t.messages.findIndex((m) => m.id === d.messages[0]!.id) : -1
   return at > 0 ? { ...t, messages: [...t.messages.slice(0, at), ...d.messages] } : { ...t, messages: d.messages, next: d.next }
 }
-export const hydrate = (sid: string, d: Pick<SessionDetail, "messages" | "next">) => { if (!threads.get(sid)?.busy) set(sid, (t) => withDetail(t, d)) }
+export const hydrate = (sid: string, d: Page) => { if (!threads.get(sid)?.busy) set(sid, (t) => withDetail(t, d)) }
 
 /** Fetch the page before the oldest message shown and put it in front. */
 export async function loadEarlier(sid: string) {
@@ -37,7 +48,8 @@ export async function loadEarlier(sid: string) {
   set(sid, (cur) => ({ ...cur, loadingEarlier: true }))
   try {
     const d = await api.get<SessionDetail>(`/api/chat/sessions/${sid}${qs({ before: t.next })}`)
-    set(sid, (cur) => {
+    set(sid, (was) => {
+      const cur = under(was, d)
       const known = new Set(cur.messages.map((m) => m.id))
       return { ...cur, messages: [...d.messages.filter((m) => !known.has(m.id)), ...cur.messages], next: d.next }
     })
@@ -88,10 +100,11 @@ const patchLast = (sid: string, fn: (m: Msg) => Msg) =>
   set(sid, (t) => (t.messages.length ? { ...t, messages: [...t.messages.slice(0, -1), fn(t.messages[t.messages.length - 1]!)] } : t))
 const placeholder = (): Msg => ({ id: `tmp-${crypto.randomUUID()}`, role: "assistant", content: "", steps: [], created_at: new Date().toISOString(), streaming: true })
 
+const NOT_SENT = "c_err"
 /** A request the server refused says why in its own words; a dropped connection has none. */
 export function refusal(e: unknown): Card {
-  if (e instanceof ApiError && e.message) return { id: "c_err", kind: "refusal", title: "Not sent.", body: e.message }
-  return { id: "c_err", kind: "refusal", title: "Not sent.", body: "Connection lost.", help: "Try again in a moment." }
+  if (e instanceof ApiError && e.message) return { id: NOT_SENT, kind: "refusal", title: "Not sent.", body: e.message }
+  return { id: NOT_SENT, kind: "refusal", title: "Not sent.", body: "Connection lost.", help: "Try again in a moment." }
 }
 
 function apply(sid: string, e: StreamEvent) {
@@ -105,11 +118,12 @@ function apply(sid: string, e: StreamEvent) {
     })
   } else if (e.type === "delta") patchLast(sid, (m) => ({ ...m, content: m.content + e.text }))
   else if (e.type === "text") patchLast(sid, (m) => ({ ...m, content: e.text }))
+  else if (e.type === "agent") patchLast(sid, (m) => ({ ...m, agent: e.name }))
   else if (e.type === "card") patchLast(sid, (m) => ({ ...m, card: e.card }))
   else if (e.type === "done") patchLast(sid, () => e.message)
   else if (e.type === "settled") {
-    // A card answered with no follow-up: the card's message is updated, and the placeholder goes.
-    set(sid, (t) => ({ ...t, messages: t.messages.slice(0, -1).map((m) => (m.id === e.message?.id ? e.message : m)) }))
+    // A card answered with no follow-up: the card's message is updated, still under the name it was shown with, and the placeholder goes.
+    set(sid, (t) => ({ ...t, messages: t.messages.slice(0, -1).map((m) => (m.id === e.message?.id ? { ...e.message, agent: e.message.agent ?? m.agent } : m)) }))
   }
 }
 
@@ -198,6 +212,9 @@ async function run(qc: QueryClient, sid: string, path: string, { body, from, ret
   if (ctrls.get(sid) === ctrl) ctrls.delete(sid)
   if (threads.has(sid)) set(sid, (t) => ({ ...t, busy: false, reconnecting: false }))
   qc.invalidateQueries({ queryKey: ["chat", "sessions"] })
+  // A saved refusal can mean that another agent answers now: read who, for the box. A "Not sent." is kept nowhere else.
+  const card = threads.get(sid)?.messages.at(-1)?.card
+  if (card?.kind === "refusal" && card.id !== NOT_SENT) void qc.invalidateQueries({ queryKey: ["chat", "session", sid], exact: true })
 }
 
 /** Re-attach to a turn still running on the server (after a reload or from another tab). */
@@ -205,8 +222,8 @@ export function resume(qc: QueryClient, sid: string, from: string) {
   if (!ctrls.has(sid)) void run(qc, sid, `/api/chat/sessions/${sid}/stream`, { from })
 }
 
-/** `prepare` runs before the post (a page saving its pending edits); `context` is read after it and sent with the message. */
-export type SendOpts = { prepare?: () => Promise<void>; context?: () => Record<string, unknown> }
+/** `prepare` runs before the post (a page saving its pending edits); `context` is read after it and sent with the message. `agent` is the one shown by the box: no other reads the message. */
+export type SendOpts = { prepare?: () => Promise<void>; context?: () => Record<string, unknown>; agent?: string }
 
 export function send(qc: QueryClient, sid: string, content: string, files: File[] = [], opts: SendOpts = {}) {
   const id = crypto.randomUUID()
@@ -218,7 +235,7 @@ export function send(qc: QueryClient, sid: string, content: string, files: File[
   // Files upload first; the message names them by id. The message id makes a retried post safe.
   const body = async () => {
     await opts.prepare?.()
-    return { id, content, attachments: await Promise.all(files.map(upload)), ...(opts.context && { context: opts.context() }) }
+    return { id, content, agent_id: opts.agent, attachments: await Promise.all(files.map(upload)), ...(opts.context && { context: opts.context() }) }
   }
   return run(qc, sid, `/api/chat/sessions/${sid}/messages`, { body, retry: true, sent: (d) => d.messages.some((m) => m.id === id) })
 }
@@ -232,9 +249,12 @@ export function answer(qc: QueryClient, sid: string, cardId: string, a: CardAnsw
   return run(qc, sid, `/api/chat/sessions/${sid}/cards/${cardId}`, { body: async () => a, sent })
 }
 
-/** The refusal card's way back: the agent answers on Claude again; says what changed. */
-export async function switchBack(qc: QueryClient, sid: string) {
-  const { line } = await api.post<{ line: string }>(`/api/chat/sessions/${sid}/switch-back`)
+/** The refusal card's way back: `agent`, the one the card is about, answers on Claude again; says what changed. */
+export async function switchBack(qc: QueryClient, sid: string, agent: string) {
+  const { line } = await api.post<{ line: string }>(`/api/chat/sessions/${sid}/switch-back`, { agent_id: agent }).catch((e: unknown) => {
+    void qc.invalidateQueries({ queryKey: ["chat", "session", sid] })   // another agent may answer by now
+    throw e
+  })
   await refetchThread(sid).catch(() => undefined)
   void qc.invalidateQueries({ queryKey: ["chat", "sessions"] })
   return line

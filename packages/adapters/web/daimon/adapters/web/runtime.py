@@ -91,7 +91,6 @@ class WebRuntime:
     deployment_default: DeploymentDefault = DeploymentDefault()
     skill_descriptions: Mapping[str, str] = field(default_factory=dict[str, str])
     agent_templates: Sequence[AgentSpec] = ()
-    agents: AgentDirectory = field(default_factory=AgentDirectory)
     # When skill versions were made, for the agent GitHub panel.
     github_version_times: VersionTimeCache = field(default_factory=VersionTimeCache)
     # Signs who a chat sign-in is, for node token exchanges; None where no node is set.
@@ -102,6 +101,11 @@ class WebRuntime:
     )
     # Artifact page calls, on a small pool of their own so a busy page never starves chat.
     page_sessionmaker: async_sessionmaker[AsyncSession] | None = None
+
+    @cached_property
+    def agents(self) -> AgentDirectory:
+        """Each workspace's agents; the turns' own list, so that a chat asks the provider once."""
+        return AgentDirectory() if self.turns is None else self.turns.agents
 
     @cached_property
     def call_deps(self) -> CallDeps | None:

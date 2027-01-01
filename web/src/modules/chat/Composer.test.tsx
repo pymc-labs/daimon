@@ -17,7 +17,7 @@ describe("Composer files", () => {
     fireEvent.drop(screen.getByRole("textbox", { name: "Message" }), { dataTransfer: { files: [doc], types: ["Files"] } })
     expect(await screen.findByText("notes.txt")).toBeInTheDocument()
     await userEvent.click(screen.getByRole("button", { name: "Send" }))
-    expect(send).toHaveBeenCalledWith("", [doc])
+    expect(send).toHaveBeenCalledWith("", [doc], undefined)
   })
 
   it("shows no paperclip and ignores dropped and pasted files when not allowed", () => {
@@ -37,5 +37,18 @@ describe("Composer send", () => {
     const box = screen.getByRole("textbox", { name: "Message" })
     await userEvent.type(box, "hello{Enter}")
     expect(box).toHaveValue("hello")
+  })
+
+  it("sends a suggestion to the agent shown when it was picked", async () => {
+    const send = vi.fn()
+    const box = (agent: string, fill?: { text: string; id: number }) => <Composer onSend={send} busy={false} placeholder="Message" picker={null} canAttach agent={agent} fill={fill} />
+    const { rerender } = render(box("ag_1"))
+    await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "my own words")
+    rerender(box("ag_2"))
+    const picked = { text: "Add a step", id: 1 }
+    rerender(box("ag_2", picked))
+    rerender(box("ag_3", picked))
+    await userEvent.click(screen.getByRole("button", { name: "Send" }))
+    expect(send.mock.calls).toEqual([["Add a step", [], "ag_2"]])
   })
 })

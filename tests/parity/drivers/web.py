@@ -49,7 +49,7 @@ from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
-from daimon.core.config import Settings, WebSettings
+from daimon.core.config import McpSettings, Settings, WebSettings
 from daimon.core.confirmation import ConfirmationHook, ConfirmationPrompt
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
@@ -77,6 +77,7 @@ from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TextBlock, TurnState
+from daimon.testing.sim.vaults import Vaults
 from daimon.testing.turn_router import AGENT_ID, ENV_ID
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import (
@@ -84,7 +85,7 @@ from mux.testing.drivers.anthropic.ma_models import (
     DEFAULT_ENV_NAME,
     ma_session,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .protocol import CapturedMessage, NativeFlag, PressResult
@@ -97,6 +98,8 @@ _TURN_DEFAULT = DeploymentDefault(agent_name=DEFAULT_AGENT_NAME, environment_nam
 _ASKING = "Let me check with you first."
 #: What it says once it has raised a host call card.
 _WAITING = "Waiting for your answer."
+#: What it says in the turn a press wakes, once the approved call has run.
+_RAN = "It has run."
 #: Upper bound for running turns to end when the driver closes; open cards are denied first.
 _DRAIN_S = 10.0
 
@@ -412,6 +415,12 @@ class WebDriver:
             database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
         )
         settings.defaults_root = Path(self._stack.enter_context(tempfile.TemporaryDirectory()))
+        # An approved call runs only where Daimon's own server is set up.
+        settings.mcp = McpSettings(
+            public_url=HttpUrl("https://mcp.example.com/mcp"), jwt_secret=SecretStr("s" * 32)
+        )
+        for method, path, serve in Vaults().routes():
+            router.add(method, path, serve)
         web = WebSettings(public_url=_PUBLIC_URL, render_interval_s=0.01)  # pyright: ignore[reportArgumentType]
         deps = build_turn_deps(
             settings,
@@ -459,7 +468,10 @@ class WebDriver:
         **_rest: object,
     ) -> RunOutcome:
         """The model step of one turn: the step its chat was given."""
-        match self._steps.pop(thread_id.removeprefix("web:")):
+        match self._steps.pop(thread_id.removeprefix("web:"), None):
+            case None:
+                await self._run_approved(thread_id)
+                said = _said(_RAN)
             case _Ask(prompt=prompt):
                 assert confirm_write is not None, "a chat turn carries the confirmation hook"
                 await lifecycle.on_render(_said(_ASKING))
@@ -475,6 +487,24 @@ class WebDriver:
             mapping_id=prepared.mapping_id,
             recovered=False,
         )
+
+    async def _run_approved(self, thread_id: str) -> None:
+        """Run the thread's approved call, as Daimon's own server does in the turn a press wakes."""
+        assert self._sessionmaker is not None
+        async with self._sessionmaker.begin() as db:
+            waiting = await host_call_cards.list_unbegun(db, platform="web")
+            [call] = [row for row in waiting if row.thread_id == thread_id]
+            taken = await host_call_cards.consume(
+                db,
+                card_id=call.id,
+                tool_name=call.tool_name,
+                args_digest=call.args_digest,
+                executing_agent_id=call.executing_agent_id,
+                requester_account_id=call.requester_account_id,
+                now=self._clock(),
+            )
+            assert taken is not None, "the approved call waits for its turn"
+            await host_call_cards.finish(db, card_id=call.id, status="applied", outcome=_RAN)
 
     async def _client(self, user_id: str) -> httpx.AsyncClient:
         """`user_id` signed in on a client of their own, a member of the workspace."""

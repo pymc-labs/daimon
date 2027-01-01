@@ -8,10 +8,12 @@ person must own the agent or be an admin to move it off its provider, unless its
 
 from __future__ import annotations
 
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.agent_access import actor_of, change_deps
 from daimon.adapters.web.caller import WebCaller
 from daimon.adapters.web.runtime import WebRuntime
+from daimon.core.agent_github import agent_name_of
 from daimon.core.channel_backend import BackendActor, load_backend_agent
 from daimon.core.model_switch import SwitchRefusal
 from daimon.core.stores.domain import WebThreadRow
@@ -50,14 +52,20 @@ class Picked(BaseModel):
     note: str
 
 
-async def thread_pick(runtime: WebRuntime, caller: WebCaller, thread: WebThreadRow) -> ThreadPick:
-    """The pick for this chat's agent, as this person."""
+async def thread_pick(
+    runtime: WebRuntime, caller: WebCaller, answering: BetaManagedAgentsAgent
+) -> ThreadPick:
+    """The pick for the agent that answers this chat now, as this person."""
     deps = change_deps(runtime, caller)
     if deps.backends is None:
         raise HTTPException(status_code=409, detail="Choosing a model is turned off here.")
     tenant_id = caller.person.tenant_id
     agent = await load_backend_agent(
-        deps.edit.client, runtime.sessionmaker, tenant_id=tenant_id, agent_name=thread.agent_name
+        deps.edit.client,
+        runtime.sessionmaker,
+        tenant_id=tenant_id,
+        agent_name=agent_name_of(answering),
+        actual_agent=answering,
     )
     actor = actor_of(caller)
     return ThreadPick(
@@ -66,17 +74,20 @@ async def thread_pick(runtime: WebRuntime, caller: WebCaller, thread: WebThreadR
         settings=runtime.settings,
         agent=agent,
         actor=BackendActor(tenant_id=tenant_id, account_id=actor.account_id, subject=actor.subject),
-        ma_agent_id=thread.agent_id,
+        ma_agent_id=answering.id,
         platform="web",
         platform_user_id=str(caller.person.id),
     )
 
 
 async def thread_models(
-    runtime: WebRuntime, caller: WebCaller, thread: WebThreadRow
+    runtime: WebRuntime,
+    caller: WebCaller,
+    thread: WebThreadRow,
+    answering: BetaManagedAgentsAgent,
 ) -> ThreadModels:
     """Every model this chat can run on, priced, and the one it has picked."""
-    pick = await thread_pick(runtime, caller, thread)
+    pick = await thread_pick(runtime, caller, answering)
     picker = await thread_model_picker(pick)
     async with runtime.sessionmaker() as db:
         chosen = await get_thread_choice(
@@ -104,6 +115,7 @@ async def keep_thread_model(
     runtime: WebRuntime,
     caller: WebCaller,
     thread: WebThreadRow,
+    answering: BetaManagedAgentsAgent,
     *,
     value: str,
 ) -> Picked:
@@ -117,7 +129,7 @@ async def keep_thread_model(
             choice="default",
         )
         return Picked(model=change.model_id, note=change.note)
-    pick = await thread_pick(runtime, caller, thread)
+    pick = await thread_pick(runtime, caller, answering)
     done = await pick_thread(
         pick, pick_value(value), thread_id=thread_key(thread.id), admin=is_admin(caller.role)
     )

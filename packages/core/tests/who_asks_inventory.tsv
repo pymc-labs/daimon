@@ -85,6 +85,8 @@ packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._roster|
 packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._without_hidden_places|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/teams/daimon/adapters/teams/thread_reader.py|ThreadReader._attach|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/teams/daimon/adapters/teams/thread_reader.py|ThreadReader.read_media|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/web/daimon/adapters/web/answering.py|answering_id|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/adapters/web/daimon/adapters/web/answering.py|answering_id|resolve|1|person|context|the asking person determines the routed answer or access
 packages/adapters/web/daimon/adapters/web/routines.py|place_agent|answering|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|1|other||this call does not choose a person-facing room answer
 packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|2|other||this call does not choose a person-facing room answer

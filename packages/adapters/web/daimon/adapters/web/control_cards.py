@@ -7,17 +7,20 @@ call has no wake poller on the web: the press's own reply is the wake turn.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 
 import structlog
 from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.core import host_calls
 from daimon.core.config import Settings
+from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.stores import host_call_cards
 from daimon.core.stores import web_chat as chat_store
@@ -32,6 +35,10 @@ log = structlog.get_logger(__name__)
 PREFIXES: Final = ("hcc:", "bsw:")
 NOT_YOURS: Final = "Only the person who asked can answer this."
 UNAVAILABLE: Final = "This card is unavailable. Ask again to redo it."
+#: A call's status once a person answered it, and how its card reads then.
+_ANSWERED: Final = {
+    "denied": False, "approved": True, "executing": True, "applied": True, "failed": True,
+}  # fmt: skip
 
 
 class ControlRefused(Exception):
@@ -40,11 +47,12 @@ class ControlRefused(Exception):
 
 @dataclass(frozen=True)
 class ControlAnswered:
-    """A closing press: the message showing the settled card, and the agent whose wake
-    turn runs the approved call (None when nothing waits)."""
+    """A closing press: the message showing the settled card, and the wake whose turn runs
+    the approved call `call_id` (None when nothing waits)."""
 
     message: WebMessageRow | None
-    wake_agent: str | None
+    follow_up: ContinuationRequest | None
+    call_id: uuid.UUID | None = None
 
 
 def is_control_card(card_id: str) -> bool:
@@ -77,6 +85,60 @@ async def show_card(
             )
 
 
+async def close_unrun(
+    sessionmaker: async_sessionmaker[AsyncSession], call_id: uuid.UUID, thread_id: uuid.UUID | None
+) -> bool:
+    """Close an approved call that never began, and its card with it, so that nothing runs it."""
+    try:
+        async with sessionmaker.begin() as session:
+            closed = await host_call_cards.fail_approved(
+                session, card_id=call_id, outcome=host_calls.NOT_RUN_TEXT
+            )
+            if closed and thread_id is not None:
+                card_id = f"{PREFIXES[0]}{call_id}"
+                await _write_card(
+                    session, thread_id, card_id, host_calls.NOT_RUN_TEXT, approved=False
+                )
+    except Exception:
+        log.exception("web.control_card.close_failed")
+        return False
+    if closed:
+        log.info("web.control_card.not_run")
+    return closed
+
+
+async def close_all_unrun(sessionmaker: async_sessionmaker[AsyncSession]) -> int:
+    """`close_unrun` for each call an earlier process left. Before requests are taken, no turn
+    can begin one."""
+    async with sessionmaker() as session:
+        left = await host_call_cards.list_unbegun(session, platform="web")
+    return sum([await close_unrun(sessionmaker, c.id, _thread_uuid(c.thread_id)) for c in left])
+
+
+async def _write_card(
+    session: AsyncSession,
+    thread_id: uuid.UUID,
+    card_id: str,
+    text: str,
+    *,
+    approved: bool,
+    won: bool = True,
+) -> WebMessageRow | None:
+    message = await chat_store.get_card_message(session, thread_id=thread_id, card_id=card_id)
+    card = None if message is None else message.blocks.card
+    if message is None or not isinstance(card, WebApprovalCard):
+        return None
+    if not won and card.state != "pending":
+        return message
+    settled = card.model_copy(
+        update={"state": "approved" if approved else "denied", "footer": text}
+    )
+    blocks = message.blocks.model_copy(update={"card": settled})
+    if won:
+        await chat_store.update_blocks(session, message_id=message.id, blocks=blocks)
+    return message.model_copy(update={"blocks": blocks})
+
+
 class WebControlCards:
     """Raises and answers this process's call and switch cards."""
 
@@ -85,10 +147,12 @@ class WebControlCards:
         settings: Settings,
         deps: TurnDeps,
         lifecycle_of: Callable[[uuid.UUID], WebTurnLifecycle | None],
+        spawn: Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]],
     ) -> None:
         self._settings = settings
         self._deps = deps
         self._lifecycle_of = lifecycle_of
+        self._spawn = spawn
 
     async def raise_card(self, notice: WebControlNotice) -> None:
         thread_id = _thread_uuid(notice.thread_id)
@@ -104,7 +168,7 @@ class WebControlCards:
         await show_card(self._deps.sessionmaker, self._lifecycle_of, thread_id, card)
         log.info("web.control_card.raised")
 
-    async def answer(
+    async def _answer(
         self,
         *,
         thread: WebThreadRow,
@@ -129,7 +193,7 @@ class WebControlCards:
         now = datetime.now(UTC)
         deps = self._deps
         approved = choice == "approve"
-        wake_agent: str | None = None
+        follow_up: ContinuationRequest | None = None
         if kind == "hcc":
             async with deps.sessionmaker() as session:
                 row = await host_call_cards.get_card(
@@ -153,31 +217,99 @@ class WebControlCards:
             )
             if press is None or not press.closed:
                 raise ControlRefused(NOT_YOURS if press is None else press.text)
+            if not press.won and (earlier := await self._answered_before(thread, card_id, record)):
+                return earlier
             text, settled = press.text, press.approved
-            wake_agent = row.executing_ma_agent_id if press.approved else None
+            follow_up = host_calls.build_call_continuation(row) if press.approved else None
         elif kind == "bsw":
             # Switches apply at once now: an older card only closes as expired.
             text, settled = host_calls.EXPIRED_TEXT, False
         else:
             raise ControlRefused(NOT_YOURS)
         log.info("web.control_card.answered", kind=kind, settled=settled)
-        message = await self._settle(thread.id, card_id, text, approved=settled)
-        return ControlAnswered(message=message, wake_agent=wake_agent)
+        try:
+            message = await self._settle(thread.id, card_id, text, approved=settled)
+        except Exception:
+            if follow_up is not None:
+                await self.close_unrun(record, thread.id)
+            raise
+        return ControlAnswered(
+            message=message,
+            follow_up=follow_up,
+            call_id=None if follow_up is None else record,
+        )
+
+    async def _answered_before(
+        self, thread: WebThreadRow, card_id: str, record: uuid.UUID
+    ) -> ControlAnswered | None:
+        """The card as the press that answered it left it, or is about to; None when nobody
+        answered it and it has only ended."""
+        async with self._deps.sessionmaker() as session:
+            row = await host_call_cards.get_card(
+                session, tenant_id=thread.tenant_id, card_id=record
+            )
+        if row is None or (approved := _ANSWERED.get(row.status)) is None:
+            return None
+        text = row.outcome or host_calls.ANSWERED_TEXT
+        approved = approved and text != host_calls.NOT_RUN_TEXT
+        message = await self._settle(thread.id, card_id, text, approved=approved, won=False)
+        return ControlAnswered(message=message, follow_up=None)
+
+    @asynccontextmanager
+    async def pressed(
+        self,
+        *,
+        thread: WebThreadRow,
+        card_id: str,
+        clicker: str,
+        is_admin: bool,
+        choice: CardChoice,
+    ) -> AsyncIterator[ControlAnswered]:
+        """Press the card, and close an approved call if the steps to its turn fail or are
+        cancelled. One task holds the press until its turn has started or the call is closed:
+        cancelling the request never stops it half-way, and a shutdown waits for it."""
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[ControlAnswered] = loop.create_future()
+        started: asyncio.Future[bool] = loop.create_future()
+
+        async def hold() -> None:
+            try:
+                answer = await self._answer(
+                    thread=thread,
+                    card_id=card_id,
+                    clicker=clicker,
+                    is_admin=is_admin,
+                    choice=choice,
+                )
+            except Exception as failed:  # a press that failed has closed its own call
+                if not answered.done():
+                    answered.set_exception(failed)
+                return
+            except asyncio.CancelledError:  # a shutdown's wait is over
+                answered.cancel()
+                raise
+            if not answered.done():
+                answered.set_result(answer)
+            if answer.call_id is not None and not await started:
+                await self.close_unrun(answer.call_id, thread.id)
+
+        holding = self._spawn(hold())
+        try:
+            yield await answered
+        except BaseException:
+            started.set_result(False)
+            await asyncio.shield(holding)
+            raise
+        started.set_result(True)
+
+    async def close_unrun(self, call_id: uuid.UUID, thread_id: uuid.UUID) -> None:
+        """The approved call's own turn is over: if it never ran the call, no later one may."""
+        await close_unrun(self._deps.sessionmaker, call_id, thread_id)
 
     async def _settle(
-        self, thread_id: uuid.UUID, card_id: str, text: str, *, approved: bool
+        self, thread_id: uuid.UUID, card_id: str, text: str, *, approved: bool, won: bool = True
     ) -> WebMessageRow | None:
-        """Show the card as answered, with what happened in its footer."""
+        """Show the card as answered, with what happened in its footer. Only the press that
+        `won` writes it; to another it reads as it is, or as it is about to be."""
         async with self._deps.sessionmaker.begin() as session:
-            message = await chat_store.get_card_message(
-                session, thread_id=thread_id, card_id=card_id
-            )
-            card = None if message is None else message.blocks.card
-            if message is None or not isinstance(card, WebApprovalCard):
-                return None
-            settled = card.model_copy(
-                update={"state": "approved" if approved else "denied", "footer": text}
-            )
-            blocks = message.blocks.model_copy(update={"card": settled})
-            await chat_store.update_blocks(session, message_id=message.id, blocks=blocks)
-            return message.model_copy(update={"blocks": blocks})
+            return await _write_card(session, thread_id, card_id, text, approved=approved, won=won)

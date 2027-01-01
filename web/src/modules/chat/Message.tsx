@@ -131,7 +131,7 @@ function Feedback({ m }: { m: Msg }) {
 export function AssistantMessage({ m, agent, first, last, busy, onAnswer, onSwitchBack }: {
   m: Msg; agent: AgentRef; first: boolean; last: boolean; busy: boolean
   onAnswer: (card: Card, a: CardAnswer) => void
-  onSwitchBack?: () => Promise<string>
+  onSwitchBack?: (agent: string) => Promise<string>
 }) {
   const done = !m.streaming && !!m.content && !m.card && !m.stopped
   return (

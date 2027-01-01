@@ -12,9 +12,9 @@ export type ModelOption = { value: string; label: string; group?: string; hint?:
  * Every offered model under its provider, behind a search box that filters on the label,
  * the provider and the id. `trigger` is the element that opens it.
  */
-export function ModelPicker({ options, current, onPick, trigger, disabled, align = "start", onOpenChange }: {
+export function ModelPicker({ options, current, onPick, trigger, disabled, align = "start", empty = "No match", onOpenChange }: {
   options: ModelOption[]; current?: string | null; onPick: (value: string) => void
-  trigger: React.ReactNode; disabled?: boolean; align?: "start" | "end"; onOpenChange?: (open: boolean) => void
+  trigger: React.ReactNode; disabled?: boolean; align?: "start" | "end"; /** Shown when nothing can be picked. */ empty?: React.ReactNode; onOpenChange?: (open: boolean) => void
 }) {
   const [open, setOpen] = useState(false)
   const item = (o: ModelOption) => (
@@ -32,7 +32,7 @@ export function ModelPicker({ options, current, onPick, trigger, disabled, align
         <Command>
           <CommandInput placeholder="Search models" />
           <CommandList className="max-h-72">
-            <CommandEmpty>No match</CommandEmpty>
+            <CommandEmpty>{empty}</CommandEmpty>
             {loose.length > 0 && <CommandGroup>{loose.map(item)}</CommandGroup>}
             {byProvider(options.filter((o) => o.group), (o) => o.group!).map((g) => (
               <CommandGroup key={g.provider} heading={g.name}>{g.models.map(item)}</CommandGroup>
