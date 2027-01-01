@@ -30,6 +30,7 @@ from daimon.core.workflows import runs, service
 from daimon.core.workflows.agent_step import AgentStepExecutor, running_step_limits
 from daimon.core.workflows.connected import step_server, turn_of_run
 from daimon.core.workflows.service import Env
+from daimon.core.workflows.tool_declarations import LEGACY_STEPS
 from daimon.testing.workflows import NOW, World, make_world
 from pydantic import JsonValue
 from sqlalchemy import event, text
@@ -506,7 +507,7 @@ async def test_no_other_step_asks_the_gate_as_it_starts(
     if kind != "ordinary":
         step |= {
             "contained": {"profile": "closed"}, "session": "fresh", "untrusted_waiver": "Alone.",
-            "tools": ["daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"],
+            "tools": sorted(LEGACY_STEPS[0].tools),
         }  # fmt: skip
     each = {"kind": "for_each", "items": "${{ ['item_1'] }}", "do": step, "next": "f"}
     world = await make_world(db_session, {"a": each, "f": {"kind": "finish"}}, "a")
