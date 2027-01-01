@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 import uuid
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
 from typing import Final, Literal
@@ -40,7 +40,12 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
 from daimon.core.stores.tenants import tenant_by_workspace
-from daimon.core.tool_safety import DeclaredPolicy, operator_denied_key
+from daimon.core.tool_safety import (
+    CompanyServer,
+    DeclaredPolicy,
+    ToolSafetyPolicy,
+    operator_denied_key,
+)
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -211,24 +216,30 @@ async def declared_policy(
 ) -> DeclaredPolicy:
     """The tool policy, reading each data server tool as its server declares it, not by its
     name, under every name the workspace's agents have for the server. An operator's write pin
-    still makes a write of a read."""
+    still makes a write of a read. The tools for contained steps come only from the workspace's own
+    signed connections."""
     policy, doors = settings.tool_safety, settings.mcp_identity.doors
     effects = dict(policy.effects)
     usable: dict[str, Literal["read", "write", "unusable"]] = {}
-    contained: dict[str, Literal["read", "write", "unusable"]] = {}
+    company: dict[str, CompanyServer] = {}
     names = {door.name: {door.name} for door in doors}
-    levels: dict[str, dict[str, Level | None]] = {}
     if doors:
         conns = await store.list_connections(session, tenant_id=tenant_id)
         signed = {conn.id: names.get(conn.signed_server or "") for conn in conns}
+        called = {conn.id: {conn.key} for conn in conns}
         for move in await connection_moves.list_moves(session, tenant_id=tenant_id):
-            known = signed.get(move.connection_id) if move.connection_id else None
-            if move.undone_at is None and known is not None:
+            conn_id = move.connection_id
+            if conn_id is None or conn_id not in called or move.undone_at is not None:
+                continue
+            called[conn_id].add(move.name)
+            if (known := signed[conn_id]) is not None:
                 known.add(move.name)
         for conn in conns:
-            if (own := _door_of(settings.mcp_identity, conn)) and own.door.step_tools:
+            own = None if conn.withdrawn else _door_of(settings.mcp_identity, conn)
+            if own is not None:
                 rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-                levels[own.name] = {row.name: row.level for row in rows}
+                levels: dict[str, Level | None] = {row.name: row.level for row in rows}
+                company[own.name] = _company(policy, own, called[conn.id], levels)
     for server in doors:
         for (tool, kind), name in product(server.door.tools, sorted(names[server.name])):
             both, key = (server.name, name), f"{name}/{tool}"
@@ -250,21 +261,33 @@ async def declared_policy(
                     operator_denied_key(policy, server_name=n, tool_name=tool) for n in both
                 )
                 usable[key] = "write" if runs and not denied else "unusable"
-        for (tool, step), name in product(server.door.step_tools.items(), names[server.name]):
-            both, key = (server.name, name), f"{name}/{tool}"
-            level = levels.get(server.name, {}).get(tool)
-            pinned = any(
-                policy.effects.get(f"{n}/{tool}", policy.effects.get(n)) == "write" for n in both
-            )
-            denied = any(operator_denied_key(policy, server_name=n, tool_name=tool) for n in both)
-            # A read that the operator has asked about: nobody is there to say yes.
-            asks = pinned and step.kind == "read"
-            effects[key] = "write" if pinned else step.kind
-            contained[key] = (
-                step.kind if step_may_use(level) and not (denied or asks) else "unusable"
-            )
     return DeclaredPolicy.model_validate(
-        {**policy.model_dump(), "effects": effects, "data_tools": usable, "step_tools": contained}
+        {**policy.model_dump(), "effects": effects, "data_tools": usable, "company": company}
+    )
+
+
+def _company(
+    policy: ToolSafetyPolicy,
+    server: DoorServer,
+    names: set[str],
+    levels: Mapping[str, Level | None],
+) -> CompanyServer:
+    """The server as its declaration has it, less what the operator, under its own name or any of
+    `names`, or an admin's level keeps from a contained step."""
+    named = {server.name, *names}
+
+    def use(tool: str, kind: Literal["read", "write"]) -> Literal["read", "write", "unusable"]:
+        # A read that the operator has asked about: nobody is there to say yes.
+        asks = kind == "read" and any(
+            policy.effects.get(f"{n}/{tool}", policy.effects.get(n)) == "write" for n in named
+        )
+        denied = any(operator_denied_key(policy, server_name=n, tool_name=tool) for n in named)
+        return "unusable" if asks or denied or not step_may_use(levels.get(tool)) else kind
+
+    return CompanyServer(
+        names=frozenset(names),
+        tools=frozenset(dict(server.door.tools)),
+        steps={name: use(name, tool.kind) for name, tool in server.door.step_tools.items()},
     )
 
 

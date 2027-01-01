@@ -69,6 +69,7 @@ from daimon.core.workflows.preflight import (
     step_provider,
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
+from daimon.core.workflows.signed_step import signed_tools
 from daimon.core.workflows.spec import (
     MACHINE_TRIGGERS,
     ActionNode,
@@ -88,7 +89,7 @@ from daimon.core.workflows.spec import (
     slug,
     spec_hash,
 )
-from daimon.core.workflows.taint import Catalog, data_tools, named_tools, step_tools, tool_label
+from daimon.core.workflows.taint import Catalog, data_tools, named_tools, tool_label
 from daimon.core.workflows.templates import load_template
 from daimon.core.workflows.tool_client import own_server_url
 from daimon.core.workflows.validate import (
@@ -661,12 +662,13 @@ async def _access_warnings(
         workflow.owner_account_id not in (None, maker)
         or (shared and any(r.role != "viewer" and r.account_id != maker for r in access))
     )
-    known = {*data_tools(catalog), *step_tools(catalog)}
+    known = data_tools(catalog).keys()
     steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
     shown = {
         k: "company data this step reads"
         for k, n in steps.items()
-        if isinstance(n, AgentNode | ActionNode) and not known.isdisjoint(named_tools(n))
+        if isinstance(n, AgentNode | ActionNode)
+        and (signed_tools(n) or not known.isdisjoint(named_tools(n)))
     } | {
         k: "work emails this step lists"
         for k, n in steps.items()

@@ -1120,6 +1120,19 @@ class ToolSafetyPolicy(BaseModel):
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 
 
+class CompanyServer(BaseModel):
+    """A company data server that a workspace has a signed connection to, as it is declared."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: What the workspace's agents call it.
+    names: frozenset[str]
+    #: Its tools for everyone, maybe none.
+    tools: frozenset[str]
+    #: The tools only a contained step may use, and what one may do with each.
+    steps: dict[str, Literal["read", "write", "unusable"]]
+
+
 class DeclaredPolicy(ToolSafetyPolicy):
     """The operator's policy with each company data server's tools read as declared."""
 
@@ -1128,9 +1141,10 @@ class DeclaredPolicy(ToolSafetyPolicy):
     data_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
         default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
     )
-    #: The same of the tools only a contained step may use, none of them in `data_tools`.
-    step_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
-        default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
+    #: The workspace's own company data servers, by the name each connection is signed under. A
+    #: workspace without that connection has none, whatever its servers are called.
+    company: dict[str, CompanyServer] = Field(
+        default_factory=dict[str, CompanyServer], exclude=True
     )
 
 

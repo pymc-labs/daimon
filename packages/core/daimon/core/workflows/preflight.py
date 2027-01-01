@@ -47,6 +47,7 @@ from daimon.core.workflows.expressions import expressions_in
 from daimon.core.workflows.features import WorkflowFeatures
 from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.lanes import agent_of
+from daimon.core.workflows.signed_step import signed_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -362,9 +363,8 @@ async def provider_refusals(
         self_hosted = provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS)
         named = named_tools(inner) if self_hosted else []
         if named and company is None:
-            policy = await declared_policy(session, settings, place.tenant_id)
-            company = {**policy.data_tools, **policy.step_tools}
-        if any(tool in (company or {}) for tool in named):
+            company = (await declared_policy(session, settings, place.tenant_id)).data_tools
+        if any(tool in (company or {}) for tool in named) or (self_hosted and signed_tools(inner)):
             message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))
         elif isinstance(inner, AgentNode) and (

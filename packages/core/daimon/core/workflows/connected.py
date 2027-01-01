@@ -35,7 +35,7 @@ from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import Sessions, StepWork
 from daimon.core.workflows.signed_step import signed_tools
 from daimon.core.workflows.spec import ActionNode, AgentNode
-from daimon.core.workflows.taint import reads_company_data
+from daimon.core.workflows.taint import named_tools, reads_company_data
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Daimon's tools that show an agent its connections, or read what is not a tool.
@@ -127,7 +127,10 @@ async def turn_of_run(
         step = "action"
     task: tuple[TaskKind, str] = ("workflow", str(run.workflow_id))
     turn = await owner_turn(session, place, agent_id, task=task, step=step)
-    return replace(turn, step_tools=signed_tools(work.node) if step == "closed" else frozenset())
+    if step != "closed" or not isinstance(work.node, AgentNode):
+        return turn
+    # Less those its `writes` refuse, which it is not offered either.
+    return replace(turn, step_tools=signed_tools(work.node).intersection(named_tools(work.node)))
 
 
 @dataclass(frozen=True, slots=True)

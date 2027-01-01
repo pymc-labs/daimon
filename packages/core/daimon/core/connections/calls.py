@@ -757,14 +757,15 @@ async def _tool_rows(
     """The connection's tools for the caller the server `listed` them for, each with its level
     (`review.as_listed`). `asked` is False where the server was not: what is `listed` and not
     stored yet then counts as listed for the first time (`review.first_listed`). For a `closed`
-    step a level that it may not use is none (`declared.step_may_use`)."""
+    step a level only refuses (`declared.step_may_use`): what its publisher did not approve asks
+    first, whatever a row from before gives."""
     async with deps.upstream.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     if not asked:
         rows += review.first_listed(conn, rows, listed)
-    if closed:  # Before an unset level is filled in, which reads the same as one an admin set.
+    if closed:
         rows = [
-            r if step_may_use(r.level) else r.model_copy(update={"level": "none"}) for r in rows
+            r.model_copy(update={"level": None if step_may_use(r.level) else "none"}) for r in rows
         ]
     return within(deps.upstream.identity, conn, review.as_listed(conn, rows, listed))
 

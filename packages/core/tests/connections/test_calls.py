@@ -715,30 +715,31 @@ async def test_only_a_running_steps_own_tool_may_end_it(scene: Scene) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool", "level", "runs"),
+    ("tool", "level", "rule", "runs"),
     [
-        ("read_item", "full", True),
-        ("read_item", "ask", False),
-        ("read_item", "none", False),
-        ("finish", None, True),
-        ("finish", "ask", False),
-        ("finish", "none", False),
+        ("read_item", None, "allow", True),
+        ("read_item", "full", "allow", True),
+        ("read_item", "ask", "allow", False),
+        ("read_item", "none", "allow", False),
+        ("finish", None, "alone", True),
+        ("finish", "full", "alone", True),
+        ("finish", "ask", "alone", False),
+        ("finish", "none", "alone", False),
+        ("finish", None, "allow", False),
+        ("finish", "full", "allow", False),
     ],
 )
 async def test_an_admins_level_holds_for_a_running_steps_tool(
-    scene: Scene, tool: str, level: store.Level | None, runs: bool
+    scene: Scene, tool: str, level: store.Level | None, rule: Rule, runs: bool
 ) -> None:
-    """Nobody is there to say yes to a read, and publishing said it for a change no admin set a
-    level for. What an admin set while the step runs holds as what was set before."""
+    """A level only refuses. A read runs without one, and a change only where publishing approved it
+    (`alone`), though a row from before gives it full access."""
     await scene.build()
     await scene.for_agent()
     records = Records(scene)
     exact = await records.reach()
 
-    async def real(reach: Reach, offered: Offered, arguments: object) -> Rule:
-        return "allow" if offered.reads else "alone"
-
-    step = replace(records.closed("docs/read_item", "docs/finish"), verdict=real)
+    step = records.closed("docs/read_item", "docs/finish", rule=rule)
     async with scene.sessions.begin() as session:
         await review.note_listing(session, scene.conn, [{"name": "read_item"}, {"name": "finish"}])
         if level is not None:

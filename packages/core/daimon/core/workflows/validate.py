@@ -758,16 +758,13 @@ def _longer(duration: str | None, limit: timedelta) -> bool:
 def _uncallable(
     catalog: Catalog, agent: str | None, tool: str, *, contained: bool = False
 ) -> str | None:
-    """Why a step of `agent` can't call the tool, in words; None when it can. A tool that its
-    server keeps for contained steps is theirs alone, whatever a saved `server/*` covers; to one of
-    those its server says it, whether or not anyone ever listed the server."""
-    if tool not in step_tools(catalog):
-        able = offers(catalog.tools if agent is None else catalog.agents[agent], tool)
-    elif contained:
-        able = tool.partition("/")[0] in catalog.connections.get(agent or "", ())
-    else:
+    """Why a step of `agent` can't call the tool, in words; None when it can. What the agent's
+    company data server keeps for contained steps (`step_tools`) is theirs alone, whether or not
+    anyone ever listed the server."""
+    kept = tool in step_tools(catalog, agent)
+    if kept and not contained:
         return f"Only a contained step can use {tool_label(tool)}"
-    if able:
+    if kept or offers(catalog.tools if agent is None else catalog.agents[agent], tool):
         return None
     return f"{agent} cannot call {tool}" if agent else f"Unknown tool: {tool}"
 
@@ -1160,11 +1157,11 @@ def _check_data_tools(
         node = outer.do if isinstance(outer, ForEachNode) else outer
         if not isinstance(node, AgentNode | ActionNode):
             continue
+        agent = agent_of(spec, node) or ""
         known = data_tools(catalog)
         if isinstance(node, AgentNode) and node.contained is not None:
-            known = {**known, **step_tools(catalog)}
+            known = {**known, **step_tools(catalog, agent)}
         scoped = {s.tool for s in node.writes_to or []}
-        agent = agent_of(spec, node) or ""
         for tool in named_tools(node):
             if (use := known.get(tool)) is None:
                 continue
@@ -1211,7 +1208,7 @@ def contained_step_problems(spec: Spec, node_id: str, catalog: Catalog | None = 
         # What its server says of each. With no catalog read nobody can say.
         approved = [tool for tool in tools if preapproved(step, tool)]
         found = (
-            tools_problem(tools, step_tools(catalog), approved)
+            tools_problem(tools, step_tools(catalog, agent_of(spec, step)), approved)
             if catalog is not None
             else "contained_unread"
         )
@@ -1295,7 +1292,8 @@ def _check_rules(
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
         rule = rules.get(tool)
-        if rule is None or tool in data_tools(catalog) or not offers(catalog.agents[agent], tool):
+        company = tool in data_tools(catalog) or tool in step_tools(catalog, agent)
+        if rule is None or company or not offers(catalog.agents[agent], tool):
             continue
         if rule == "ask" and isinstance(node, AgentNode) and preapproved(node, tool):
             continue

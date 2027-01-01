@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.personal_access import personal_read_names
 from daimon.core.agent_editing import AgentActor, AgentEditDeps
 from daimon.core.agent_servers import reached_by, usable_by
@@ -119,22 +118,6 @@ async def _the_workflow_editor(on: Setup, tool: str) -> bool:
     return f"company/{tool}" in agent_tool_ids(agent, usable_by(agent, reached), policy)
 
 
-async def _the_editor_by_a_saved_toolset(on: Setup, tool: str) -> bool:
-    """An agent still has the server from before it was a connection, with that tool by name."""
-    saved = {
-        "type": "mcp_toolset", "mcp_server_name": "company",
-        "default_config": {"enabled": True, "permission_policy": {"type": "always_ask"}},
-        "configs": [{"name": tool, "enabled": True, "permission_policy": {"type": "always_ask"}}],
-    }  # fmt: skip
-    raw = on.provider_agent.model_dump(mode="json") | {"tools": [saved]}
-    agent = BetaManagedAgentsAgent.model_validate(raw)
-    async with on.room.sessions() as db:
-        policy = await declared_policy(db, on.settings, on.room.tenant_id)
-    offered = agent_tool_ids(agent, (), policy)
-    assert "company/*" in offered
-    return f"company/{tool}" in offered
-
-
 @pytest.mark.parametrize("chat", ["step-tools"], indirect=True)
 @pytest.mark.parametrize(
     ("path", "ordinary", "kept"),
@@ -153,7 +136,6 @@ async def _the_editor_by_a_saved_toolset(on: Setup, tool: str) -> bool:
         (_the_rule_picker, "edit", "dropped"),
         (_the_workflow_editor, "edit", "finish"),
         (_the_workflow_editor, "edit", "dropped"),
-        (_the_editor_by_a_saved_toolset, "edit", "finish"),
     ],
     ids=lambda value: value.__name__.strip("_") if callable(value) else None,
 )
