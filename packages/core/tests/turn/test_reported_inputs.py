@@ -39,7 +39,10 @@ class Harness(HarnessWire):
         self.input_ids: list[str] = []
         #: No answer to a message for the running turn, nor to a request to end it.
         self.unreachable = False
-        #: What it says of a message for the running turn, and whether it confirms a stop.
+        #: It takes that many messages for the running turn, and its answers are lost.
+        self.lost_answers = 0
+        #: The messages it has, and what became of them; whether it confirms a stop.
+        self.accepted: set[str] = set()
         self.input_state, self.confirms_stop = "delivered", True
         self._ended = False
         #: The running turn waits for a decision on a tool.
@@ -69,9 +72,7 @@ class Harness(HarnessWire):
         if self.unreachable and path.endswith(("/input", "/cancel")):
             return httpx.Response(503, json={"error": {"code": "unavailable"}})
         if path.endswith("/input"):
-            input_id = json.loads(request.content)["input_id"]
-            state = "undelivered" if self._ended else self.input_state
-            return httpx.Response(200, json={"input_id": input_id, "state": state})
+            return self._input(json.loads(request.content)["input_id"])
         if path.endswith("/actions") and self.denies_turn:
             return httpx.Response(404, json={"detail": "No active turn"})
         if path.endswith("/actions"):
@@ -86,6 +87,22 @@ class Harness(HarnessWire):
                 return httpx.Response(200, json={"cancelled": False})
             self._ended = True
         return super().handle(request)
+
+    def _input(self, input_id: str) -> httpx.Response:
+        """It queues a message it has not seen, unless the turn is over, and then says what
+        became of it. One that the turn never took is undelivered once that is over."""
+        if input_id in self.accepted:
+            lost = self._ended and self.input_state == "queued"
+            state = "undelivered" if lost else self.input_state
+        elif self._ended:
+            return httpx.Response(409, json={"detail": "turn_not_running"})
+        else:
+            self.accepted.add(input_id)
+            state = "queued"
+        if self.lost_answers:
+            self.lost_answers -= 1
+            return httpx.Response(503, json={"error": {"code": "unavailable"}})
+        return httpx.Response(202, json={"input_id": input_id, "state": state})
 
     def shows_input(self, session: ResourceRef) -> Event:
         """Its event that the running turn took the last message sent to it."""
@@ -347,6 +364,38 @@ async def test_a_message_the_harness_has_is_asked_about_although_its_turn_may_ru
     assert harness.posts.count("input") == 2
 
 
+@pytest.mark.parametrize(
+    ("became", "at_the_end"), [("delivered", "delivered"), ("queued", "undelivered")]
+)
+def test_the_stand_in_answers_a_message_as_the_harness_does(became: str, at_the_end: str) -> None:
+    """As `Supervisor.steer` of the harness and its route do."""
+    harness = Harness()
+    harness.input_state = became
+
+    def post(action: str, input_id: str = "") -> tuple[int, Any]:
+        url = f"https://harness/v0/turns/t/{action}"
+        answer = harness.handle(httpx.Request("POST", url, json={"input_id": input_id}))
+        return answer.status_code, answer.json()
+
+    assert post("input", "m") == (202, {"input_id": "m", "state": "queued"})
+    assert post("input", "m") == (202, {"input_id": "m", "state": became})
+    assert post("cancel") == (200, {"cancelled": True})
+    assert post("input", "m") == (202, {"input_id": "m", "state": at_the_end})
+    assert post("input", "never seen") == (409, {"detail": "turn_not_running"})
+
+
+async def test_a_message_its_turn_never_took_is_free_once_that_is_over(setting: Setting) -> None:
+    harness = setting.harness
+    _, reply = await _kept(setting)
+    harness.input_state = "queued"
+    with stopped_clock() as clock:
+        offer = reply.offer("ann", "more", "m", may_send=lambda: True)
+        assert offer is not None and await clock.finish(offer) == "queued"
+        await _spend(clock, steering.settle(reply))
+    assert await reply.resolve("m") == "not_taken"
+    assert [post for post in harness.posts if post != "turns"] == ["input", "cancel", "input"]
+
+
 async def test_two_who_settle_a_reply_at_once_end_its_turn_once() -> None:
     ends: list[str] = []
     state, over = "queued", False
@@ -374,6 +423,48 @@ async def test_two_who_settle_a_reply_at_once_end_its_turn_once() -> None:
         await _spend(clock, both())
     assert ends == ["asked"]
     assert await reply.resolve("m") == "taken"
+
+
+@pytest.mark.parametrize("kept", [True, False])
+async def test_a_turn_s_end_does_not_wait_for_a_call_that_ignores_its_cancel(kept: bool) -> None:
+    """Whoever settles the reply next waits for the same call. A reply whose offers nobody
+    keeps is waited for to its end, as ever."""
+    ends: list[str] = []
+    answered = asyncio.Event()
+
+    async def steer(*_: object) -> str:
+        return "processed" if answered.is_set() else "queued"
+
+    async def end() -> None:
+        ends.append("asked")
+        while not answered.is_set():
+            try:
+                await answered.wait()
+            except asyncio.CancelledError:
+                ends.append("cancelled")
+
+    reply = steering.begin()
+    steering.bind("ann", "s")
+    reply.keeps_record = kept
+    reply.open("s", steer, end, turn_over=answered.is_set)
+    offer = reply.offer("ann", "more", "m", may_send=lambda: True)
+    assert offer is not None and await offer == "queued"
+    with stopped_clock() as clock:
+        settling = asyncio.create_task(steering.settle(reply))
+        await clock.advance(9.9)
+        assert reply.closed and not settling.done()
+        await clock.advance(0.1)
+        assert settling.done() is kept
+        if kept:
+            still_settling = reply._settling
+            again = asyncio.create_task(steering.settle(reply))
+            await clock.advance(10)
+            assert still_settling is not None and reply._settling is still_settling
+            assert again.done() and not reply.settled
+        answered.set()
+        await clock.advance(1)
+        assert settling.done() and ends == ["asked", "cancelled"]
+        assert reply.settled
 
 
 async def test_a_question_refused_on_its_way_does_not_make_the_first_post_unsent() -> None:
@@ -424,6 +515,8 @@ async def test_what_the_harness_took_is_taken_whatever_fails_here_afterwards(
     with stopped_clock() as clock:
         if shown_by == "an event":
             setting.harness.unreachable = True
+        else:  # The first answer is always "queued"; here the next one is heard.
+            setting.harness.lost_answers = 1
         offer = reply.offer("ann", "more", "m", may_send=lambda: True)
         assert offer is not None
         assert await clock.finish(offer) == "unknown"

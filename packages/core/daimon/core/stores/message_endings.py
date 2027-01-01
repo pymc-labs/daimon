@@ -9,6 +9,7 @@ read. The writes that decide, or that give this process work, also require in th
 UPDATE that the process still counts as alive; those that record what already happened
 do not. The caller's transaction must be READ COMMITTED, the
 default: the UPDATE then sees what was committed while the lock was waited for.
+A `proceed` is asked once the rows are locked; when it says no, nothing is written.
 
 A writer is a process that follows these rules for the messages it owns: it may offer them to
 a running reply, run them again and end them. A reader handles its own messages the way
@@ -242,10 +243,7 @@ async def decide(
     shown: bool = False,
     proceed: Callable[[], bool] | None = None,
 ) -> list[Key]:
-    """End my waiting messages; `shown` when no notice is owed. Returns those decided.
-
-    `proceed` is asked once the rows are locked; when it says no, nothing is written.
-    """
+    """End my waiting messages; `shown` when no notice is owed. Returns those decided."""
     return await _decide(session, rows, keys, me=me, ending=ending, shown=shown, proceed=proceed)
 
 
@@ -278,6 +276,7 @@ async def decide_at_card(
     *,
     me: int,
     intent_id: UUID | None,
+    proceed: Callable[[], bool] | None = None,
 ) -> set[Key]:
     """Hand every message of a composed turn to its card, or none of them.
 
@@ -303,6 +302,7 @@ async def decide_at_card(
                 **_no_body(rows),
                 **linked,
             },
+            proceed=proceed,
         )
         lost = wanted - set(decided)
         if lost:
@@ -319,10 +319,7 @@ async def reserve_offer(
     intent_id: UUID,
     proceed: Callable[[], bool] | None = None,
 ) -> bool:
-    """Mark my waiting message before it is offered to the reply behind `intent_id`.
-
-    `proceed` is asked once the row is locked; when it says no, nothing is written.
-    """
+    """Mark my waiting message before it is offered to the reply behind `intent_id`."""
     return bool(
         await _move(
             session,
@@ -417,7 +414,13 @@ async def record_taken(
 
 
 async def take_over(
-    session: AsyncSession, rows: MessageRows, keys: Collection[Key], *, me: int, owner: int
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    owner: int,
+    proceed: Callable[[], bool] | None = None,
 ) -> list[Key]:
     """Take over a dead owner's waiting messages, to run them here.
 
@@ -449,6 +452,7 @@ async def take_over(
             **rows.on_takeover,
         },
         pin=me,
+        proceed=proceed,
     )
 
 
@@ -461,6 +465,7 @@ async def fail_dead(
     owner: int,
     ending: Literal["failed", "refused"] = "failed",
     shown: bool = False,
+    proceed: Callable[[], bool] | None = None,
 ) -> list[Key]:
     """End the unoffered messages of `owner`, a dead writer; `shown` when no notice is owed."""
     c = rows.table.c
@@ -478,6 +483,7 @@ async def fail_dead(
         ),
         {**_with_notice(rows, ending, shown=shown), "owner_key": me},
         pin=me,
+        proceed=proceed,
     )
 
 
@@ -490,6 +496,7 @@ async def uncertain(
     owner: int,
     ending: Literal["unknown", "refused"] = "unknown",
     shown: bool = False,
+    proceed: Callable[[], bool] | None = None,
 ) -> list[Key]:
     """Decide offered messages nobody can account for: my own, or those of a dead writer.
 
@@ -505,11 +512,18 @@ async def uncertain(
         and_(_waiting(rows), not_(_unmarked(rows)), whose, alive(me)),
         {**_with_notice(rows, ending, shown=shown), "owner_key": me},
         pin=None if mine else me,
+        proceed=proceed,
     )
 
 
 async def adopt(
-    session: AsyncSession, rows: MessageRows, keys: Collection[Key], *, me: int, owner: int
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    owner: int,
+    proceed: Callable[[], bool] | None = None,
 ) -> list[Key]:
     """Take over the notices that `owner`, a dead process, still owed; their clock runs on."""
     return await _move(
@@ -519,6 +533,7 @@ async def adopt(
         and_(_owes_notice(rows), _dead(rows, me, owner), alive(me)),
         {"owner_key": me},
         pin=me,
+        proceed=proceed,
     )
 
 
@@ -701,6 +716,7 @@ async def stamp(
     ending: str | None,
     offered_intent_id: UUID | None,
     decided_at: datetime | None,
+    proceed: Callable[[], bool] | None = None,
 ) -> bool:
     """Start the notice window of a row that is still in the state the pass read.
 
@@ -723,6 +739,7 @@ async def stamp(
                 c.pass_seen_at.is_(None),
             ),
             {"pass_seen_at": _now()},
+            proceed=proceed,
         )
     )
 

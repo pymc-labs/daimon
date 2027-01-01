@@ -7,6 +7,7 @@ store function (`World.faults`) or for one platform call by its line (`World.slo
 - `hang`: it never answers, and ends when it is cancelled;
 - `gate`: it goes on once `World.gate` opens;
 - `stubborn`: the same, and a cancel does not stop it either;
+- `slow to end`: it never answers, and once it is cancelled it ends when the gate opens;
 - `lost answer`: the write commits and then raises;
 - `no answer`: the write commits, and its transaction ends once the gate opens;
 - `slow commit`: the write is done, its transaction commits once the gate opens, and a cancel
@@ -69,7 +70,16 @@ UNKNOWN = {**TOLD, "ending": "unknown", "offered_intent_id": OFFER}
 NEVER_S = 86_400.0
 REFUSED = {**_ENDED, "ending": "refused", "shown_at": JUST_NOW, "body": None}
 
-type Fault = Literal["raise", "hang", "gate", "stubborn", "lost answer", "no answer", "slow commit"]
+type Fault = Literal[
+    "raise",
+    "hang",
+    "gate",
+    "stubborn",
+    "slow to end",
+    "lost answer",
+    "no answer",
+    "slow commit",
+]
 
 
 class DatabaseDown(ConnectionError):
@@ -241,6 +251,11 @@ class World:
         self.waiting_calls += 1
         if fault == "hang":
             await asyncio.Event().wait()
+        if fault == "slow to end":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await self.gate.wait()
         while not self.gate.is_set():
             try:
                 await self.gate.wait()
