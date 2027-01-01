@@ -6,7 +6,7 @@ import hashlib
 import logging
 import posixpath
 import random
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Final, NoReturn, Protocol
@@ -115,6 +115,7 @@ from mux.drivers.gemini.transport import (
     Transport,
     admitted_id,
     close_iterator,
+    dispatch_facts,
     dispatching,
     named_environment,
     object_value,
@@ -769,6 +770,43 @@ BUILTIN_TOOLS: Final = ("code_execution", "google_search", "url_context")
 
 def _tool_type(tool: JsonValue) -> JsonValue:
     return tool.get("type") if isinstance(tool, dict) else None
+
+
+AGENT_CONFIG_FIELDS: Final = frozenset({"type", "model"})
+"""What `compile_agent` writes into `agent_config`."""
+INPUT_FIELDS: Final = {
+    "text": frozenset({"type", "text"}),
+    "image": frozenset({"type", "data", "mime_type"}),
+    "video": frozenset({"type", "data", "mime_type"}),
+    "function_result": frozenset({"type", "name", "call_id", "result", "is_error"}),
+}
+"""What a send writes into each kind of input block (`_message_content` and a tool's result)."""
+
+
+def require_compiled_fields(request: Mapping[str, JsonValue]) -> None:
+    """Refuse a request with a nested field this driver does not write.
+
+    For a checked request only, as its check would refuse it: a check compares what it knows
+    of, and the provider may give a meaning to any other field. No value here has fields of
+    its own."""
+    facts = dispatch_facts.get()
+    unknown = ContainmentRefused(
+        "interaction" if facts is None else facts.session_id, "a field the driver does not write"
+    )
+    config, blocks = request.get("agent_config", {}), request.get("input", [])
+    if not isinstance(config, dict) or not isinstance(blocks, list):
+        raise unknown
+    known = [(config, AGENT_CONFIG_FIELDS)]
+    for block in blocks:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if not isinstance(block, dict) or not isinstance(kind, str) or kind not in INPUT_FIELDS:
+            raise unknown
+        known.append((block, INPUT_FIELDS[kind]))
+    if any(
+        set(fields) - names or any(isinstance(value, dict | list) for value in fields.values())
+        for fields, names in known
+    ):
+        raise unknown
 
 
 def compile_agent(

@@ -34,7 +34,7 @@ from mux.drivers.gemini.mcp_auth import (
     model_request,
     refresh_bound_request,
 )
-from mux.errors import ProviderError
+from mux.errors import ContainmentRefused, ProviderError
 
 if TYPE_CHECKING:
     from google.genai._interactions._response import AsyncAPIResponse
@@ -1471,6 +1471,8 @@ class SDKTransport:
             or network_transform_present(bounded)
         )
         capped = model_request(bounded)
+        from mux.drivers.gemini.core import require_compiled_fields
+
         selector = string(bounded["model" if capped else "agent"])
         if self.dispatch_check is not None:
             # Include the SDK's default fields in its merge order, so the check
@@ -1480,7 +1482,12 @@ class SDKTransport:
             else:
                 body = {"input": [], "background": True, "store": True, "agent": selector}
             bounded = {**body, **bounded}
-            await self.dispatch_check.request(bounded)
+            try:
+                require_compiled_fields(bounded)
+                await self.dispatch_check.request(bounded)
+            except ContainmentRefused as refused:
+                refused.before_dispatch = True
+                raise
 
         async def create() -> Object:
             if capped:

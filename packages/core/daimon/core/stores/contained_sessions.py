@@ -4,8 +4,9 @@ Every function takes the run whole (`RunIdentity`), and a row is the run's only 
 workspace, account, kind and id all match: one chain of sessions has one account, so it
 goes at one time.
 
-A change takes its locks as a deletion does: the workspace, the account, then the run's
-sessions, so neither waits for the other in a circle.
+What decides takes its locks in one order, on every path: the workspace, the account, the
+run's sessions, then the slot its conversation is bound in. A deletion takes the first two
+before it reaches the others, so neither waits for the other in a circle.
 """
 
 from __future__ import annotations
@@ -19,12 +20,16 @@ from daimon.core.stores.domain import ContainedSessionRow
 from daimon.core.stores.mux_state import read_execution_binding
 from mux.state.lease import Slot
 from mux.state.store import SESSION_REF
-from sqlalchemy import ColumnElement, and_, select, update
+from sqlalchemy import ColumnElement, and_, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
     from daimon.core.contained_run import RunIdentity
+
+# What a statement of a stricter transaction reads is as old as the transaction's first one, so
+# a session added while it waited for the run would be missed.
+_READS_ANEW = func.current_setting("transaction_isolation") == "read committed"
 
 
 def _of(run: RunIdentity) -> ColumnElement[bool]:
@@ -46,7 +51,10 @@ async def register(
     A successor follows the run's newest session: one made before it and never used, as when
     its worker stopped, stays in the chain and keeps nobody from replacing `replaces`."""
     if replaces is None:
-        if not await actor_exists(session, run.tenant_id, run.account_id):
+        # Asked before the insert as well: a refusal writes nothing.
+        if not await session.scalar(select(_READS_ANEW)) or not await actor_exists(
+            session, run.tenant_id, run.account_id
+        ):
             return False
     else:
         if not await hold(session, run):
@@ -98,7 +106,8 @@ def _predecessors(before: dict[str, str | None], session_id: str) -> list[str]:
 
 async def hold(session: AsyncSession, run: RunIdentity) -> bool:
     """Hold the run until the caller commits: its workspace and account, its first session,
-    then all its sessions. False when one of the first three is gone. Whoever adds a session or
+    then all its sessions. False when one of the first three is gone, and in a transaction
+    stricter than READ COMMITTED, which holds none of its sessions. Whoever adds a session or
     notes a request holds the run, so nothing the caller then does to its rows waits.
 
     The first session is locked by itself: a statement locks only the rows committed before it
@@ -106,7 +115,7 @@ async def hold(session: AsyncSession, run: RunIdentity) -> bool:
     if not await actor_exists(session, run.tenant_id, run.account_id):
         return False
     sessions = select(ContainedSession.session_id).where(_of(run)).with_for_update()
-    first = await session.scalars(sessions.where(ContainedSession.replaces.is_(None)))
+    first = await session.scalars(sessions.where(ContainedSession.replaces.is_(None), _READS_ANEW))
     if first.one_or_none() is None:
         return False
     await session.execute(

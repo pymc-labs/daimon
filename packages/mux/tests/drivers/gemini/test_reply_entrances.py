@@ -89,6 +89,7 @@ RAW_READS = {
     # What a stream event may be read for: tests/test_gemini_stream_consumers.py.
     "core.py GeminiEvents.open_stream": (1, "a wake-up to read the run"),
     "core.py stated_model": (2, LATER),
+    "core.py require_compiled_fields": (1, "our own request"),
     "core.py self_hosted_id": (1, "our own record"),
     "flash.py FlashTransport._create": (3, "our own request"),
     "flash.py FlashTransport._dispatch": (2, LATER),

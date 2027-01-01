@@ -2,51 +2,100 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import copy
 import json
+import os
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import httpx
 import pytest
-from daimon.core._models import Account, GeminiRecord, PlatformPrincipal, Tenant
-from daimon.core.contained_run import ContainedGrant, RunIdentity, authority
+from daimon.core._models import (
+    Account,
+    ContainedSession,
+    GeminiRecord,
+    PlatformPrincipal,
+    ProviderBindingSlot,
+    Tenant,
+)
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.contained_run import (
+    ContainedGrant,
+    KindRules,
+    RunIdentity,
+    authority,
+    kind_rules,
+)
+from daimon.core.execution_grant import current_execution, current_routine_start_private
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import mint_agent_mcp_token
+from daimon.core.membership import Membership
 from daimon.core.routine_approval import revision_now
+from daimon.core.session_mutation import session_mutation_fence
+from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import contained_sessions
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.gemini_runtime_state import delete_records_for_account
-from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.mux_state import PostgresStateStore, get_binding, put_binding
 from daimon.core.stores.routines import get_routine
-from daimon.core.turn.contained_check import ContainedHold
+from daimon.core.turn import contained_dispatch
+from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
 from daimon.core.turn.contained_dispatch import ContainedDispatch, contained_environment
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.gemini import GeminiTurnIO
 from daimon.core.turn.gemini_state import PostgresGeminiStorage
-from daimon.core.turn.mutation_gate import unattended_gate
+from daimon.core.turn.mutation_gate import SharedGate, unattended_gate
+from daimon.core.turn.persistence import TurnPersistence
+from daimon.core.turn.unattended import native_owner_gate
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
+from daimon.testing.coordination import wait_parked
+from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.hang_limit import hang_limit
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, Scope, SkillRef, ThreadRef
-from mux.contracts.resources import AgentSpec, SessionSpec
-from mux.drivers.gemini import DispatchFacts, GeminiManagedAgents, SDKTransport
+from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding, SessionSpec
+from mux.drivers.gemini import BASE_AGENT, DispatchFacts, GeminiManagedAgents, SDKTransport
 from mux.drivers.gemini.flash import FLASH_PRIMARY
+from mux.drivers.gemini.mcp_auth import Binding, BoundCredential
 from mux.drivers.gemini.transport import dispatching
-from mux.errors import ContainmentRefused
+from mux.errors import ContainmentRefused, ProviderError, UnsupportedCapability
 from mux.profiles.gemini import CONTAINED_TOOLS, SESSION_NAMESPACE
+from mux.state.lease import Slot
 from mux.testing.drivers.gemini.edge import Edge
 from mux.testing.isolated_sdk import build_gemini_client
 from pydantic import JsonValue
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import Insert, delete, event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import QueuePool
+from structlog.testing import capture_logs
+from structlog.typing import EventDict
 
 from ..conftest import wait_for_pg_blocker
 from ..test_contained_run import WATCH_SESSION, watch_run
 
+SECRET = b"s" * 32
+OWN, RECORDS = "https://mcp.invalid/mcp", "https://mcp.invalid/mcp/connectors/case-records"
 FACTS = DispatchFacts("first", "env-1", None)
 OFFLINE: dict[str, JsonValue] = {"sources": [], "network": "disabled"}
+STAND_IN = {
+    "type": "function",
+    "name": "daimon_no_tools",
+    "description": "No tools are available. Never call this; answer directly.",
+    "parameters": {"type": "object", "properties": {}},
+}
+DEFAULT = KindRules(dispatched=True)
+ONE_REQUEST = KindRules(continued=False, dispatched=True)
 
 
 @dataclass
@@ -54,7 +103,11 @@ class Rig:
     sessions: async_sessionmaker[AsyncSession]
     run: RunIdentity
     routine: uuid.UUID
+    grant: ContainedGrant
+    token: str
+    other_token: str
     transport: Callable[[ContainedDispatch], SDKTransport]
+    owner_gate: SharedGate
     edge: Edge
 
     @property
@@ -65,9 +118,123 @@ class Rig:
         assert edge.uploads == []
         return [(kind, json.loads(body)) for kind, bodies in calls for body in bodies]
 
-    def check(self, made: type[ContainedDispatch] = ContainedDispatch) -> ContainedDispatch:
+    def check(
+        self,
+        rules: KindRules = DEFAULT,
+        grant: ContainedGrant | None = None,
+        made: type[ContainedDispatch] = ContainedDispatch,
+    ) -> ContainedDispatch:
         """A new check object, as another worker would build for this run."""
-        return made(self.sessions, None, hold=ContainedHold(self.run))
+        return made(
+            self.sessions,
+            None,
+            rules=rules,
+            hold=ContainedHold(self.run, VerifiedGrant(grant or self.grant)),
+            secret=SECRET,
+            owner_gate=self.owner_gate,
+            slot=self.slot,
+        )
+
+    @property
+    def slot(self) -> Slot:
+        channel = ChannelRef(
+            tenant_id=str(self.run.tenant_id),
+            platform=self.run.platform or "",
+            channel_id=self.run.channel_id or "",
+        )
+        return Slot(
+            thread=ThreadRef(channel=channel, thread_id="thread"),
+            account_id=str(self.run.account_id),
+        )
+
+    async def start(self, check: ContainedDispatch, session_id: str = "first") -> None:
+        """Make the run's session and bind the run to it, as preparation does."""
+        await check.session(session_id)
+        await self.bind(session_id)
+
+    async def bind(self, session_id: str) -> None:
+        async with self.sessions.begin() as db:
+            prior = await get_binding(db, self.slot)
+            generation = 0 if prior is None else prior.generation
+            bound = ProviderBinding(
+                id=f"binding-{self.run.id}",
+                thread=self.slot.thread,
+                provider="gemini",
+                profile="gemini.interactions",
+                native_refs={"session": session_id},
+                generation=generation + 1,
+                config_revision=1,
+                legacy_account_id=self.slot.account_id,
+            )
+            await put_binding(db, bound, expected_generation=generation)
+
+    def body(self, token: str | None = None) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {token or self.token}"}
+        return {
+            "agent": "antigravity-preview-09-2026",
+            "agent_config": {"type": "antigravity"},
+            "environment": "env-1",
+            "input": [{"type": "text", "text": "private words"}],
+            "tools": [
+                {
+                    "type": "mcp_server",
+                    "name": "daimon_mcp",
+                    "url": OWN,
+                    "allowed_tools": [{"mode": "auto", "tools": ["now", "convert"]}],
+                    "headers": dict(headers),
+                },
+                {
+                    "type": "mcp_server",
+                    "name": "case_records",
+                    "url": RECORDS,
+                    "allowed_tools": [{"mode": "auto", "tools": ["read"]}],
+                    "headers": dict(headers),
+                },
+            ],
+        }
+
+    async def send(
+        self,
+        check: ContainedDispatch,
+        body: dict[str, Any],
+        facts: DispatchFacts = FACTS,
+        *,
+        status: int | None = None,
+        gate: Callable[[], Awaitable[None]] | None | Literal["owner's"] = "owner's",
+    ) -> None:
+        """Post `body` as the driver does: its server headers are the driver's own. The
+        runner's gate is the owner's, as in an unattended turn, or the test's."""
+        final = copy.deepcopy(body)
+        servers = [tool for tool in final.get("tools", []) if "headers" in tool]
+        secrets = {
+            tool["url"]: tool.pop("headers")["Authorization"].removeprefix("Bearer ")
+            for tool in servers
+        }
+
+        async def resolve(_scope: Scope, _reference: str, url: str) -> str:
+            return secrets[url]
+
+        binding = Binding(
+            Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z"),
+            tuple(
+                MCPConnection(name=tool["name"], url=tool["url"], credential_ref="caller")
+                for tool in servers
+            ),
+            resolve,
+            json.dumps(final, sort_keys=True),
+        )
+        for tool in servers:
+            bearer = BoundCredential("Bearer " + secrets[tool["url"]], binding)
+            tool["headers"] = {"Authorization": bearer}
+        number = len(self.edge.posts) + 1
+        reply = {"id": f"i-{number}", "status": "completed", "environment_id": "env-1"}
+        self.edge.responses = deque([status or reply])
+        token = unattended_gate.set(self.owner_gate if gate == "owner's" else gate)
+        try:
+            with dispatching(facts):
+                await self.transport(check).create(final)
+        finally:
+            unattended_gate.reset(token)
 
     async def withdraw(self) -> None:
         async with self.sessions.begin() as db:
@@ -88,22 +255,64 @@ async def _rig(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[Rig]
         await set_routine_private(db, routine.id)
         live = await get_routine(db, routine.id, tenant_id=tenant.id)
         assert live is not None
-        execution = await new_routine_execution(
-            db,
-            tenant_id=tenant.id,
-            routine_id=routine.id,
-            revision=await revision_now(db, live),
-            expires_at=datetime.now(UTC) + timedelta(minutes=5),
-        )
+        now = datetime.now(UTC)
+        executions = [
+            await new_routine_execution(
+                db,
+                tenant_id=tenant.id,
+                routine_id=routine.id,
+                revision=await revision_now(db, live),
+                expires_at=now + timedelta(minutes=5),
+            )
+            for _ in range(2)
+        ]
         run = RunIdentity(
             "private_job",
-            execution,
+            executions[0],
             tenant.id,
             account.id,
             "agent_one",
             "dm:private",
             tenant.platform,
         )
+        grant = ContainedGrant(
+            "private_job",
+            frozenset({"now", "convert"}),
+            frozenset(),
+            (),
+            (("case-records", RECORDS),),
+            (("case-records", frozenset({"read"})),),
+            "agent_one",
+            OWN,
+            (("case-records", "https://records.example.test/mcp"),),
+        )
+        tokens: list[str] = []
+        for execution in executions:
+            held = current_execution.set((routine.id, execution))
+            private = current_routine_start_private.set(True)
+            try:
+                tokens.append(
+                    await mint_agent_mcp_token(
+                        db,
+                        account_id=account.id,
+                        tenant_id=tenant.id,
+                        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_one"),
+                        label="turn",
+                        secret=SECRET,
+                        now=now,
+                        ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
+                        chat_execution=True,
+                        surface="provider_turn",
+                        platform=tenant.platform,
+                        channel_id="dm:private",
+                        routine_fire=(routine.id, execution),
+                        contained_grant=grant,
+                        contained_id=execution,
+                    )
+                )
+            finally:
+                current_routine_start_private.reset(private)
+                current_execution.reset(held)
 
     edge = Edge()
     edge.environment = {"id": "e-1", "environment_key": "key-1"}
@@ -115,7 +324,11 @@ async def _rig(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[Rig]
                 sessions,
                 run,
                 routine.id,
+                grant,
+                tokens[0],
+                tokens[1],
                 lambda check: SDKTransport(client, dispatch_check=check),
+                _gate_of(sessions, run, _Members(("71",))),
                 edge,
             )
 
@@ -133,17 +346,130 @@ async def workers(db_committing_engine: AsyncEngine, db_clean: None) -> AsyncIte
         yield made
 
 
-async def test_no_request_is_sent_before_it_can_be_compared(rig: Rig) -> None:
+async def test_the_checked_request_is_the_one_that_leaves(rig: Rig) -> None:
     check = rig.check()
-    await check.session("first")
-    with dispatching(FACTS), pytest.raises(ContainmentRefused, match="private_job: request"):
-        await rig.transport(check).create({"agent": "antigravity", "input": "words"})
+    await rig.start(check)
+    await rig.send(check, rig.body())
+    assert rig.posts == [("interactions", {**rig.body(), "background": True, "store": True})]
+
+
+def _tools(change: Callable[[list[Any]], object]) -> Callable[[dict[str, Any]], object]:
+    return lambda body: change(body["tools"])
+
+
+EXTRA = {"type": "mcp_server", "name": "other", "url": "https://mcp.invalid/mcp/connectors/other"}
+ALTERED: dict[str, tuple[Callable[[dict[str, Any]], object], str]] = {
+    "extra-tool": (
+        _tools(lambda t: t[0]["allowed_tools"][0]["tools"].append("write_page")),
+        "tools",
+    ),
+    "missing-tool": (_tools(lambda t: t[0]["allowed_tools"][0]["tools"].pop()), "tools"),
+    "repeated-tool": (
+        _tools(lambda t: t[0]["allowed_tools"][0]["tools"].append("now")),
+        "tools",
+    ),
+    "no-allowlist": (_tools(lambda t: t[0].pop("allowed_tools")), "tools"),
+    "extra-server": (_tools(lambda t: t.append(EXTRA)), "tools"),
+    "missing-server": (_tools(lambda t: t.pop()), "tools"),
+    "repeated-server": (_tools(lambda t: t.__setitem__(1, copy.deepcopy(t[0]))), "tools"),
+    "built-in": (_tools(lambda t: t.append({"type": "google_search"})), "tools"),
+    "built-in-instead": (_tools(lambda t: t.__setitem__(1, {"type": "code_execution"})), "tools"),
+    "stand-in-beside": (_tools(lambda t: t.append(STAND_IN)), "tools"),
+    "stand-in-alone": (_tools(lambda t: t.__setitem__(slice(None), [STAND_IN])), "tools"),
+    "empty": (_tools(lambda t: t.clear()), "tools"),
+    "none": (lambda b: b.pop("tools"), "tools"),
+    "own-elsewhere": (
+        _tools(lambda t: t[0].__setitem__("url", "https://elsewhere.invalid/mcp")),
+        "tools",
+    ),
+    "connector-elsewhere": (_tools(lambda t: t[1].__setitem__("url", OWN)), "tools"),
+    "no-header": (_tools(lambda t: t[1].pop("headers")), "tools"),
+    "other-header": (_tools(lambda t: t[1]["headers"].__setitem__("X-Extra", "1")), "credential"),
+    "not-a-token": (
+        _tools(lambda t: t[1].__setitem__("headers", {"Authorization": "Bearer words"})),
+        "credential",
+    ),
+    "named-agent": (lambda b: b.__setitem__("agent", "agents/other"), "agent"),
+    "inline-environment": (
+        lambda b: b.__setitem__("environment", {"type": "remote", "sources": []}),
+        "environment",
+    ),
+    "foreign-environment": (lambda b: b.__setitem__("environment", "env-2"), "environment"),
+    "no-environment": (lambda b: b.pop("environment"), "environment"),
+    "foreign-previous": (
+        lambda b: b.__setitem__("previous_interaction_id", "elsewhere"),
+        "continuation",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(ALTERED))
+async def test_any_other_request_is_refused(rig: Rig, case: str) -> None:
+    check, body = rig.check(), rig.body()
+    change, reason = ALTERED[case]
+    change(body)
+    await rig.start(check)
+    with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
+        await check.request(body)
+    assert (refused.value.resource_id, refused.value.reason) == ("first", f"private_job: {reason}")
+    async with rig.sessions() as db:
+        row = await contained_sessions.get(db, rig.run, session_id="first")
+    assert row is not None and row.request_posted_at is None
+    if case == "other-header":
+        return  # The driver writes the headers, so no caller can add one.
+    # The driver refuses some of these shapes itself, before the check.
+    with pytest.raises((ContainmentRefused, UnsupportedCapability, ProviderError)):
+        await rig.send(check, body)
+    assert rig.posts == []
+
+
+async def test_a_credential_of_another_run_is_not_sent(rig: Rig) -> None:
+    check = rig.check()
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused, match="private_job: credential"):
+        await rig.send(check, rig.body(rig.other_token))
+    assert rig.posts == []
+
+
+async def test_a_named_agent_is_the_verified_one(rig: Rig) -> None:
+    check = rig.check()
+    check.verified(rig.grant, "agents/verified")
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused, match="private_job: agent"):
+        await rig.send(check, rig.body())
+    await rig.send(check, {**rig.body(), "agent": "agents/verified"})
+    assert [body["agent"] for _, body in rig.posts] == ["agents/verified"]
+
+
+@pytest.mark.parametrize("stand_in", [True, False])
+async def test_an_empty_grant_sends_the_stand_in_alone_where_the_kind_may(
+    rig: Rig, stand_in: bool
+) -> None:
+    empty = ContainedGrant("private_job", frozenset(), frozenset(), (), (), (), "agent_one", OWN)
+    check = rig.check(KindRules(stand_in=stand_in, dispatched=True), empty)
+    await rig.start(check)
+    body = {**rig.body(), "tools": [STAND_IN]}
+    with nullcontext() if stand_in else pytest.raises(ContainmentRefused, match="tools"):
+        await rig.send(check, body)
+    with pytest.raises(ContainmentRefused, match="tools"):
+        await rig.send(check, rig.body())
+    with pytest.raises(ContainmentRefused, match="tools"):
+        await rig.send(check, {**rig.body(), "tools": []})
+    assert [body["tools"] for _, body in rig.posts] == ([[STAND_IN]] if stand_in else [])
+
+
+async def test_nothing_passes_before_a_grant_is_verified(rig: Rig) -> None:
+    check = rig.check()
+    check.hold.clear()
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused, match="private_job: no verified grant"):
+        await rig.send(check, rig.body())
     assert rig.posts == []
 
 
 async def test_only_an_empty_offline_environment_is_made(rig: Rig) -> None:
     check = rig.check()
-    await check.session("first")
+    await rig.start(check)
     facts = replace(FACTS, environment_id=None)
     for config in (
         {"sources": []},
@@ -284,7 +610,7 @@ async def test_an_environment_made_outside_any_session_is_not_an_error(rig: Rig)
 
 async def test_no_file_is_uploaded(rig: Rig) -> None:
     check = rig.check()
-    await check.session("first")
+    await rig.start(check)
     for facts in (FACTS, replace(FACTS, pin=SkillRef(id="guide", version="1"))):
         with dispatching(facts), pytest.raises(ContainmentRefused, match="private_job: upload"):
             await rig.transport(check).upload_archive("env-1", "x", b"bytes", overwrite=True)
@@ -293,7 +619,7 @@ async def test_no_file_is_uploaded(rig: Rig) -> None:
 
 async def test_no_environment_is_made_after_the_run_lost_its_authority(rig: Rig) -> None:
     check = rig.check()
-    await check.session("first")
+    await rig.start(check)
     await rig.withdraw()
     with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
         await rig.transport(check).create_environment(OFFLINE)
@@ -301,45 +627,82 @@ async def test_no_environment_is_made_after_the_run_lost_its_authority(rig: Rig)
     assert rig.posts == []
 
 
-@pytest.mark.parametrize("delivery", ["new_thread", "thread"])
-async def test_a_watch_report_is_refused_until_its_chat_session_is_given(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch, delivery: str
+@pytest.mark.parametrize("asked", ["session", "environment", "request"])
+@pytest.mark.parametrize("case", ["new_thread", "thread", "own_channel", "default_rules"])
+async def test_a_kind_that_is_not_sent_here_is_refused_before_anything_is_asked(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, case: str, asked: str
 ) -> None:
-    """A live report with its authority. The watch's own change turns this round."""
+    """A live watch report with its authority, wherever it is delivered, and a kind whose rules
+    say nothing. The watch's own change turns its one rule round."""
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    run, rules = rig.run, KindRules()
     async with rig.sessions.begin() as db:
-        run = await watch_run(db, delivery)
-        assert await authority(db, None, run, session_id=WATCH_SESSION)
-    watch = replace(rig, run=run)
-    check = watch.check()
-    await check.session("first")
-    with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
-        await watch.transport(check).create_environment(OFFLINE)
-    assert refused.value.reason == "watch_report: the run's authority ended"
-    assert watch.posts == []
+        if case != "default_rules":
+            run = await watch_run(db, "thread" if case == "thread" else "new_thread")
+            assert (given := kind_rules(run.kind)) is not None
+            rules, chat = given, WATCH_SESSION
+            if case == "own_channel":
+                run, chat = replace(run, channel_id="4241"), None
+            assert await authority(db, None, run, session_id=chat)
+        if asked != "session":
+            assert await contained_sessions.register(db, run, session_id="first")
+    kept = replace(rig, run=run)
+    if asked != "session":
+        await kept.bind("first")
+    gate = unattended_gate.set(rig.owner_gate)
+    try:
+        # The second one has no database to ask.
+        for sessions in (rig.sessions, async_sessionmaker[AsyncSession]()):
+            check = replace(kept, sessions=sessions).check(rules)
+            with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
+                if asked == "session":
+                    await check.session("first")
+                elif asked == "environment":
+                    await kept.transport(check).create_environment(OFFLINE)
+                else:
+                    await kept.send(check, kept.body())
+            assert refused.value.reason == f"{run.kind}: this kind is not sent here yet"
+    finally:
+        unattended_gate.reset(gate)
+    assert rig.posts == []
+    async with rig.sessions() as db:
+        rows = await contained_sessions.of_run(db, run)
+    assert [(row.session_id, row.request_posted_at) for row in rows] == (
+        [] if asked == "session" else [("first", None)]
+    )
 
 
-async def test_a_refusing_gate_is_a_refusal_before_the_post(rig: Rig) -> None:
+async def _refusing(_db: AsyncSession | None = None) -> None:
+    raise RuntimeError("private words")
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [
+        (SharedGate(_refusing), "check failed (RuntimeError)"),
+        (_refusing, "the turn's gate needs its own connection"),
+    ],
+    ids=["refuses", "opens-its-own-connection"],
+)
+async def test_a_refusing_gate_is_a_refusal_before_the_post(
+    rig: Rig, gate: Callable[[], Awaitable[None]], reason: str
+) -> None:
     check = rig.check()
-    await check.session("first")
-
-    async def gate() -> None:
-        raise RuntimeError("private words")
-
+    await rig.start(check)
     token = unattended_gate.set(gate)
     try:
         with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
             await rig.transport(check).create_environment(OFFLINE)
     finally:
         unattended_gate.reset(token)
-    assert refused.value.reason == "private_job: check failed (RuntimeError)"
+    assert refused.value.reason == f"private_job: {reason}"
     assert "private words" not in "".join(traceback.format_exception(refused.value))
     assert rig.posts == []
 
 
 async def test_a_second_session_needs_its_announcement(rig: Rig) -> None:
     check = rig.check()
-    await check.session("first")
+    await rig.start(check)
     with pytest.raises(ContainmentRefused) as refused:
         await check.session("second")
     assert refused.value.resource_id == "second"
@@ -362,6 +725,61 @@ async def test_a_second_session_needs_its_announcement(rig: Rig) -> None:
     ]
 
 
+class _ArchivedMeanwhile(AsyncSession):
+    """A real session; another connection archives every workspace right after an insert."""
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        done = await super().execute(statement, *args, **kwargs)
+        if isinstance(statement, Insert):
+            async with AsyncSession(self.bind) as other:
+                await other.execute(update(Tenant).values(archived_at=datetime.now(UTC)))
+                await other.commit()
+        return done
+
+
+async def test_a_refused_registration_leaves_no_session(
+    workers: Rig, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, class_=_ArchivedMeanwhile)
+    with pytest.raises(ContainmentRefused, match="the run has another session"):
+        await replace(workers, sessions=sessions).check().session("first")
+    async with workers.sessions() as db:
+        assert await contained_sessions.of_run(db, workers.run) == []
+
+
+async def test_only_the_session_the_run_goes_on_in_sends(rig: Rig) -> None:
+    """A replacement may not send before the run is bound to it, nor its predecessor after."""
+    check, second = rig.check(), replace(FACTS, session_id="second")
+    await rig.start(check)
+    await rig.send(check, rig.body())
+    with check.replacing("first"):
+        await check.session("second")
+    with pytest.raises(ContainmentRefused, match="the run goes on in another session"):
+        await rig.send(check, rig.body(), second)
+    await rig.send(check, rig.body())
+    await rig.bind("second")
+    with pytest.raises(ContainmentRefused, match="the run goes on in another session"):
+        await rig.send(check, rig.body())
+    await rig.send(check, rig.body(), second)
+    assert [path for path, _ in rig.posts] == ["interactions"] * 3
+    async with rig.sessions() as db:
+        rows = await contained_sessions.of_run(db, rig.run)
+    assert {row.session_id for row in rows if row.request_posted_at} == {"first", "second"}
+
+
+async def test_an_abandoned_replacement_does_not_stop_the_run(rig: Rig) -> None:
+    """Its worker stopped before the run was bound to `second`; another one replaces again."""
+    check = rig.check()
+    await rig.start(check)
+    with check.replacing("first"):
+        await check.session("second")
+    other = rig.check()
+    with other.replacing("first"):
+        await rig.start(other, "third")
+    await rig.send(other, rig.body(), replace(FACTS, session_id="third"))
+    assert len(rig.posts) == 1
+
+
 async def test_an_announcement_serves_one_session_and_ends_with_its_block(rig: Rig) -> None:
     check = rig.check()
     await check.session("first")
@@ -373,8 +791,18 @@ async def test_an_announcement_serves_one_session_and_ends_with_its_block(rig: R
         with pytest.raises(RuntimeError, match="already announced"), check.replacing("first"):
             pass
         await check.session("second")
+        with pytest.raises(RuntimeError, match="already announced"), check.replacing("second"):
+            pass
         with pytest.raises(ContainmentRefused, match="the run has another session"):
             await check.session("third")
+    with (
+        check.replacing(None),
+        pytest.raises(RuntimeError, match="already announced"),
+        check.replacing("second"),
+    ):
+        pass
+    with check.replacing("second"):
+        await check.session("third")
 
 
 async def test_an_announcement_is_over_when_its_create_was_already_made(workers: Rig) -> None:
@@ -418,7 +846,7 @@ async def test_a_grant_is_there_from_its_verification_until_it_is_cleared(rig: R
 
 async def test_another_accounts_run_has_none_of_the_sessions(rig: Rig) -> None:
     """The same workspace, kind, run id and session id: only the account differs."""
-    await rig.check().session("first")
+    await rig.start(rig.check())
     async with rig.sessions.begin() as db:
         tenant = await db.get_one(Tenant, rig.run.tenant_id)
         account = await make_account(db, tenant=tenant)
@@ -435,7 +863,7 @@ async def test_another_accounts_run_has_none_of_the_sessions(rig: Rig) -> None:
 
 
 async def test_another_workers_check_reads_the_same_rows(workers: Rig) -> None:
-    await workers.check().session("first")
+    await workers.start(workers.check())
     recovered = workers.check()
     assert await recovered.owns("first") is True
     assert await recovered.owns("second") is False
@@ -444,3 +872,571 @@ async def test_another_workers_check_reads_the_same_rows(workers: Rig) -> None:
     with dispatching(FACTS):
         await workers.transport(recovered).create_environment(OFFLINE)
     assert workers.posts == [("environments", OFFLINE)]
+
+
+async def test_no_request_is_sent_after_the_run_lost_its_authority(rig: Rig) -> None:
+    check = rig.check()
+    await rig.start(check)
+    await rig.withdraw()
+    with pytest.raises(ContainmentRefused, match="private_job: the run's authority ended"):
+        await rig.send(check, rig.body())
+    assert rig.posts == []
+
+
+type Held = Literal["run", "slot", "successor"]
+
+
+async def _refused_while_waiting(
+    workers: Rig,
+    meanwhile: Callable[[], Awaitable[None]],
+    held: Held = "run",
+    gate: SharedGate | None = None,
+) -> ContainmentRefused:
+    """Send while another worker holds one of the rows the request needs: the run's first
+    session, its conversation's slot, or the session it goes on in. `meanwhile` runs before
+    the other worker lets go."""
+    check, facts = workers.check(), FACTS
+    await workers.start(check)
+    if held == "successor":
+        with check.replacing("first"):
+            await workers.start(check, "second")
+        facts = replace(FACTS, session_id="second")
+    row = {
+        "run": select(ContainedSession.session_id).where(ContainedSession.session_id == "first"),
+        "slot": select(ProviderBindingSlot.binding_id),
+        "successor": select(ContainedSession.session_id).where(
+            ContainedSession.session_id == "second"
+        ),
+    }[held]
+    async with workers.sessions() as holder:
+        blocker = (await holder.scalars(text("SELECT pg_backend_pid()"))).one()
+        assert len((await holder.scalars(row.with_for_update())).all()) == 1
+        sending = asyncio.create_task(
+            workers.send(check, workers.body(), facts, gate=gate or workers.owner_gate)
+        )
+        await wait_for_pg_blocker(
+            workers.sessions,
+            blocker=blocker,
+            work=sending,
+            boundary=f"the request waits for the {held}",
+        )
+        await meanwhile()
+        await holder.rollback()
+    with pytest.raises(ContainmentRefused) as refused:
+        await sending
+    assert workers.posts == []
+    await _not_noted(workers)
+    return refused.value
+
+
+@pytest.mark.parametrize("held", ["run", "slot", "successor"])
+async def test_a_run_that_loses_its_authority_while_its_request_waits_sends_nothing(
+    workers: Rig, held: Held
+) -> None:
+    refused = await _refused_while_waiting(workers, workers.withdraw, held)
+    assert refused.reason == "private_job: the run's authority ended"
+
+
+@dataclass
+class _Members:
+    """The platform's answer about the owner."""
+
+    roles: tuple[str, ...]
+
+    async def resolve(
+        self, tenant_id: uuid.UUID, guild_id: str, user_id: str, *, require_fresh: bool = False
+    ) -> Membership:
+        return Membership(is_member=True, role_ids=self.roles)
+
+
+async def _needs(rig: Rig, role: str) -> None:
+    policy = TenantAccessPolicy(agent_rules={"worker": AgentRule(invoker_role_ids=(role,))})
+    async with rig.sessions.begin() as db:
+        await set_access_policy(db, tenant_id=rig.run.tenant_id, policy=policy)
+
+
+def _gate_of(
+    sessions: async_sessionmaker[AsyncSession], run: RunIdentity, members: _Members
+) -> SharedGate:
+    """The turn's real gate for the owner of `run`."""
+    grant = SimpleNamespace(subject=SimpleNamespace(platform_user_id="42"))
+    agent = SimpleNamespace(name="worker", metadata={})
+    return native_owner_gate(
+        cast("Any", SimpleNamespace(sessionmaker=sessions, membership_resolver=members)),
+        cast("Any", SimpleNamespace(grant=grant, agent=agent)),
+        run.tenant_id,
+    )
+
+
+async def _owner_gate(rig: Rig, members: _Members) -> SharedGate:
+    """The same, once the agent needs role 71."""
+    await _needs(rig, "71")
+    return _gate_of(rig.sessions, rig.run, members)
+
+
+@pytest.mark.parametrize("sending", [False, True], ids=["environment", "request"])
+async def test_the_owners_gate_is_asked_whatever_the_turn_installed(
+    rig: Rig, sending: bool
+) -> None:
+    """The check was built with it, so a turn's gate that asks nothing about the owner does
+    not stand in for it."""
+
+    async def passes(_db: AsyncSession | None) -> None:
+        pass
+
+    await _needs(rig, "72")
+    check = rig.check()
+    await rig.start(check)
+    with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
+        if sending:
+            await rig.send(check, rig.body(), gate=SharedGate(passes))
+        else:
+            await rig.transport(check).create_environment(OFFLINE)
+    assert refused.value.reason == "private_job: check failed (AdmissionDenied)"
+    assert rig.posts == []
+
+
+@pytest.mark.parametrize("held", ["run", "slot", "successor"])
+@pytest.mark.parametrize("change", ["owner-loses-role", "agent-needs-another-role"])
+async def test_an_owner_who_may_no_longer_use_the_agent_while_the_request_waits_sends_nothing(
+    workers: Rig, change: str, held: Held
+) -> None:
+    """The turn's real gate, asked again with every lock held. It reads the rule each time. What
+    the platform said it remembers for a while (`PRINCIPAL_RECHECK_SECONDS`): in the first
+    case that time is over, so each ask is a new gate's."""
+    members = _Members(("71",))
+    remembers = await _owner_gate(workers, members)
+
+    async def forgets(db: AsyncSession | None) -> None:
+        await _gate_of(workers.sessions, workers.run, members).check(db)
+
+    async def meanwhile() -> None:
+        if change == "owner-loses-role":
+            members.roles = ()
+        else:
+            await _needs(workers, "72")
+
+    gate = SharedGate(forgets) if change == "owner-loses-role" else remembers
+    refused = await _refused_while_waiting(workers, meanwhile, held, gate)
+    assert refused.reason == "private_job: check failed (AdmissionDenied)"
+
+
+async def test_the_platform_is_asked_about_the_owner_before_anything_is_held(
+    workers: Rig,
+) -> None:
+    """One lookup, and while it waits a deletion could take the workspace, the account and
+    the run at once."""
+    lookups = 0
+
+    class Free(_Members):
+        async def resolve(
+            self, tenant_id: uuid.UUID, guild_id: str, user_id: str, *, require_fresh: bool = False
+        ) -> Membership:
+            nonlocal lookups
+            lookups += 1
+            async with workers.sessions() as deletion:
+                for column, id_ in (
+                    (Tenant.id, workers.run.tenant_id),
+                    (Account.id, workers.run.account_id),
+                    (ContainedSession.session_id, "first"),
+                ):
+                    await deletion.execute(
+                        select(column).where(column == id_).with_for_update(nowait=True)
+                    )
+            return await super().resolve(tenant_id, guild_id, user_id, require_fresh=require_fresh)
+
+    workers.owner_gate = await _owner_gate(workers, Free(("71",)))
+    check = workers.check()
+    await workers.start(check)
+    await workers.send(check, workers.body())
+    assert (len(workers.posts), lookups) == (1, 1)
+
+
+def _on_the_second_ask(act: Callable[[], Awaitable[None]]) -> SharedGate:
+    """A turn's gate that passes; `act` happens the time it is asked with the run held."""
+    asks = 0
+
+    async def ask(_db: AsyncSession | None) -> None:
+        nonlocal asks
+        asks += 1
+        if asks == 2:
+            await act()
+
+    return SharedGate(ask)
+
+
+async def _not_noted(rig: Rig) -> None:
+    async with rig.sessions() as db:
+        rows = await contained_sessions.of_run(db, rig.run)
+    assert [row.session_id for row in rows if row.request_posted_at is not None] == []
+
+
+async def test_a_conversation_that_moved_before_it_was_held_sends_nothing(workers: Rig) -> None:
+    """A binding is written without the run's row, so only the slot itself can say."""
+    check = workers.check()
+    await workers.start(check)
+    with check.replacing("first"):
+        await check.session("second")
+    asks = 0
+
+    async def moves_first(_db: AsyncSession | None) -> None:
+        nonlocal asks
+        asks += 1
+        if asks == 1:
+            await workers.bind("second")
+
+    with pytest.raises(ContainmentRefused) as refused:
+        await workers.send(check, workers.body(), gate=SharedGate(moves_first))
+    assert refused.value.reason == "private_job: the run goes on in another session"
+    assert asks == 1
+    assert workers.posts == []
+    await _not_noted(workers)
+
+
+async def test_a_conversation_moves_only_after_the_request_that_is_being_decided(
+    workers: Rig,
+) -> None:
+    check = workers.check()
+    await workers.start(check)
+    with check.replacing("first"):
+        await check.session("second")
+    moving: list[asyncio.Task[None]] = []
+    asks = 0
+
+    async def moved_meanwhile(db: AsyncSession | None) -> None:
+        nonlocal asks
+        asks += 1
+        if asks == 2:
+            assert db is not None
+            blocker = (await db.scalars(text("SELECT pg_backend_pid()"))).one()
+            moving.append(asyncio.create_task(workers.bind("second")))
+            await wait_for_pg_blocker(
+                workers.sessions,
+                blocker=blocker,
+                work=moving[0],
+                boundary="the move waits for the request",
+            )
+
+    await workers.send(check, workers.body(), gate=SharedGate(moved_meanwhile))
+    async with hang_limit("the move"):
+        await moving[0]
+    assert len(workers.posts) == 1
+    async with workers.sessions() as db:
+        rows = await contained_sessions.of_run(db, workers.run)
+        bound = await get_binding(db, workers.slot)
+    assert [row.session_id for row in rows if row.request_posted_at is not None] == ["first"]
+    assert bound is not None
+    assert bound.native_refs == {"session": "second"}
+
+
+@pytest.mark.parametrize("change", ["cleared", "narrowed", "verified-again"])
+async def test_a_grant_that_changes_after_it_was_compared_sends_nothing(
+    workers: Rig, change: str
+) -> None:
+    check = workers.check()
+    await workers.start(check)
+
+    async def act() -> None:
+        if change == "cleared":
+            check.hold.clear()
+        elif change == "narrowed":
+            check.verified(replace(workers.grant, daimon_tools=frozenset({"now"})), BASE_AGENT)
+        else:
+            check.verified(workers.grant, BASE_AGENT)
+
+    with pytest.raises(ContainmentRefused) as refused:
+        await workers.send(check, workers.body(), gate=_on_the_second_ask(act))
+    assert refused.value.reason == "private_job: the grant changed"
+    assert workers.posts == []
+    await _not_noted(workers)
+
+
+@pytest.mark.parametrize("change", ["grant", "agent"])
+async def test_a_grant_or_an_agent_that_changes_while_its_request_is_noted_sends_nothing(
+    workers: Rig, db_committing_engine: AsyncEngine, change: str
+) -> None:
+    check = workers.check()
+    await workers.start(check)
+    noted: list[str] = []
+
+    def act(_connection: object, _cursor: object, statement: str, *_: object) -> None:
+        if statement.startswith("UPDATE contained_sessions"):
+            noted.append(statement)
+            if change == "grant":
+                check.verified(replace(workers.grant, daimon_tools=frozenset({"now"})), BASE_AGENT)
+            else:
+                check.verified(workers.grant, "agents/another")
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", act)
+    try:
+        with pytest.raises(ContainmentRefused) as refused:
+            await workers.send(check, workers.body())
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", act)
+    assert refused.value.reason == "private_job: the grant changed"
+    assert len(noted) == 1
+    assert workers.posts == []
+    await _not_noted(workers)
+
+
+async def test_a_turns_refused_send_is_unsent_in_the_hosts_journal_and_the_drivers(
+    workers: Rig,
+) -> None:
+    """The host's turn, the driver and the check together: the run loses its authority after
+    its session was made."""
+    empty = ContainedGrant("private_job", frozenset(), frozenset(), (), (), (), "agent_one", OWN)
+    driver, scope = _driver(workers, workers.check(grant=empty))
+    session = await _create(driver, scope)
+    await workers.bind(session.id)
+    await workers.withdraw()
+    async with workers.sessions() as db:
+        bound = await get_binding(db, workers.slot)
+    store = PostgresStateStore(workers.sessions)
+    persistence = TurnPersistence(store, bound, scope, operation_key="root")
+    turn = GeminiTurnIO(driver, scope, session, persistence=persistence)
+    token = unattended_gate.set(workers.owner_gate)
+    try:
+        with pytest.raises(ContainmentRefused) as refused:
+            await persistence.run(
+                lambda: turn.send(
+                    [{"type": "user.message", "content": [{"type": "text", "text": "question"}]}]
+                )
+            )
+    finally:
+        unattended_gate.reset(token)
+    assert refused.value.reason == "private_job: the run's authority ended"
+    assert workers.posts == [("environments", OFFLINE)]
+    hosts = await store.get_operation(scope, "root:send:0")
+    drivers = await store.get_operation(scope, "driver:root:send:0")
+    assert hosts is not None
+    assert drivers is not None
+    assert (hosts.operation.status, drivers.operation.status) == ("failed", "failed")
+    assert hosts.result == {
+        "failure": {
+            "delivery": "rejected",
+            "retryable": False,
+            "reason": "refused_before_dispatch",
+            "retry_after_s": None,
+        }
+    }
+
+
+async def _own_connection() -> None:
+    """A gate that passes, as one that opens its own connection."""
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [(None, "no gate"), (_own_connection, "the turn's gate needs its own connection")],
+    ids=["none", "own-connection"],
+)
+async def test_a_send_needs_the_turns_own_gate(
+    rig: Rig, gate: Callable[[], Awaitable[None]] | None, reason: str
+) -> None:
+    check = rig.check()
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused) as refused:
+        await rig.send(check, rig.body(), gate=gate)
+    assert refused.value.reason == f"private_job: {reason}"
+    assert rig.posts == []
+    await _not_noted(rig)
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["for-a-send", "own-connection"])
+async def test_a_role_rule_tightened_during_the_membership_lookup_refuses_the_send(
+    workers: Rig, held: bool
+) -> None:
+    """The platform answers for role 71 after an admin made it 72. On the check's connection,
+    and on a gate's own as the other unattended providers call it."""
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    class Slow(_Members):
+        async def resolve(
+            self, tenant_id: uuid.UUID, guild_id: str, user_id: str, *, require_fresh: bool = False
+        ) -> Membership:
+            asked.set()
+            await answer.wait()
+            return await super().resolve(tenant_id, guild_id, user_id, require_fresh=require_fresh)
+
+    gate = await _owner_gate(workers, Slow(("71",)))
+    check = workers.check()
+    await workers.start(check)
+    sending = asyncio.create_task(
+        workers.send(check, workers.body(), gate=gate) if held else gate()
+    )
+    async with hang_limit("the answer to the send"):
+        await wait_parked(asked, sending, "the lookup")
+        await _needs(workers, "72")
+        answer.set()
+        if held:
+            with pytest.raises(ContainmentRefused) as refused:
+                await sending
+            assert refused.value.reason == "private_job: check failed (AdmissionDenied)"
+        else:
+            with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+                await sending
+    assert workers.posts == []
+    async with workers.sessions() as db:
+        (row,) = await contained_sessions.of_run(db, workers.run)
+    assert row.request_posted_at is None
+
+
+async def test_sends_of_two_runs_fit_the_connections_they_are_budgeted(
+    db_clean: None, db_schema: str
+) -> None:
+    """`pool_headroom` gives each send two connections: its session's fence and one more.
+    In a pool of six a preparation holds its own two, so two sends share four. Both ask
+    the turn's gate at one time: before they hold their run, and again with it held."""
+    url = os.environ["DAIMON_DATABASE__TEST_URL"]
+    engine = build_test_engine(url, db_schema, pool_size=2, max_overflow=4, pool_timeout=2)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    both_hold = asyncio.Barrier(2)
+    held: list[int] = []
+
+    async def send(rig: Rig, gate: SharedGate, session_id: str) -> None:
+        async def together(db: AsyncSession | None) -> None:
+            await both_hold.wait()
+            await gate.check(db)
+            held.append(cast("QueuePool", engine.pool).checkedout())
+            await both_hold.wait()
+
+        facts = replace(FACTS, session_id=session_id)
+        async with session_mutation_fence(sessions, session_id):
+            await rig.send(rig.check(), rig.body(), facts, gate=SharedGate(together))
+
+    try:
+        async with _rig(sessions) as one, _rig(sessions) as two:
+            gates = [await _owner_gate(rig, _Members(("71",))) for rig in (one, two)]
+            await one.start(one.check(), "one")
+            await two.start(two.check(), "two")
+            async with (
+                pool_headroom(sessions, preparation=True),
+                sessions() as lock,
+                sessions() as nested,
+                hang_limit("the sends of two runs"),
+            ):
+                await lock.execute(text("SELECT 1"))
+                await nested.execute(text("SELECT 1"))
+                await asyncio.gather(send(one, gates[0], "one"), send(two, gates[1], "two"))
+            assert [len(rig.posts) for rig in (one, two)] == [1, 1]
+            assert held == [6, 6, 6, 6], "the preparation's two, and two for each send"
+    finally:
+        await engine.dispose()
+
+
+def test_what_can_change_is_checked_in_one_place_with_the_row_held() -> None:
+    """In the check's class each live question is asked in `_deciding` alone, its locks first,
+    and a request's note and log are in the transaction that it holds."""
+    (check,) = [
+        node
+        for node in ast.parse(Path(contained_dispatch.__file__).read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "ContainedDispatch"
+    ]
+    methods = {
+        node.name: node
+        for node in check.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+
+    def asks(node: ast.AST, *names: str) -> list[str]:
+        calls = [call for call in ast.walk(node) if isinstance(call, ast.Call)]
+        calls.sort(key=lambda call: (call.lineno, call.col_offset))
+        return [name for call in calls if (name := ast.unparse(call.func)) in names]
+
+    decides = [
+        "self._sessionmaker",
+        "self._gates",
+        "self._sessionmaker.begin",
+        "contained_sessions.hold",
+        "contained_sessions.is_current",
+        "contained_sessions.get",
+        "self._gates",
+        "authority",
+    ]
+    gates = ["unattended_gate.get", "gate.check", "self.owner_gate.check"]
+    live = {*decides, *gates} - {"self._sessionmaker", "self._sessionmaker.begin"}
+    asked = {name: found for name, node in methods.items() if (found := asks(node, *live))}
+    # `owns` is preparation's own question; nothing in the class calls it.
+    assert asked == {
+        "owns": ["contained_sessions.get"],
+        "_deciding": [name for name in decides if name in live],
+        "_gates": gates,
+    }
+    assert asks(methods["_deciding"], *decides) == decides
+    callers = {name: asks(node, "self._deciding", "self.owns") for name, node in methods.items()}
+    assert {name: found for name, found in callers.items() if found} == {
+        "environment": ["self._deciding"],
+        "request": ["self._deciding"],
+    }
+    # Each question gets the one connection that is open.
+    handed = {
+        (ast.unparse(call.func), ast.unparse(call.args[0]))
+        for name in ("_deciding", "_gates")
+        for call in ast.walk(methods[name])
+        if isinstance(call, ast.Call) and call.args and ast.unparse(call.func) in live
+    }
+    assert handed == {(name, "db") for name in live if name != "unattended_gate.get"}
+    (held,) = [node for node in ast.walk(methods["request"]) if isinstance(node, ast.AsyncWith)]
+    assert ast.unparse(held.items[0].context_expr) == "self._deciding(facts, sending=True)"
+    assert asks(held, "contained_sessions.note_request", "log.info") == [
+        "contained_sessions.note_request",
+        "log.info",
+    ]
+
+
+async def test_a_log_that_fails_before_the_post_is_a_refusal(rig: Rig) -> None:
+    check = rig.check()
+    await rig.start(check)
+
+    def handler(_logger: object, _name: str, event: EventDict) -> EventDict:
+        assert event["event"] == "contained.request_passed"
+        raise OSError("private words")
+
+    with capture_logs(processors=[handler]), pytest.raises(ContainmentRefused) as refused:
+        await rig.send(check, rig.body())
+    assert refused.value.reason == "private_job: check failed (OSError)"
+    assert "private words" not in "".join(traceback.format_exception(refused.value))
+    assert rig.posts == []
+    await _not_noted(rig)
+
+
+async def test_a_request_of_an_unregistered_session_is_not_sent(rig: Rig) -> None:
+    check = rig.check()
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused, match="not a session of the run"):
+        await rig.send(check, rig.body(), replace(FACTS, session_id="second"))
+    assert rig.posts == []
+
+
+async def test_a_run_continues_its_own_last_interaction(rig: Rig) -> None:
+    check, facts = rig.check(), replace(FACTS, previous_interaction_id="i-1")
+    await rig.start(check)
+    await rig.send(check, rig.body())
+    await rig.send(check, {**rig.body(), "previous_interaction_id": "i-1"}, facts)
+    assert [body.get("previous_interaction_id") for _, body in rig.posts] == [None, "i-1"]
+
+
+async def test_a_kind_without_continuation_never_continues(rig: Rig) -> None:
+    check, facts = rig.check(ONE_REQUEST), replace(FACTS, previous_interaction_id="i-1")
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused, match="private_job: continuation"):
+        await rig.send(check, {**rig.body(), "previous_interaction_id": "i-1"}, facts)
+    assert rig.posts == []
+
+
+@pytest.mark.parametrize("first", ["accepted", "refused"])
+@pytest.mark.parametrize("second", ["same", "replacement", "another-worker"])
+async def test_a_kind_without_continuation_sends_once(rig: Rig, first: str, second: str) -> None:
+    check, facts = rig.check(ONE_REQUEST), FACTS
+    await rig.start(check)
+    with nullcontext() if first == "accepted" else pytest.raises(ProviderError):
+        await rig.send(check, rig.body(), status=None if first == "accepted" else 503)
+    if second == "replacement":
+        with check.replacing("first"):
+            await rig.start(check, "second")
+        facts = replace(FACTS, session_id="second")
+    elif second == "another-worker":
+        check = rig.check(ONE_REQUEST)
+    with pytest.raises(ContainmentRefused, match="private_job: the run already sent its request"):
+        await rig.send(check, rig.body(), facts)
+    assert len(rig.posts) == 1

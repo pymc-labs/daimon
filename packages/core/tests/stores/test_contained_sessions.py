@@ -283,6 +283,28 @@ async def test_two_workers_register_the_same_first_session_at_once(
         assert [row.session_id for row in await of_run(db, run)] == ["a"]
 
 
+async def test_a_transaction_that_reads_an_old_snapshot_holds_no_run(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as db:
+        run = await _two_sessions(db)
+    fresh = replace(run, id=OTHER_RUN)
+    async with sessions.begin() as db:
+        await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        assert await hold(db, run) is False
+        assert await register(db, fresh, session_id="c") is False
+        assert await register(db, run, session_id="a") is False
+        assert await register(db, run, session_id="c", replaces="b") is False
+        assert await note_request(db, run, session_id="b", surface=[], at=FIRST, once=True) is False
+    async with sessions() as db:
+        rows = (await db.scalars(select(ContainedSession))).all()
+    assert sorted((row.session_id, row.request_posted_at) for row in rows) == [
+        ("a", None),
+        ("b", None),
+    ]
+
+
 class _Interrupted(AsyncSession):
     """A real session; `meanwhile` runs once, right after it has locked the rows there are."""
 

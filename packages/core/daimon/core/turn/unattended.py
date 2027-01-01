@@ -27,7 +27,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
@@ -69,6 +69,7 @@ from daimon.core.turn.approvals import (
     unattended_decider,
 )
 from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
+from daimon.core.turn.mutation_gate import SharedGate
 from daimon.core.turn.posture import PolicyApproval, ToolCallDecider, ToolConfirmationResult
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -288,15 +289,18 @@ type PolicyRead = Callable[[], Awaitable[TenantAccessPolicy]]
 
 
 def policy_reader(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    db: AsyncSession | None = None,
 ) -> PolicyRead:
-    """Reads the workspace's access policy as it is at each call, in a short session."""
+    """Reads the workspace's access policy as it is at each call, on the caller's connection
+    `db` or in a short session."""
 
     async def read() -> TenantAccessPolicy:
         from daimon.core.stores.access_policy import load_access_policy
 
-        async with sessionmaker() as db:
-            return await load_access_policy(db, tenant_id=tenant_id)
+        async with sessionmaker() if db is None else nullcontext(db) as reader:
+            return await load_access_policy(reader, tenant_id=tenant_id)
 
     return read
 
@@ -305,10 +309,14 @@ class PrincipalCheck(Protocol):
     """Whether the owner holds the roles `agent` needs by `policy`, which the caller read before
     this waits for the owner's membership, and by what `read` then returns. A change made during
     the wait can refuse the run and never admit it: a rename moves the rule to a name that
-    `agent` does not have."""
+    `agent` does not have. `db` is the caller's connection, when it already holds one."""
 
     async def __call__(
-        self, policy: TenantAccessPolicy, read: PolicyRead, agent: AgentRef
+        self,
+        policy: TenantAccessPolicy,
+        read: PolicyRead,
+        agent: AgentRef,
+        db: AsyncSession | None = None,
     ) -> bool: ...
 
 
@@ -332,7 +340,12 @@ def owner_principal_check(
     """
     held: tuple[float, Subject] | None = None
 
-    async def check(policy: TenantAccessPolicy, read: PolicyRead, agent: AgentRef) -> bool:
+    async def check(
+        policy: TenantAccessPolicy,
+        read: PolicyRead,
+        agent: AgentRef,
+        db: AsyncSession | None = None,
+    ) -> bool:
         nonlocal held
         if owner_user_id is None or sessionmaker is None or tenant_id is None:
             return False
@@ -344,6 +357,7 @@ def owner_principal_check(
                 tenant_id=tenant_id,
                 user_id=owner_user_id,
                 require_fresh=True,
+                session=db,
             )
             refusal = membership_refusal(subject)
             if refusal == "membership_unavailable":
@@ -647,28 +661,26 @@ def grant_owner_check(deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID
     )
 
 
-def native_owner_gate(
-    deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID
-) -> Callable[[], Awaitable[None]]:
+def native_owner_gate(deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID) -> SharedGate:
     """The per-send gate that refuses a role-gated agent once its owner lost a role.
 
     A turn on a native (OpenAI, Gemini) session re-checks the runs-as owner before
     each send, as `gate_session_snapshot` does for a Managed Agents session.
     """
     owner_check = grant_owner_check(deps, admission, tenant_id)
-    read = policy_reader(deps.sessionmaker, tenant_id)
 
-    async def gate() -> None:
+    async def gate(db: AsyncSession | None) -> None:
         from daimon.core.access_policy import agent_invoker_roles
         from daimon.core.authz import build_agent_ref
         from daimon.core.turn.errors import AdmissionDenied
 
+        read = policy_reader(deps.sessionmaker, tenant_id, db)
         access = await read()
         ref = build_agent_ref(admission.agent.name, admission.agent.metadata)
-        if agent_invoker_roles(access, ref.names) and not await owner_check(access, read, ref):
+        if agent_invoker_roles(access, ref.names) and not await owner_check(access, read, ref, db):
             raise AdmissionDenied(reason="invoker_not_allowed")
 
-    return gate
+    return SharedGate(gate)
 
 
 async def _note_private_tools(deps: TurnDeps, tenant_id: uuid.UUID) -> None:

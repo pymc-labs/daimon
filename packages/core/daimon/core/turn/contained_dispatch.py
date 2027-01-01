@@ -5,30 +5,42 @@ A refusal names ids, the run's kind and a fixed reason: never a tool, a header o
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+import hashlib
+import json
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
+import structlog
 from daimon.core.contained_run import (
+    ContainedClaim,
     ContainedGrant,
+    KindRules,
     authority,
+    contained_tool_policy,
 )
 from daimon.core.stores import contained_sessions
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
-from daimon.core.turn.mutation_gate import unattended_gate
+from daimon.core.turn.mutation_gate import SharedGate, unattended_gate
 from mux.contracts.resources import EnvironmentSpec, NetworkPolicy
 from mux.drivers.gemini import (
+    NO_TOOLS_TOOL,
     DispatchFacts,
     dispatch_facts,
+    native_server_name,
 )
 from mux.errors import ContainmentRefused
 from sqlalchemy import text
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from mux.state.lease import Slot
     from pydantic import JsonValue
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+log = structlog.get_logger(__name__)
 _ENVIRONMENT: dict[str, JsonValue] = {"sources": [], "network": "disabled"}
 """`contained_environment` as the driver sends it."""
 
@@ -47,19 +59,26 @@ def contained_environment(name: str) -> EnvironmentSpec:
 class ContainedDispatch:
     """The provider transport's check for one contained run (`ContainedCheck`).
 
-    A watch report is refused, as one whose authority ended: that asks for the chat session the
-    report is delivered in, which this check gets with the watch's own change."""
+    Only a kind whose rules say so is sent at all (`KindRules.dispatched`): a watch report is not,
+    until its own change gives this check the chat session the report is delivered in."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        settings: Settings | None,
+        settings: Settings,
         *,
+        rules: KindRules,
         hold: ContainedHold,
+        secret: bytes,
+        owner_gate: SharedGate,
+        slot: Slot,
     ) -> None:
-        self._sessionmaker, self._settings = sessionmaker, settings
-        self.hold, self._run = hold, hold.run
+        self._sessionmaker, self._settings, self._secret = sessionmaker, settings, secret
+        self.owner_gate, self._slot = owner_gate, slot
+        self._rules, self.hold, self._run = rules, hold, hold.run
         self._replaces: str | None = None
+        # Inside a block of `replacing`, also once its announcement was used.
+        self._announcing = False
 
     def verified(self, grant: ContainedGrant, agent: str) -> None:
         self.hold.verified = VerifiedGrant(grant, agent)
@@ -71,13 +90,13 @@ class ContainedDispatch:
     def replacing(self, session_id: str | None) -> Iterator[None]:
         """A create that is repeated registers no session, and one may fail before it does: the
         announcement ends with the block either way."""
-        if self._replaces is not None:
+        if self._announcing:
             raise RuntimeError("a replacement is already announced")
-        self._replaces = session_id
+        self._announcing, self._replaces = True, session_id
         try:
             yield
         finally:
-            self._replaces = None
+            self._announcing, self._replaces = False, None
 
     async def owns(self, session_id: str | None) -> bool:
         if session_id is None:
@@ -93,24 +112,59 @@ class ContainedDispatch:
         with self._checking(session_id):
             async with self._sessionmaker.begin() as db:
                 await db.execute(_SHORT_WAIT)
-                registered = await contained_sessions.register(
+                # A refusal undoes what the registration wrote.
+                if not await contained_sessions.register(
                     db, self._run, session_id=session_id, replaces=replaces
-                )
-            if not registered:
-                raise self._refused(session_id, "the run has another session")
+                ):
+                    raise self._refused(session_id, "the run has another session")
 
     async def environment(self, config: Mapping[str, JsonValue]) -> None:
         with self._checking(str(self._run.id)):
-            facts = await self._live()
+            facts = self._facts()
             if config != _ENVIRONMENT:
                 raise self._refused(facts.session_id, "environment")
+            async with self._deciding(facts, sending=False):
+                pass
 
     async def upload(self, environment_id: str, path: str, archive: bytes) -> None:
         raise self._refused(environment_id, "upload")
 
     async def request(self, final: Mapping[str, JsonValue]) -> None:
-        """Every request, until it is compared with the grant."""
-        raise self._refused(str(self._run.id), "request")
+        with self._checking(str(self._run.id)):
+            facts, held = self._facts(), self.hold.current()
+            surface = self._tools(facts, held.grant, final.get("tools"))
+            if final.get("agent") != held.agent:
+                raise self._refused(facts.session_id, "agent")
+            if facts.environment_id is None or final.get("environment") != facts.environment_id:
+                raise self._refused(facts.session_id, "environment")
+            previous = final.get("previous_interaction_id")
+            if previous is not None and (
+                not self._rules.continued or previous != facts.previous_interaction_id
+            ):
+                raise self._refused(facts.session_id, "continuation")
+            async with self._deciding(facts, sending=True) as db:
+                if not await contained_sessions.note_request(
+                    db,
+                    self._run,
+                    session_id=facts.session_id,
+                    surface=surface,
+                    at=datetime.now(UTC),
+                    once=not self._rules.continued,
+                ):
+                    raise self._refused(facts.session_id, "the run already sent its request")
+                # What was compared above is what the run is still held to.
+                if self.hold.verified is not held:
+                    raise self._refused(facts.session_id, "the grant changed")
+                # Here, so that a log that fails undoes the note as any refusal does.
+                log.info(
+                    "contained.request_passed",
+                    session_id=facts.session_id,
+                    kind=self._run.kind,
+                    tools=sum(len(tools) for _, tools in surface),
+                    surface=hashlib.sha256(
+                        json.dumps(surface, separators=(",", ":")).encode()
+                    ).hexdigest(),
+                )
 
     async def made(
         self, kind: Literal["interaction", "environment"], provider_id: str, key_digest: str
@@ -124,7 +178,10 @@ class ContainedDispatch:
     def _checking(self, resource_id: str) -> Iterator[None]:
         """A check that cannot finish refuses: the driver would otherwise read any other
         error as a send whose outcome is unknown. The error's own words stay out of what is
-        raised, and so out of a traceback or a report of it."""
+        raised, and so out of a traceback or a report of it. A kind that is not sent here is
+        refused before anything is asked."""
+        if not self._rules.dispatched:
+            raise self._refused(resource_id, "this kind is not sent here yet")
         try:
             yield
         except ContainmentRefused:
@@ -132,18 +189,124 @@ class ContainedDispatch:
         except Exception as error:
             raise self._refused(resource_id, f"check failed ({type(error).__name__})") from None
 
-    async def _live(self) -> DispatchFacts:
-        """The run may still act, in a session of its own. Its authority, which can end at any
-        time, is read last."""
+    def _facts(self) -> DispatchFacts:
+        """The session the driver sends for."""
         facts = dispatch_facts.get()
         if facts is None:
             raise self._refused(str(self._run.id), "no session")
-        if not await self.owns(facts.session_id):
-            raise self._refused(facts.session_id, "not a session of the run")
-        if (gate := unattended_gate.get()) is not None:
-            await gate()
-        async with self._sessionmaker() as db:
-            live = await authority(db, self._settings, self._run)
-        if not live:
-            raise self._refused(facts.session_id, "the run's authority ended")
         return facts
+
+    @asynccontextmanager
+    async def _deciding(
+        self, facts: DispatchFacts, *, sending: bool
+    ) -> AsyncIterator[AsyncSession]:
+        """Every question whose answer can change while a request waits, and the only place for
+        one. The body runs in the transaction that holds the locks; a refusal undoes it.
+
+        Every lock comes first, in the order of `contained_sessions`, and every decision after
+        the last of them: nothing waits between an answer and the commit. No lock holds a role
+        rule, a routine or an execution, so what decides is the last reading of each: of the
+        rule at the end of the owner's gate, then of the authority. A change committed after
+        its reading counts as made after the request.
+
+        A gate may ask the platform about the owner and remembers the answer, so the gates are
+        asked once before any lock: that answer is then at hand under them. Where it runs out
+        in between, one lookup runs under the locks, and a deletion or a release of the
+        conversation waits for it; only the answer of the turn's own gate can be older than
+        that lookup. All of it reads on one connection at a time: a send has no room for
+        another."""
+        async with self._sessionmaker() as db:
+            await self._gates(db, facts, sending=sending)
+        async with self._sessionmaker.begin() as db:
+            if not await contained_sessions.hold(db, self._run):
+                raise self._refused(facts.session_id, "not a session of the run")
+            # The environment of a new session is made before the run is bound to it.
+            current = not sending or await contained_sessions.is_current(
+                db, self._run, self._slot, session_id=facts.session_id
+            )
+            # Every lock is held. Nothing from here to the commit waits for another transaction.
+            if await contained_sessions.get(db, self._run, session_id=facts.session_id) is None:
+                raise self._refused(facts.session_id, "not a session of the run")
+            if not current:
+                raise self._refused(facts.session_id, "the run goes on in another session")
+            await self._gates(db, facts, sending=sending)
+            # No kind that is served reads it; for a watch it is the wrong one (see the class).
+            session_id = facts.session_id if sending else None
+            if not await authority(db, self._settings, self._run, session_id=session_id):
+                raise self._refused(facts.session_id, "the run's authority ended")
+            yield db
+
+    async def _gates(self, db: AsyncSession, facts: DispatchFacts, *, sending: bool) -> None:
+        """The turn's own gate passes, and then the run's owner may still use the agent: the
+        owner's gate reads the role rule again after its lookup, so it comes last."""
+        gate = unattended_gate.get()
+        if gate is None:
+            # The runner installs the turn's gate after preparation, which makes the environment.
+            if sending:
+                raise self._refused(facts.session_id, "no gate")
+        elif isinstance(gate, SharedGate):
+            await gate.check(db)
+        else:
+            raise self._refused(facts.session_id, "the turn's gate needs its own connection")
+        await self.owner_gate.check(db)
+
+    def _tools(
+        self, facts: DispatchFacts, grant: ContainedGrant, tools: JsonValue
+    ) -> list[tuple[str, list[str]]]:
+        """The granted surface, when `tools` is exactly that; the stand-in when it is empty."""
+        policy = contained_tool_policy(grant)
+        if not policy:
+            if not self._rules.stand_in or tools != [NO_TOOLS_TOOL]:
+                raise self._refused(facts.session_id, "tools")
+            return []
+        addresses = {DAIMON_SERVER_NAME: grant.own_url, **dict(grant.servers)}
+        expected = {native_server_name(name): (addresses[name], policy[name]) for name in policy}
+        entries = tools if isinstance(tools, list) else []
+        if len(entries) != len(policy) or len(expected) != len(policy):
+            raise self._refused(facts.session_id, "tools")
+        surface: list[tuple[str, list[str]]] = []
+        for entry in entries:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            granted = expected.pop(name, None) if isinstance(name, str) else None
+            if not isinstance(entry, dict) or not isinstance(name, str) or granted is None:
+                raise self._refused(facts.session_id, "tools")
+            url, allowed = granted
+            headers = entry.get("headers")
+            if (
+                set(entry) != {"type", "name", "url", "allowed_tools", "headers"}
+                or entry["type"] != "mcp_server"
+                or entry["url"] != url
+                or _allowed(entry["allowed_tools"]) != allowed
+            ):
+                raise self._refused(facts.session_id, "tools")
+            if not self._bears(headers, grant):
+                raise self._refused(facts.session_id, "credential")
+            surface.append((name, allowed))
+        return sorted(surface)
+
+    def _bears(self, headers: JsonValue, grant: ContainedGrant) -> bool:
+        from daimon.core.mcp_auth import signed_contained_claim
+
+        if not isinstance(headers, dict) or set(headers) != {"Authorization"}:
+            return False
+        value = headers["Authorization"]
+        return (
+            isinstance(value, str)
+            and value.startswith("Bearer ")
+            and signed_contained_claim(value.removeprefix("Bearer "), self._secret)
+            == ContainedClaim.of(grant, self._run)
+        )
+
+
+def _allowed(value: JsonValue) -> list[str] | None:
+    """The tool names of a server entry's one automatic allowlist, sorted."""
+    if not isinstance(value, list) or len(value) != 1:
+        return None
+    (entry,) = value
+    if not isinstance(entry, dict) or set(entry) != {"mode", "tools"} or entry["mode"] != "auto":
+        return None
+    tools = entry["tools"]
+    if not isinstance(tools, list):
+        return None
+    names = [tool for tool in tools if isinstance(tool, str)]
+    return sorted(names) if len(names) == len(tools) else None

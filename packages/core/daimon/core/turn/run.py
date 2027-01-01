@@ -190,7 +190,7 @@ from daimon.core.turn.lifecycle import (
     acknowledge,
 )
 from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_permission
-from daimon.core.turn.mutation_gate import initial_send_prefix
+from daimon.core.turn.mutation_gate import SharedGate, initial_send_prefix
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
     OutputAuthorization,
@@ -3455,12 +3455,12 @@ async def run_prepared_turn_impl(
 
                             native_check()
 
-                            async def native_gate() -> None:
+                            async def native_gate(db: AsyncSession | None) -> None:
                                 native_check()
                                 if native_entry != "mcp_chat":
-                                    await owner_gate()
+                                    await owner_gate.check(db)
 
-                            stack.enter_context(unattended_sends(native_gate))
+                            stack.enter_context(unattended_sends(SharedGate(native_gate)))
                         elif watch_row is None:
                             stack.enter_context(unattended_sends(owner_gate))
                         else:

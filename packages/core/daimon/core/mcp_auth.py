@@ -1519,6 +1519,17 @@ def token_jti(token: str) -> uuid.UUID:
     return uuid.UUID(raw)
 
 
+def signed_contained_claim(token: str, secret: bytes) -> ContainedClaim | None:
+    """The contained claim this process signed into a credential; None for any other token."""
+    try:
+        claims: dict[str, object] = pyjwt.decode(
+            token, secret, algorithms=["HS256"], options={"verify_exp": False}
+        )
+    except pyjwt.PyJWTError:
+        return None
+    return parse_contained_claim(claims.get(CONTAINED_CLAIM))
+
+
 def coding_tool_config(*, agent_name: str, public_url: str, jwt: str) -> tuple[str, str]:
     """The `claude mcp add` one-liner and the `.mcp.json` snippet for one agent token.
 

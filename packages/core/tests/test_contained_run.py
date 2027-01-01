@@ -701,9 +701,9 @@ def test_grant_digest_includes_reads_and_oversize_refuses() -> None:
         oversized.digest(binding)
 
 
-def test_registered_kinds_have_the_default_rules_and_any_other_has_none() -> None:
+def test_each_registered_kind_has_its_rules_and_any_other_has_none() -> None:
     assert {kind: kind_rules(kind) for kind in ("private_job", "watch_report", "nope")} == {
-        "private_job": KindRules(stand_in=True, continued=True),
-        "watch_report": KindRules(stand_in=True, continued=True),
+        "private_job": KindRules(stand_in=True, continued=True, dispatched=True),
+        "watch_report": KindRules(stand_in=True, continued=True, dispatched=False),
         "nope": None,
     }

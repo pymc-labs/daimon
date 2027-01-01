@@ -7,14 +7,19 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.membership import Membership
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.unattended import (
+    native_owner_gate,
     provider_origin,
     require_native_unattended_capabilities,
 )
 from daimon.core.turn.unattended_capabilities import UnattendedEntryPoint, capability_policy
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.membership import FixtureMembershipResolver
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.profiles import PROFILES
@@ -176,41 +181,38 @@ async def test_unattended_provider_origin_is_unattended_and_removed_after(
     assert uuid.UUID(str(origin.id))
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["own-connection", "callers"])
 async def test_native_owner_gate_refuses_a_role_gated_agent_once_the_owner_lost_the_role(
-    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    shared: bool,
 ) -> None:
-    from contextlib import asynccontextmanager
+    tenant = await make_tenant(db_session)
+    rules = {"worker": AgentRule(invoker_role_ids=("1",))}
+    await set_access_policy(
+        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=rules)
+    )
+    await db_session.commit()
+    members = FixtureMembershipResolver()
+    deps = SimpleNamespace(sessionmaker=db_session_factory, membership_resolver=members)
+    admission = SimpleNamespace(
+        agent=SimpleNamespace(name="worker", metadata={}),
+        grant=SimpleNamespace(subject=SimpleNamespace(platform_user_id="42")),
+    )
 
-    from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-    from daimon.core.turn import unattended
+    async def ask() -> None:
+        gate = native_owner_gate(cast("Any", deps), cast("Any", admission), tenant.id)
+        if not shared:
+            await gate()
+            return
+        async with db_session_factory() as db:
+            await gate.check(db)
 
-    policy = TenantAccessPolicy(agent_rules={"worker": AgentRule(invoker_role_ids=("1",))})
-
-    async def load(_db: object, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
-        return policy
-
-    monkeypatch.setattr("daimon.core.stores.access_policy.load_access_policy", load)
-    owner_holds = False
-
-    def owner_check(*_args: object, **_kwargs: object):
-        async def check(_policy: object, _read: object, _ref: object) -> bool:
-            return owner_holds
-
-        return check
-
-    monkeypatch.setattr(unattended, "grant_owner_check", owner_check)
-
-    @asynccontextmanager
-    async def session():
-        yield object()
-
-    deps = SimpleNamespace(sessionmaker=session)
-    admission = SimpleNamespace(agent=SimpleNamespace(name="worker", metadata={}))
-    gate = unattended.native_owner_gate(cast("Any", deps), cast("Any", admission), uuid.uuid4())
+    members.members["42"] = Membership(is_member=True, role_ids=("1",))
+    await ask()
+    members.members["42"] = Membership(is_member=True, role_ids=("2",))
     with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
-        await gate()
-    owner_holds = True
-    await gate()
+        await ask()
 
 
 async def test_a_provider_origin_without_an_origin_channel_sits_at_its_thread(
