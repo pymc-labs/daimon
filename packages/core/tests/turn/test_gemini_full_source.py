@@ -25,6 +25,7 @@ import yaml
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.mcp_auth import token_jti
 from daimon.core.neutral_resources import NeutralResourceHost
+from daimon.core.own_tools import run_only_tools
 from daimon.core.sandbox_paths import WORKSPACE
 from daimon.core.stores import mux_state
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
@@ -259,14 +260,15 @@ async def source_mcp(switched_request, request):
     )
     mcp.add_middleware(identity)
     # The step tools are no chat tools: only a step's credential lists them, by name.
-    for name in ("describe_agent", "list_my_sessions", *sorted(WORKFLOW_STEP_TOOLS), *added):
+    # So are those of a run or a step alone (`own_tools`), which the middleware hides.
+    alone = WORKFLOW_STEP_TOOLS | run_only_tools(in_routine_run=True, in_workflow_step=False)
+    alone |= run_only_tools(in_routine_run=False, in_workflow_step=True)
+    for name in ("describe_agent", "list_my_sessions", *sorted(alone), *added):
 
         async def read_tool() -> str:
             return "offline"
 
-        mcp.tool(
-            read_tool, name=name, tags=set() if name in WORKFLOW_STEP_TOOLS else {"agent-chat"}
-        )
+        mcp.tool(read_tool, name=name, tags=set() if name in alone else {"agent-chat"})
     mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
     app = mcp.http_app()
     try:

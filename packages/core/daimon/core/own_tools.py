@@ -33,6 +33,7 @@ __all__ = [
     "offers_room_reads",
     "reads_room_windows",
     "replacement_of",
+    "run_only_tools",
 ]
 
 #: Each new tool, and the older tools whose jobs it takes over.
@@ -174,6 +175,20 @@ def hidden_for_set(
     ):
         return hidden
     return hidden | ROOM_WINDOW_TOOLS
+
+
+def run_only_tools(*, in_routine_run: bool, in_workflow_step: bool) -> frozenset[str]:
+    """What the server shows an agent of either set in a routine's run or a workflow's step,
+    and in no chat of that set: a run's tools read as a chat's lack these."""
+    return frozenset[str]().union(
+        *(
+            hidden_for_set(new_set, in_routine_run=False)
+            - hidden_for_set(
+                new_set, in_routine_run=in_routine_run, in_workflow_step=in_workflow_step
+            )
+            for new_set in (False, True)
+        )
+    )
 
 
 def replacement_of(tool_name: str) -> str | None:

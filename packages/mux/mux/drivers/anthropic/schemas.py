@@ -103,34 +103,69 @@ def mcp_permissions(
     """Resolve every verified MCP tool without discarding sibling capabilities.
 
     An unresolved or ambiguous policy is never permission to execute a tool.
+    The catalogue alone decides which tools there are: a name it does not hold neither
+    adds a tool nor restricts one, as on Managed Agents (`unlisted_mcp_tools`).
     Existing neutral toolset projection remains exact and fail-closed.
     """
-    configs = tool.configs or []
-    if not catalogue or len({item.name for item in configs}) != len(configs):
+    listed = [item for item in tool.configs or () if item.name in catalogue]
+    if not catalogue or len({item.name for item in listed}) != len(listed):
         raise ValueError("ambiguous MCP tool configuration")
-    if any(item.name not in catalogue for item in configs):
-        raise ValueError("MCP configuration outside verified catalogue")
+    configs = {item.name: item for item in listed}
     result: dict[str, Literal["auto", "ask", "disabled"]] = {}
     for name in sorted(catalogue):
-        config = next((item for item in configs if item.name == name), None)
-        defaults = tool.default_config
-        enabled = (
-            config.enabled
-            if config and config.enabled is not None
-            else (defaults.enabled if defaults else None)
-        )
-        policy = (
-            config.permission_policy
-            if config and config.permission_policy is not None
-            else (defaults.permission_policy if defaults else None)
-        )
-        if enabled is False:
-            result[name] = "disabled"
-        elif enabled is not True or policy is None:
+        setting = _effective_setting(tool, configs.get(name))
+        if setting is None:
             raise ValueError("unresolved MCP tool permission")
-        else:
-            result[name] = "ask" if isinstance(policy, AskPolicy) else "auto"
+        result[name] = setting
     return result
+
+
+def _effective_setting(
+    tool: MCPToolset, config: ToolConfig | None
+) -> Literal["auto", "ask", "disabled"] | None:
+    """What `config`, else the toolset's default, says; None where neither settles it."""
+    defaults = tool.default_config
+    enabled = (
+        config.enabled
+        if config and config.enabled is not None
+        else (defaults.enabled if defaults else None)
+    )
+    policy = (
+        config.permission_policy
+        if config and config.permission_policy is not None
+        else (defaults.permission_policy if defaults else None)
+    )
+    if enabled is False:
+        return "disabled"
+    if enabled is not True or policy is None:
+        return None
+    return "ask" if isinstance(policy, AskPolicy) else "auto"
+
+
+def mcp_tool_setting(tool: MCPToolset, name: str) -> Literal["auto", "ask", "disabled"] | None:
+    """The agent's own setting of a tool it names, listed or not; None for one it does not
+    name. A name given twice has its strictest setting, and an unsettled one asks."""
+    found = {
+        _effective_setting(tool, item) or "ask" for item in tool.configs or () if item.name == name
+    }
+    if not found:
+        return None
+    return "disabled" if "disabled" in found else "ask" if "ask" in found else "auto"
+
+
+def unlisted_mcp_tools(tool: MCPToolset, catalogue: frozenset[str]) -> tuple[str, ...]:
+    """The tools `tool` names and leaves on that the verified catalogue does not hold."""
+    default = tool.default_config.enabled if tool.default_config else None
+    return tuple(
+        sorted(
+            {
+                item.name
+                for item in tool.configs or ()
+                if item.name not in catalogue
+                and (default if item.enabled is None else item.enabled) is not False
+            }
+        )
+    )
 
 
 def _toolset_intent(
@@ -163,26 +198,12 @@ def _toolset_intent(
         catalogue = (mcp_catalogues or {}).get(tool.mcp_server_name)
         if not catalogue:
             return None
-        configs = tool.configs or []
+        configs = [item for item in tool.configs or () if item.name in catalogue]
         if len({item.name for item in configs}) != len(configs):
             return None
-        if any(item.name not in catalogue for item in configs):
+        named = {item.name: item for item in configs}
+        if any(_effective_setting(tool, named.get(name)) != "auto" for name in catalogue):
             return None
-        defaults = tool.default_config
-        for name in catalogue:
-            config = next((item for item in configs if item.name == name), None)
-            enabled = (
-                config.enabled
-                if config and config.enabled is not None
-                else (defaults.enabled if defaults else None)
-            )
-            policy = (
-                config.permission_policy
-                if config and config.permission_policy
-                else (defaults.permission_policy if defaults else None)
-            )
-            if enabled is not True or not isinstance(policy, AllowPolicy):
-                return None
         return (ToolSpec(name=tool.mcp_server_name, kind="mcp_toolset", permission="auto"),)
     default_enabled = tool.default_config.enabled if tool.default_config else None
     default_policy = tool.default_config.permission_policy if tool.default_config else None

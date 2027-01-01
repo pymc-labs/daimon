@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 from uuid import UUID
 
 from daimon.core.execution_grant import WorkflowExecution, current_execution, current_routine_fire
-from daimon.core.own_tools import ROOM_WINDOW_TOOLS, ROUTINE_RUN_TOOLS
+from daimon.core.own_tools import run_only_tools
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.ceiling import PROVIDER_TURN_TOKEN_MAX_TTL_S
 from daimon.core.turn.errors import AdmissionDenied
@@ -351,9 +351,10 @@ class TemplateMCPCredential:
             )
             == "private"
         )
-        if fire is not None:
-            # A run is listed a few tools no chat is; the catalogue was read as a chat's.
-            hidden = hidden | ROUTINE_RUN_TOOLS | ROOM_WINDOW_TOOLS
+        # A run or a step is listed a few tools no chat is; the catalogue was read as a chat's.
+        hidden = hidden | run_only_tools(
+            in_routine_run=fire is not None, in_workflow_step=step is not None
+        )
         if not toolset.daimon_tools:
             # An isolated agent's allowlist holds these alone, whatever the server lists.
             expected = expected & toolset.isolated_tools
