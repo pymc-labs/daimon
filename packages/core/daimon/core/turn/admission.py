@@ -90,7 +90,7 @@ from daimon.core.channel_skills import (
     turn_platform_skills,
 )
 from daimon.core.config import env_admits
-from daimon.core.contained_run import ContainedRun
+from daimon.core.contained_run import ContainedRun, RunIdentity
 from daimon.core.db import read_only_snapshot, take_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
@@ -501,6 +501,8 @@ class Admission:
     backend: BackendAdmission | None = field(default=None, compare=False, repr=False)
     # Set only when an unattended run has been admitted with a contained policy.
     contained: ContainedRun | None = None
+    # The live run the contained policy belongs to; set together with `contained`.
+    contained_identity: RunIdentity | None = None
     # Set by `bind_session` for a shared thread (`daimon.core.shared_threads`):
     # the synthetic owner of its session row. The session is then created and
     # refreshed with no caller credentials. None for every per-caller turn.

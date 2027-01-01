@@ -502,14 +502,31 @@ async def _watch_authority(
 
 
 @dataclass(frozen=True)
+class KindRules:
+    """What a kind of contained run may do besides hold its grant."""
+
+    # May send the stand-in without tools when the grant holds no tool.
+    stand_in: bool = True
+    # May continue its own conversation; otherwise one request in the whole run.
+    continued: bool = True
+
+
+@dataclass(frozen=True)
 class _Kind:
     authority: Callable[[AsyncSession, Settings | None, RunIdentity, str | None], Awaitable[bool]]
+    rules: KindRules = KindRules()
 
 
 _KINDS: Mapping[str, _Kind] = {
     "private_job": _Kind(_private_authority),
     "watch_report": _Kind(_watch_authority),
 }
+
+
+def kind_rules(kind: str) -> KindRules | None:
+    """The rules of a registered kind; None for any other."""
+    known = _KINDS.get(kind)
+    return None if known is None else known.rules
 
 
 async def authority(
@@ -559,12 +576,14 @@ __all__ = [
     "ContainedRun",
     "AgentIdentity",
     "KeptElsewhere",
+    "KindRules",
     "RunIdentity",
     "authority",
     "admits",
     "declares_servers",
     "definition_now",
     "contained_tool_policy",
+    "kind_rules",
     "parse_contained_claim",
     "verified_grant",
 ]
