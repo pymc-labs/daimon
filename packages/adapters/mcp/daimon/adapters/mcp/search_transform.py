@@ -44,7 +44,7 @@ its turn checks the list against the catalogue it captured (`template_mcp`), and
 decides its calls.
 
 A routine's run lists `read_window` by name too, also for an agent with a chosen tool list
-(`_run_tools`): its session switches the tool on (`session_reads_windows`), and a name this
+(`run_tools`): its session switches the tool on (`session_reads_windows`), and a name this
 server left out would be dropped. A private job's run lists the tools its session enables
 (`private_job.private_tools`), as a step does.
 """
@@ -97,7 +97,7 @@ class RunningStep(Protocol):
     ) -> Awaitable[StepTools | None]: ...
 
 
-def _run_tools(auth: AuthIdentity) -> frozenset[str]:
+def run_tools(auth: AuthIdentity) -> frozenset[str]:
     """What a run nobody watches is listed by name beside its agent's own tools: a workflow
     step its step tools, a routine's run the tools that read a whole period of a room
     (`own_tool_set`), unless its agent's list reads no room."""
@@ -105,6 +105,14 @@ def _run_tools(auth: AuthIdentity) -> frozenset[str]:
     if auth.daimon_tools is not None and not list_reads_rooms(auth.daimon_tools):
         return names
     return names | {name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)}
+
+
+def private_names_for(auth: AuthIdentity) -> frozenset[str] | None:
+    """The same effective private-job tool list for listing and live containment."""
+    offered = auth.daimon_tools
+    if offered is not None:
+        offered |= run_tools(auth)
+    return step_daimon_names(private_tools(builtins=False), recorded_offers(offered))
 
 
 class ProxiedApprovalRefused(ToolError):
@@ -189,6 +197,9 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         if auth.action_step:
             return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
+        if auth.contained_claim is not None:
+            # The visibility gate already narrowed this complete list to the run's grant.
+            return tools
         if auth.content_free:
             # Exactly what it may call (`step_refusal`), whatever runs in its lane.
             return [tool for tool in tools if tool.name in _CLOSED_NAMES]
@@ -202,13 +213,13 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         if auth.daimon_tools is not None:
             # A step's credential carries its agent's allowlist: its step tools stay.
             names = auth.daimon_tools
-            return await self._enabled_by_name(tools, names | _run_tools(auth))
+            return await self._enabled_by_name(tools, names | run_tools(auth))
         if auth.agent_id is not None or auth.is_operator:
             # Narrowed agent or operator session: skip the search collapse so
             # the visibility filter can surface the tools it was narrowed to.
             return tools
         listed = await super().transform_tools(tools)
-        return [*listed, *(t for t in tools if t.name in _run_tools(auth))]
+        return [*listed, *(t for t in tools if t.name in run_tools(auth))]
 
     async def _private_names(self, auth: AuthIdentity) -> frozenset[str] | None:
         """The Daimon tools the session of a private job's run enables; None for any other."""
@@ -219,10 +230,7 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return frozenset()
         if not private:
             return None
-        offered = auth.daimon_tools
-        if offered is not None:
-            offered |= _run_tools(auth)
-        return step_daimon_names(private_tools(builtins=False), recorded_offers(offered))
+        return private_names_for(auth)
 
     async def _step_names(self, auth: AuthIdentity) -> frozenset[str] | None:
         """The Daimon tools the session of the step running in `auth`'s lane enables

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from daimon.core.contained_run import RunIdentity, authority
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.stores import watches
@@ -214,6 +216,19 @@ async def test_a_permanent_watch_is_claimed_and_fires(permanent_watch):
         queued = await get_continuation(db, idempotency_key=wake)
         assert queued is not None
         assert await watches.watch_seed(db, queued, now=datetime.now(UTC)) is not None
+        run = RunIdentity(
+            "watch_report",
+            queued.id,
+            queued.tenant_id,
+            queued.requester_account_id,
+            queued.target_ma_agent_id,
+            channel_id=queued.parent_channel_id,
+            platform=queued.platform,
+        )
+        assert await authority(db, None, run)
+        assert not await authority(db, None, replace(run, platform="another-platform"))
+        assert not await authority(db, None, replace(run, channel_id="another-place"))
+        assert not await authority(db, None, run, session_id="another-session")
 
 
 @pytest.mark.fresh_schema

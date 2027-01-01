@@ -157,6 +157,8 @@ CALLERS = {
     "adapters/mcp/tools/connection_use.py",
     "adapters/mcp/tools/connections.py",
     "adapters/mcp/tools/connection_forms.py",
+    # Containment asks the same turn gate, then cuts its answer by the grant.
+    "adapters/mcp/contained_access.py",
 }
 
 

@@ -112,6 +112,7 @@ packages/core/daimon/core/channel_overview.py|load_channel_overview|resolve|1|pl
 packages/core/daimon/core/channel_rules.py|_channel_agent|answering|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/channel_skills.py|add_skill_to_channel|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/channel_skills.py|add_skill_to_channel|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/contained_run.py|definition_now|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/connections/could_ask.py|_still_answering|answering|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/defaults/owned.py|builtin_record_name|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/defaults/owned.py|reconcile_owned_environment|resolve|1|other||this call does not choose a person-facing room answer

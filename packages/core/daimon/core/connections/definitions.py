@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import anthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_editing import ma_tool_to_param
-from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.agent_record_ids import is_record
 from daimon.core.config import Settings
 from daimon.core.connections import declared
 from daimon.core.connections.calls import CallDeps
@@ -55,10 +55,6 @@ class Server:
 
 Change = tuple[Collection[str], Sequence[Mapping[str, Any]]]
 """The names of servers to take out of a definition, and the entries to put back."""
-
-
-def is_record(agent_id: str) -> bool:
-    return agent_id.startswith(DAIMON_ID_PREFIXES)
 
 
 def outside_servers(

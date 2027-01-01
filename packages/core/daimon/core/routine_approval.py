@@ -70,6 +70,45 @@ async def private_run(
     (`private_job.tools_digest`, noted before anything was sent to the session). Anything
     missing or other is no proof, and the fire reads as a shared job's.
     """
+    return await _private_run(
+        session,
+        settings,
+        routine,
+        execution_id,
+        started_private=started_private,
+        held=held,
+        require_proof=True,
+    )
+
+
+async def private_run_authority(
+    session: AsyncSession,
+    settings: Settings | None,
+    routine: RoutineRow,
+    execution_id: uuid.UUID,
+) -> bool:
+    """The live private fire checks before its session's tool-list proof exists."""
+    return await _private_run(
+        session,
+        settings,
+        routine,
+        execution_id,
+        started_private=True,
+        held=None,
+        require_proof=False,
+    )
+
+
+async def _private_run(
+    session: AsyncSession,
+    settings: Settings | None,
+    routine: RoutineRow,
+    execution_id: uuid.UUID,
+    *,
+    started_private: bool | None,
+    held: str | None,
+    require_proof: bool,
+) -> bool:
     if started_private is not True or held is not None:
         return False
     if not routine.private or (routine.destination_kind, routine.destination_id) != (
@@ -81,7 +120,7 @@ async def private_run(
     return (
         fire is not None
         and fire.expires_at > datetime.now(UTC)
-        and fire.tools_digest == tools_digest(settings)
+        and (not require_proof or fire.tools_digest == tools_digest(settings))
         and fire.revision == await revision_now(session, routine)
     )
 
@@ -143,4 +182,11 @@ def approval_for(
     return ask
 
 
-__all__ = ["ApprovalCheck", "approval_for", "private_run", "proven_private_run", "revision_now"]
+__all__ = [
+    "ApprovalCheck",
+    "approval_for",
+    "private_run",
+    "private_run_authority",
+    "proven_private_run",
+    "revision_now",
+]

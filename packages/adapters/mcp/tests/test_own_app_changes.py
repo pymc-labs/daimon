@@ -10,17 +10,21 @@ from typing import Any
 
 import pytest
 from daimon.adapters.mcp import company_data_changes as changes
+from daimon.adapters.mcp.connection_tools import Connection
 from daimon.adapters.mcp.door_sender import DoorSender, Routes
 from daimon.adapters.mcp.door_write_transport import WriteUnconfirmed
 from daimon.core.company_data_calls import CallLog
+from daimon.core.connections.access import reached
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build as build_connection_deps
+from daimon.core.connections.model import Person
 from daimon.core.mcp_identity import identity_signer
 from daimon.core.stores import company_data_changes as store
 from daimon.core.stores import connections
 
 from packages.core.tests import test_personal_access as private
 
-from .test_agent_company_data import Setup
+from .test_agent_company_data import ASKER, GUILD, Setup
 from .test_company_data_changes import certified_room as certified_room
 from .test_company_data_changes import chat as chat
 from .test_company_data_changes import evidence_time as evidence_time
@@ -45,6 +49,7 @@ class Own:
 
     def __init__(self, on: Setup, wire: Wire) -> None:
         self.on, self.wire, self.wait_s = on, wire, 5.0
+        self.deps: CallDeps | None = None
 
     async def ask(self, name: str, **arguments: object) -> dict[str, Any]:
         return await self.on.ask_hub(name, bearer="fresh", **arguments)
@@ -84,6 +89,7 @@ async def own(on: Setup) -> AsyncIterator[Own]:
     deps = build_connection_deps(
         sessions=on.room.sessions, client=no, fernet=None, settings=on.settings, sender=sender
     )
+    made.deps = deps
     on.hub = on.make_hub(desk=wire.desk, files=state.file_desk, connections=deps)
     yield made
     await log.close()
@@ -223,3 +229,29 @@ async def test_a_change_only_for_chat_is_named_and_refused(own: Own) -> None:
     for way in WAYS:
         assert await own.change("chat", way) == (True, changes.CHAT)
     assert own.wire.sent == [] and await rows(own.on) == []
+
+
+@pytest.mark.parametrize(
+    ("contained", "said"),
+    [
+        (
+            False,
+            "- company (company)\n  Tools: edit (changes things)\n  Only in a Daimon chat: chat",
+        ),
+        (True, "- company (company)\n  Tools: edit (changes things)"),
+    ],
+    ids=["ordinary", "contained"],
+)
+async def test_only_a_contained_list_leaves_out_what_works_in_chat_alone(
+    own: Own, contained: bool, said: str
+) -> None:
+    """Narrowed to one tool either way; only what a grant cut names nothing outside it."""
+    assert own.deps is not None
+    room = own.on.room
+    person = Person(room.tenant_id, room.caller.person, "discord", ASKER, GUILD)
+    have = await reached(own.deps.upstream.sessions, person, now=own.deps.upstream.clock())
+    (reach,) = have.reaches
+    shown = Connection(
+        own.deps, person, reach, reach.handle, only=frozenset({"edit"}), contained=contained
+    )
+    assert await shown.overview() == said

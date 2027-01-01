@@ -21,9 +21,9 @@ import pytest
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import (
     CONNECTOR_ROUTE,
-    _run_credential,
     build_connector_relay,
     relay_turn,
+    run_credential,
 )
 from daimon.adapters.mcp.identity_relay import (
     RELAY_METHODS,
@@ -703,7 +703,7 @@ async def test_real_door_compares_minted_facts(
         ).verify_token(tokens[0])
         assert access is not None
         unsealed_main = dict(access.claims) | {SEAL_CLAIM: []}
-        main_credential = _run_credential(
+        main_credential = run_credential(
             unsealed_main, relay_turn(unsealed_main), routine_scope_thread(routine), dm_facts=True
         )
         assert isinstance(main_credential, SessionCredential)
@@ -762,9 +762,7 @@ async def test_real_door_compares_minted_facts(
         assert access is not None
         good_payload = dict(access.claims)
         assert isinstance(
-            _run_credential(
-                good_payload, relay_turn(good_payload), origin.thread_id, dm_facts=True
-            ),
+            run_credential(good_payload, relay_turn(good_payload), origin.thread_id, dm_facts=True),
             SessionCredential,
         )
         direct_relay = build_connector_relay(
@@ -796,7 +794,7 @@ async def test_real_door_compares_minted_facts(
             payload = pyjwt.decode(tokens[1], DOOR_SECRET.encode(), algorithms=["HS256"])
             payload[SEAL_CLAIM] = malformed
             checked = good_payload | {SEAL_CLAIM: malformed}
-            refused_credential = _run_credential(
+            refused_credential = run_credential(
                 checked, relay_turn(checked), origin.thread_id, dm_facts=True
             )
             assert isinstance(refused_credential, SignedRefused)

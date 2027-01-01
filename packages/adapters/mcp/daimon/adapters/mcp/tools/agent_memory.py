@@ -6,7 +6,8 @@ store is chosen from the credential and turn origin (`daimon.core.host_memory`).
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -30,28 +31,35 @@ from daimon.core.provider_routine import routine_of_scope
 from daimon.core.routines import mounts_personal_memory
 from daimon.core.session_snapshot import private_chat_shared_memory_read_only
 from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_origin import origin_place
-from daimon.core.workflows.place import bound_step
+from daimon.core.workflows.place import BoundStep, bound_step
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
 
-async def open_host_memory(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    origin_context_id: str,
-    personal: bool,
-) -> HostMemory:
-    """The turn's memory store, refused where a Claude session would mount none."""
+@dataclass(frozen=True)
+class MemoryTurn:
+    """A turn whose memory tools work, whatever they are asked."""
+
+    origin: TurnOriginRow
+    daimon_memory: bool
+    chat: conversations.AgentChatConversationRow | None
+    step: BoundStep | None
+
+
+async def memory_turn(
+    runtime: McpRuntime, auth: AuthIdentity, origin_now: Callable[[], Awaitable[TurnOriginRow]]
+) -> MemoryTurn:
+    """The caller's turn, refused where its memory tools can do nothing: asked by each of them,
+    and by the list a contained run gets."""
     # A hosted turn's routine reads memory under the rules below, by its own thread.
     if (auth.routine_id is not None and not auth.daimon_builtins) or auth.is_external_agent:
         raise ToolError("Memory tools need a conversation.")
-    selfhosted = auth.anthropic_disabled
-    if not selfhosted and not auth.no_confirmation_surface:
+    if not auth.anthropic_disabled and not auth.no_confirmation_surface:
         raise ToolError("Memory is not available for this agent.")
-    origin = await require_turn_origin(runtime, auth, origin_context_id)
+    origin = await origin_now()
     # One memory per agent: its record decides the store, never the reply's model.
     daimon_memory = keeps_daimon_memory(origin.responder_ma_agent_id)
     if not daimon_memory and not anthropic_configured(runtime.client):
@@ -89,13 +97,28 @@ async def open_host_memory(
     ):
         # Memory is a built-in on Claude too: off unattended unless policy allows it.
         raise ToolError("Memory is off when nobody is in the conversation.")
+    return MemoryTurn(origin, daimon_memory, chat, step)
+
+
+async def open_host_memory(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    origin_context_id: str,
+    personal: bool,
+) -> HostMemory:
+    """The turn's memory store, refused where a Claude session would mount none."""
+    turn = await memory_turn(
+        runtime, auth, lambda: require_turn_origin(runtime, auth, origin_context_id)
+    )
+    origin, chat, step = turn.origin, turn.chat, turn.step
     feature_place = FeaturePlace.of(
         auth.tenant_id,
         origin.platform,
         origin.parent_channel_id,
         origin.thread_id,
         agent_id=origin.responder_ma_agent_id,
-        backend="selfhosted" if selfhosted else None,
+        backend="selfhosted" if auth.anthropic_disabled else None,
     )
     features = await resolve_features(
         runtime.session_factory,
@@ -152,7 +175,7 @@ async def open_host_memory(
         shared_thread=auth.requester_account_id is not None,
         read_only=read_only or private_shared_read_only,
         routine_posts=routine_posts,
-        daimon_memory=daimon_memory,
+        daimon_memory=turn.daimon_memory,
     )
     try:
         kind = choose_store(

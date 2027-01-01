@@ -283,6 +283,11 @@ def _clip(line: str) -> str:
     return line if len(line) <= MAX_LINE_CHARS else line[:MAX_LINE_CHARS] + "..."
 
 
+def docs_installed(docs: Path) -> bool:
+    """Whether this deployment has the docs that the docs tools read."""
+    return docs.is_dir()
+
+
 @dataclass(frozen=True)
 class Library:
     """The docs and source one call may read. `web` is `web_awareness` where the call runs."""
@@ -302,7 +307,7 @@ class Library:
         )
 
     def _need_docs(self) -> None:
-        if not self.docs.is_dir():
+        if not docs_installed(self.docs):
             raise SelfKnowledgeError("This deployment has no Daimon docs installed to read.")
 
     def _need_source(self) -> None:
