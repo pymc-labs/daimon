@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 
 from daimon.core.agent_record_ids import is_record
+from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.contained_run import (
     private_fire_routine_id,
@@ -32,6 +33,8 @@ UNDECIDED: Final[frozenset[str]] = frozenset(get_args(Undecided.__value__))
 LISTING_UNDECIDED: Final = "daimon/undecided"
 """The `_meta` key of a tool list that answers with an `Undecided`, and then names no tool. A list
 without it is what the run may use, also when that is nothing."""
+# What `authority_or_unread` raises where it cannot read what decides the run.
+AUTHORITY_UNREAD: Final = (SQLAlchemyError, ValueError, WatchFeatureUnreadable)
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
@@ -442,7 +445,6 @@ async def _watch_authority(
 ) -> bool:
     del settings
     from daimon.core.continuity.watch_turn import watch_delivery_place
-    from daimon.core.errors import WatchFeatureUnreadable
     from daimon.core.stores.turn_origins import get_session_origin
     from daimon.core.stores.watches import live_conversation, watch_runs
 
@@ -456,10 +458,7 @@ async def _watch_authority(
         or wake.requester_account_id != run.account_id
     ):
         return False
-    try:
-        active = await watch_runs(session, wake, now=datetime.now(UTC))
-    except WatchFeatureUnreadable:
-        return False
+    active = await watch_runs(session, wake, now=datetime.now(UTC))
     if active is None:
         return False
     if session_id is None:
@@ -539,6 +538,19 @@ def kind_rules(kind: str) -> KindRules | None:
     return None if known is None else known.rules
 
 
+async def authority_or_unread(
+    session: AsyncSession,
+    settings: Settings | None,
+    run: RunIdentity,
+    *,
+    session_id: str | None = None,
+) -> bool:
+    """Check only the live run, without using its prepared tool grant. A read that fails raises
+    `AUTHORITY_UNREAD`: it is not a no, and a list of what the run may use must say so."""
+    kind = _KINDS.get(run.kind)
+    return kind is not None and await kind.authority(session, settings, run, session_id)
+
+
 async def authority(
     session: AsyncSession,
     settings: Settings | None,
@@ -546,13 +558,10 @@ async def authority(
     *,
     session_id: str | None = None,
 ) -> bool:
-    """Check only the live run, without using its prepared tool grant."""
-    kind = _KINDS.get(run.kind)
-    if kind is None:
-        return False
+    """`authority_or_unread` for whoever only lets a run go on: a read that fails stops it too."""
     try:
-        return await kind.authority(session, settings, run, session_id)
-    except (SQLAlchemyError, ValueError):
+        return await authority_or_unread(session, settings, run, session_id=session_id)
+    except AUTHORITY_UNREAD:
         return False
 
 

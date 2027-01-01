@@ -1152,7 +1152,7 @@ async def test_real_contained_credential_at_each_bearer_route(
                     # Every live read used by the shared decision refuses when its row fails.
                     for reader in (
                         "daimon.adapters.mcp.tools._live_asker.live_asker",
-                        "daimon.adapters.mcp.contained_access.authority",
+                        "daimon.adapters.mcp.contained_access.authority_or_unread",
                         "daimon.adapters.mcp.contained_access.definition_now",
                         "daimon.adapters.mcp.contained_access._live_connections",
                         "daimon.adapters.mcp.contained_access._live_skills",

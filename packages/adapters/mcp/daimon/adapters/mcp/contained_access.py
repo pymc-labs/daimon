@@ -17,17 +17,19 @@ from daimon.core.agent_record_ids import is_record
 from daimon.core.connections.model import Reach, Refused
 from daimon.core.connector_relay import Connector, connectors_of, finds_agent_by_id
 from daimon.core.contained_run import (
+    AUTHORITY_UNREAD,
     AgentIdentity,
     ContainedGrant,
     KeptElsewhere,
     Undecided,
     admits,
-    authority,
+    authority_or_unread,
     declares_servers,
     definition_now,
     parse_contained_claim,
     verified_grant,
 )
+from daimon.core.errors import FailedForNow
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.mux_compat import read_agent_source
@@ -365,7 +367,7 @@ async def _live_own(
         ),
     )
 
-    opens = _own_opens(runtime, identity, asking)
+    opens = _own_opens(runtime, identity, asking, unread)
 
     async def runs(asked: ToolCall) -> bool:
         if asked.tool_name not in names:
@@ -377,9 +379,12 @@ async def _live_own(
     return _Own(names, runs, not isolated or toolset.connections)
 
 
-def _own_opens(runtime: McpRuntime, identity: AuthIdentity, asking: Asking) -> Runs:
+def _own_opens(
+    runtime: McpRuntime, identity: AuthIdentity, asking: Asking, unread: _Unread
+) -> Runs:
     """Whether a tool of Daimon's gets past the checks in its own body that stop it whatever its
-    arguments. Best effort: a check this misses refuses at the call, as in an ordinary run."""
+    arguments. Best effort: a check this misses refuses at the call, as in an ordinary run. One
+    that could not be made now leaves the tool in doubt (`_Unread`); a refusal closes it."""
     from daimon.adapters.mcp.tools._channel_policy import load_read_policy
     from daimon.adapters.mcp.tools._rule_view import load_isolation_view
     from daimon.adapters.mcp.tools.agent_memory import memory_turn
@@ -425,7 +430,10 @@ def _own_opens(runtime: McpRuntime, identity: AuthIdentity, asking: Asking) -> R
                     await load_read_policy(runtime, identity, origin_context_id=None)
                 case _:
                     pass
-        except (ToolError, AnthropicError, ProviderError):
+        except (FailedForNow, AnthropicError, ProviderError):
+            unread.any = True
+            return False
+        except ToolError:
             return False
         return True
 
@@ -599,7 +607,7 @@ async def decide_contained(
         if grant.kind == "private_job" and not asking.turn.place.private_job:
             return ContainedDecision({}, frozenset(), undecided="place")
         async with runtime.session_factory() as session:
-            if not await authority(
+            if not await authority_or_unread(
                 session,
                 runtime.settings,
                 grant.binding,
@@ -644,7 +652,7 @@ async def decide_contained(
             names &= {call.tool_name} if call.server_name == DAIMON_SERVER_NAME else frozenset()
         route = _route("own", own.runs, _reaches(connections, skills))
         own_tools = await _let_through(route, DAIMON_SERVER_NAME, names, call)
-    except (SQLAlchemyError, ValueError, AuthorizationError):
+    except (*AUTHORITY_UNREAD, AuthorizationError):
         return ContainedDecision({}, frozenset(), undecided="read")
     if unread.any and call is None:  # A list says what the run may use, or that it can't say.
         return ContainedDecision({}, frozenset(), undecided="read")

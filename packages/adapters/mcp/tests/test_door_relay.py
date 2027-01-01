@@ -3108,6 +3108,8 @@ class PrivateRun:
     target: Any
     source: Any
     key: str
+    execution: Any
+    relay: Any
 
     async def text(self, token: str, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
         """Whether the tool answered, and its words."""
@@ -3433,6 +3435,13 @@ async def private_run(
             configured.kept_to_spaces,
             declaration.answers_per_person,
         )
+        dm_relay = DmRoutineRelay(
+            routine.id,
+            ASKER,
+            execution,
+            routine.updated_at.isoformat(),
+            setup.origin.parent_channel_id,
+        )
         fire = current_execution.set((routine.id, execution))
         private = current_routine_start_private.set(True)
         try:
@@ -3456,13 +3465,7 @@ async def private_run(
                     routine_fire=(routine.id, execution),
                     template_turn=True,
                     settings=settings,
-                    dm_routine_relay=DmRoutineRelay(
-                        routine.id,
-                        ASKER,
-                        execution,
-                        routine.updated_at.isoformat(),
-                        setup.origin.parent_channel_id,
-                    ),
+                    dm_routine_relay=dm_relay,
                     dm_owner=ASKER,
                     private_kind=True,
                     hold=TurnHold("discord", setup.origin.thread_id, False) if held else None,
@@ -3595,6 +3598,7 @@ async def private_run(
         yield PrivateRun(
             setup, settings, app, wire, live, contained, ordinary, access,
             connection.id, routine.id, agent_id, (skill_id, secret_skill_id), runtime, grant, target, source, key,
+            execution, dm_relay,
         )  # fmt: skip
     finally:
         await skill_runtime.client.close()

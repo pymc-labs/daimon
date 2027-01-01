@@ -287,7 +287,7 @@ _LIVE_FACTS = {
     "rules on a watch's reads": ("watch_posture", "core/turn/run.py"),
     "the rules of a watch's turn": ("origin_rule_lookup", "mcp/middleware/host_call_gate.py"),
     "the channel whose rules count": ("channel_for_tool_rules", "core/turn/run.py"),
-    "whether the run still stands": ("authority", None),
+    "whether the run still stands": ("authority_or_unread", None),
     "whether a turn has memory": ("memory_turn", "mcp/tools/agent_memory.py"),
     "whether Discord is connected": ("_require_bot_token", "mcp/tools/discord/_read.py"),
     "whether a Discord server is served": ("unserved", "core/discord_admission.py"),
@@ -434,8 +434,30 @@ def test_a_contained_decision_reads_each_live_fact_as_an_ordinary_route_does() -
     for reader, route in _LIVE_FACTS.values():
         assert route is None or reader in _calls_in(route), (reader, route)
     assert {reader for reader, route in _LIVE_FACTS.values() if route is None} == {
-        "authority", "definition_now", "hosted_run_reads", "reads_let_through",
+        "authority_or_unread", "definition_now", "hosted_run_reads", "reads_let_through",
     }  # fmt: skip
+    # Whether the run stands is what its kind's own function reads: each kind's is in `_INSIDE`,
+    # and the request check asks the same one.
+    runs = ast.parse((_CORE / "contained_run.py").read_text())
+    functions = {node.name: node for node in runs.body if isinstance(node, ast.AsyncFunctionDef)}
+    asked = {
+        name: {
+            ast.unparse(node.func)
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Call)
+        }
+        for name in ("authority", "authority_or_unread")
+    }
+    assert asked == {
+        "authority": {"authority_or_unread"},
+        "authority_or_unread": {"_KINDS.get", "kind.authority"},
+    }
+    kinds = {
+        ast.unparse(node.args[0])
+        for node in ast.walk(runs)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_Kind"
+    }
+    assert kinds == {name for name, path in _INSIDE if name.endswith("_authority")}
     for (function, path), readers_inside in _INSIDE.items():
         assert readers_inside.keys() <= _calls_in(path, inside=function), function
         for reader, route in readers_inside.items():
