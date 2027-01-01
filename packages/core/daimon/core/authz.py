@@ -1008,7 +1008,7 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
         return _brought_here(req) if ran else ran
 
     if req.action is Action.FORK:
-        # A person may copy the agent answering their own turn (any member may fork it,
+        # A person may copy the agent answering their own turn (anyone on the team may,
         # within its default caps); any other agent is an admin's to copy. Never an
         # agent key, and never from a held turn.
         own = req.answering and subject.platform_user_id is not None and req.hold is None
@@ -1145,6 +1145,7 @@ def build_subject(
     client: bool = False,
     origin_channel_ids: Collection[str] = (),
     operator: bool = False,
+    membership_lookup_failed: bool = False,
 ) -> Subject:
     """Who is acting. The one place a caller's identity becomes a `Subject`.
 
@@ -1161,6 +1162,7 @@ def build_subject(
         membership_fresh=membership_fresh and verified_membership is True and not client,
         origin_channel_ids=frozenset(origin_channel_ids),
         operator=operator,
+        membership_lookup_failed=membership_lookup_failed,
     )
 
 

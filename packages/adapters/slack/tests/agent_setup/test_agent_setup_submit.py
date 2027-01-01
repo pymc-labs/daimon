@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 import anthropic
 import httpx
 import pytest
+import sentry_sdk
+import structlog.testing
 import yarl
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.agent_setup import submit as submit_module
@@ -34,10 +36,15 @@ from daimon.adapters.slack.agent_setup.submit import (
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.daimon_admins import change_grant
+from daimon.core.stores.identity import (
+    get_or_create_platform_principal,
+    mark_principal_foreign,
+)
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.turn_fakes import deps_for
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_fake_ma_handler
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -383,6 +390,73 @@ async def test_run_new_agent_inside_an_isolated_channel_says_why_it_is_not_shown
     assert "This channel is kept to its own agents" in json.dumps(form["view"]), (
         "not left on the placeholder"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("who", "made"),
+    [
+        ("staff", ["scout", "scout-2"]),
+        ("daimon-admin", ["scout", "scout-2"]),
+        ("another-organisations", []),
+    ],
+)
+async def test_only_the_workspaces_own_people_create_an_agent(
+    fake_slack_web_client: Any,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    who: str,
+    made: list[str],
+) -> None:
+    client_fake: Any = fake_slack_web_client
+    await _workspace(db_session_factory)
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=_TEAM_ID)
+    async with db_session_factory.begin() as session:
+        person = await get_or_create_platform_principal(
+            session, tenant_id=tenant_id, platform="slack", external_id=_USER_ID
+        )
+        if who == "another-organisations":
+            await mark_principal_foreign(session, principal_id=person.id, home_id="T-ANOTHER")
+        if who == "daimon-admin":
+            await change_grant(
+                session,
+                tenant_id=tenant_id,
+                platform="slack",
+                subject_kind="user",
+                subject_id=_USER_ID,
+                actor_user_id="U-OWNER",
+                is_platform_admin=True,
+            )
+    state = FakeMAState()
+    runtime = _build_runtime_with_db(
+        db_session_factory,
+        fernet_key=Fernet.generate_key().decode(),
+        anthropic_handler=make_fake_ma_handler(state),
+    )
+
+    reported: list[object] = []
+    client = sentry_sdk.Client(
+        dsn="https://key@sentry.invalid/1", before_send=lambda event, _hint: reported.append(event)
+    )
+    with sentry_sdk.new_scope() as scope, structlog.testing.capture_logs() as logs:
+        scope.set_client(client)
+        for name in ("scout", "scout-2"):  # whoever made the first owns an agent by the second
+            await run_new_agent_submission(
+                runtime,
+                client_fake.client,
+                team_id=_TEAM_ID,
+                user_id=_USER_ID,
+                channel_id=_CHANNEL_ID,
+                view_id=_FORM_VIEW_ID,
+                meta=_panel_meta(),
+                name=name,
+                purpose=None,
+                model="claude-sonnet-4-6",
+            )
+
+    assert sorted(str(agent["name"]) for agent in state.agents.values()) == made
+    shown = json.dumps(_views(client_fake, "views.update"))
+    assert ("Only the team here can create an agent." in shown) is (made == [])
+    assert reported == [] and {log["log_level"] for log in logs} <= {"debug", "info"}, logs
 
 
 @pytest.mark.asyncio

@@ -14,14 +14,15 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import httpx
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.native_admins import is_daimon_admin
+from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.slack_bot_tokens import get_slack_bot_token
-from daimon.core.stores.tenants import TenantRow, get_tenant
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.teams_graph import GRAPH_SCOPE, GraphClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,11 +30,17 @@ if TYPE_CHECKING:
     from daimon.core.config import Settings
 
 
+#: What speaks against the person being in the workspace: the platform said that they are not, or it
+#: gave no answer or could not be asked, which leaves it unknown. None only after an answer.
+type Absence = Literal["not_a_member", "unknown"]
+
+
 @dataclass(frozen=True)
 class AdminAuthority:
     platform_admin: bool = False
     daimon_admin: bool = False
     role_ids: tuple[str, ...] = ()
+    absence: Absence | None = None
 
 
 #: How long an answered platform lookup stands in for a fresh one. A platform
@@ -45,6 +52,7 @@ AUTHORITY_TTL_S = 30.0
 class _Attestation:
     platform_admin: bool = False
     role_ids: tuple[str, ...] = ()
+    not_a_member: bool = False
 
 
 type AuthorityKey = tuple[uuid.UUID, str, str]
@@ -53,11 +61,11 @@ type AuthorityKey = tuple[uuid.UUID, str, str]
 class AuthorityCache:
     """Answered platform lookups by (tenant, platform, user), kept `ttl_s` from lookup start.
 
-    A refusal is kept like a grant. A failed lookup raises and is not kept, so
-    the next request asks again. Concurrent requests for one key share a lookup,
-    which is abandoned after `ttl_s`; a caller that receives an answer older than
-    `ttl_s` gets a failure instead. Past `max_in_flight` pending lookups a new
-    key fails without asking the platform.
+    A refusal is kept like a grant. A failed lookup, and one that could not be made
+    (None), is not kept, so the next request asks again. Concurrent requests for one
+    key share a lookup, which is abandoned after `ttl_s`; a caller that receives an
+    answer older than `ttl_s` gets a failure instead. Past `max_in_flight` pending
+    lookups a new key fails without asking the platform.
     """
 
     def __init__(
@@ -72,7 +80,7 @@ class AuthorityCache:
         self._max_entries = max_entries
         self._max_in_flight = max_in_flight
         self._clock = clock
-        self._entries: dict[AuthorityKey, tuple[float, _Attestation | None]] = {}
+        self._entries: dict[AuthorityKey, tuple[float, _Attestation]] = {}
         self._in_flight: dict[AuthorityKey, asyncio.Task[tuple[float, _Attestation | None]]] = {}
 
     async def get(
@@ -101,7 +109,7 @@ class AuthorityCache:
         async with asyncio.timeout(self._ttl_s):
             attestation = await fetch()
         now = self._clock()
-        if now - started >= self._ttl_s:
+        if attestation is None or now - started >= self._ttl_s:
             return started, attestation
         self._entries.pop(key, None)
         self._entries[key] = (started, attestation)
@@ -133,7 +141,7 @@ async def attested_authority(
     async with sessionmaker() as session:
         tenant = await get_tenant(session, tenant_id)
     if tenant is None or tenant.archived_at is not None or not platform_user_id:
-        return AdminAuthority()
+        return AdminAuthority(absence="unknown")
 
     async def attest() -> _Attestation | None:
         return await _attest(sessionmaker, settings, tenant, platform_user_id)
@@ -148,8 +156,9 @@ async def attested_authority(
         # This is an authorization boundary: malformed responses, unavailable
         # credentials and platform outages must never become admin evidence.
         return None
-    if attestation is None:
-        return AdminAuthority()
+    if attestation is None or attestation.not_a_member:
+        # No grant left from before outlives the membership.
+        return AdminAuthority(absence="unknown" if attestation is None else "not_a_member")
     async with sessionmaker() as session:
         admin = await is_daimon_admin(
             session,
@@ -182,7 +191,7 @@ async def resolve_authority(
         platform_user_id=platform_user_id,
         cache=cache,
     )
-    return AdminAuthority() if found is None else found
+    return AdminAuthority(absence="unknown") if found is None else found
 
 
 async def _attest(
@@ -191,7 +200,8 @@ async def _attest(
     tenant: TenantRow,
     platform_user_id: str,
 ) -> _Attestation | None:
-    """The platform's answer for this user, None when it refuses; raises when it can't answer."""
+    """The platform's answer for this user, None when it can't be asked about them; raises when
+    it can't answer."""
     if tenant.platform == "discord" and settings.discord is not None:
         facts = await DiscordRestMembershipResolver(
             settings.discord.bot_token.get_secret_value()
@@ -199,7 +209,7 @@ async def _attest(
         if facts.is_member is None:
             raise LookupError("membership unavailable")
         if facts.is_member is not True:
-            return None
+            return _Attestation(not_a_member=True)
         return _Attestation(facts.is_admin, (*facts.role_ids, tenant.external_id))
     if tenant.platform == "slack":
         async with sessionmaker() as session:
@@ -218,7 +228,7 @@ async def _attest(
             data = response.json()
         if data.get("ok") is not True:
             if data.get("error") == "user_not_found":
-                return None
+                return _Attestation(not_a_member=True)
             raise LookupError(f"user lookup unavailable: {data.get('error')}")
         raw_user: object = data.get("user")
         user = cast("dict[str, object]", raw_user) if isinstance(raw_user, dict) else {}
@@ -231,10 +241,11 @@ async def _attest(
             raise LookupError("user lookup answer is malformed")
         if (
             user["team_id"] != tenant.external_id
+            or user.get("is_stranger") is True
             or user["deleted"] is not False
             or user["is_bot"] is not False
         ):
-            return None
+            return _Attestation(not_a_member=True)
         return _Attestation(
             any(user.get(key) is True for key in ("is_admin", "is_owner", "is_primary_owner"))
         )

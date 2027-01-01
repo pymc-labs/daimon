@@ -1,10 +1,10 @@
 {
   "description": [
     "Make a copy of Daimon or another agent that you can edit under a new name.",
-    "Anyone may copy you (the agent answering them), and owns that copy; copying",
-    "any other agent is admin-only. Only for a saved, named copy someone asked",
-    "to keep. The copy keeps its source's tool rules (copied once, at the fork:",
-    "later changes to the source's rules don't follow).",
+    "Anyone on the team here may copy you (the agent answering them), and owns",
+    "that copy; copying any other agent is admin-only. Only for a saved, named",
+    "copy someone asked to keep. The copy keeps its source's tool rules (copied",
+    "once, at the fork: later changes to the source's rules don't follow).",
     "Copies its prompt, model, skills and the MCP servers that need",
     "no stored token. The copy starts with no credentials: no repo binding or",
     "GitHub access, no API/service keys and no connector tokens; attach its own",

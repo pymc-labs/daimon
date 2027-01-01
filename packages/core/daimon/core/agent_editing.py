@@ -302,14 +302,14 @@ def system_agent_rejection(agent: BetaManagedAgentsAgent) -> str | None:
     if agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true":
         return (
             f"agent '{agent.name}' is managed by defaults; chat tools cannot modify it. "
-            "Anyone talking to it can make their own editable copy with fork_agent (an "
-            "admin can copy it from anywhere), or create_agent a new one."
+            "Anyone on the team here who talks to it can make their own editable copy with "
+            "fork_agent (an admin can copy it from anywhere), or create_agent a new one."
         )
     if agent.metadata.get(MA_METADATA_KEY_ACCOUNT) is None:
         return (
             f"agent '{agent.name}' is a system agent; chat tools cannot modify it. "
-            "Anyone talking to it can make their own editable copy with fork_agent (an "
-            "admin can copy it from anywhere), or create_agent a new one."
+            "Anyone on the team here who talks to it can make their own editable copy with "
+            "fork_agent (an admin can copy it from anywhere), or create_agent a new one."
         )
     return None
 
@@ -966,6 +966,7 @@ async def create_agent(
     async with agent_creation(
         deps.client,
         deps.session_factory,
+        subject=actor.subject,
         tenant_id=actor.tenant_id,
         name=spec.name,
         scope=owned_scope(actor.tenant_id, workspace_account_id),

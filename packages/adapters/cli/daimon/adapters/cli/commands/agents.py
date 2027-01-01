@@ -727,6 +727,7 @@ async def agents_create(
     async with agent_creation(
         rt.anthropic,
         rt.sessionmaker,
+        subject=Subject(is_admin=True, operator=True),
         tenant_id=tenant_id,
         name=spec.name,
         scope=owned_scope(tenant_id, account_id),
@@ -1603,6 +1604,7 @@ async def agents_fork(
     async with agent_creation(
         rt.anthropic,
         rt.sessionmaker,
+        subject=Subject(is_admin=True, operator=True),
         tenant_id=tenant_id,
         name=dst,
         scope=resource_scope(tenant_id=str(tenant_id)),

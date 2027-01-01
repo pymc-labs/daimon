@@ -18,6 +18,7 @@ from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransfo
 from daimon.core.host_memory import HOST_MEMORY_TAG
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG, PINNED_HOST_TOOLS
 from daimon.testing.asgi import call_mcp_tool, mcp_session
+from daimon.testing.factories import make_account
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
@@ -1000,6 +1001,38 @@ def _make_platform_app(
         return "agent"
 
     return mcp.http_app()  # pyright: ignore[reportReturnType]
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["no settings to ask with", "no account"])
+async def test_a_chat_person_nobody_asked_about_is_not_known_to_be_present(
+    sessionmaker: async_sessionmaker[AsyncSession], stored: bool
+) -> None:
+    account_id, tenant_id = uuid.uuid4(), uuid.uuid4()
+    if stored:
+        async with sessionmaker.begin() as session:
+            account = await make_account(session)
+        account_id, tenant_id = account.id, account.tenant_id
+    token = "chat-token"
+    claims = {
+        "sub": str(account_id),
+        "tenant_id": str(tenant_id),
+        "role": "user",
+        "client_id": "test",
+        "platform": "discord",
+        "platform_user_id": "U1",
+    }
+    captured: list[AuthIdentity] = []
+    mcp = FastMCP(name="test", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp.add_middleware(production_identity_middleware(sessionmaker))
+
+    @mcp.tool
+    async def whoami(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
+        captured.append(await ctx.get_state("auth"))
+        return "ok"
+
+    await call_mcp_tool(mcp.http_app(), token=token, name="whoami", arguments={})  # pyright: ignore[reportArgumentType]
+
+    assert [each.absence for each in captured] == ["unknown"]
 
 
 async def test_platform_visibility_discord_token_sees_discord_and_shared_and_untagged(
