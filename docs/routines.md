@@ -67,7 +67,7 @@ owner's own.
 | Deliver | A private job reports only to its owner's private chat. `schedule(private=true)` defaults there when `deliver` is omitted. |
 | Switch | Use `schedules` with `action=change` and `set.private=true` or `false`, or ask to "make it a shared job" to restore shared delivery. |
 | Limits | A private job cannot message others, change data or search the web. Slack, Teams and CLI create shared jobs only. |
-| Problem | A private run explains a problem to its owner. Issues use `private_job_agent_elsewhere` or `private_job_reports_elsewhere` when its agent or delivery prevents a run; the panel shows a plain sentence. Choose an agent that can run it or restore delivery to its owner's private chat. |
+| Problem | A private run explains a problem to its owner. Issues use `private_job_agent_elsewhere` or `private_job_reports_elsewhere` when its agent or delivery prevents a run, and `private_job_unconfirmed` when Daimon could not confirm the run (run it again); the panel shows a plain sentence. Choose an agent that can run it or restore delivery to its owner's private chat. |
 
 `schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
 token), a bad timezone or cron expression, and an agent outside the tenant.

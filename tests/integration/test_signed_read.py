@@ -137,6 +137,7 @@ from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds, Read, UnattendedCaller, read_document
 from mux.testing.drivers.anthropic.ma import NotHandled, list_response, not_found_response
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -3272,7 +3273,15 @@ async def _private_job_reads(world):
     credential = await _verified_dm_credential(world)
     fire = (credential.tenant_id, *credential.routine_execution)
     async with world.sessions.begin() as db:
-        assert await record_tools_digest(db, *fire, "another list")
+        assert not await record_tools_digest(db, *fire, "another list")
+    names, _ = await listed()
+    assert names == {"read", *PERSONAL}, "the refused list changed what the run may read"
+    async with world.sessions.begin() as db:
+        # No fire's proof is rewritten: this stands for a server that knows another list.
+        await db.execute(
+            text("UPDATE lead_intake_executions SET tools_digest = :other WHERE id = :fire"),
+            {"other": "another list", "fire": fire[2]},
+        )
     names, said = await listed()
     assert names == {"read"}, said
     for tool in PERSONAL:

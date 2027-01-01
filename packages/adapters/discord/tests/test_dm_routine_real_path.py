@@ -115,6 +115,7 @@ from daimon.testing.factories import (
     make_tenant_config,
     mark_principal_foreign,
 )
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience
@@ -494,7 +495,13 @@ class Harness:
             text=after.last_result_tail, session_id=session_id, routine_id=row.id
         )
 
-    async def fire(self, row: RoutineRow) -> None:
+    async def fire(self, row: RoutineRow, told: list[str] | None = None) -> None:
+        """One scheduler tick; `told` takes the reason its owner is given when it fails."""
+
+        async def notify(_row: RoutineRow, reason: str, _channel_told: bool) -> None:
+            if told is not None:
+                told.append(reason)
+
         fire = await _build_fire(
             client=self.upstream.client,
             sm=self.factory,
@@ -503,6 +510,7 @@ class Harness:
             resolver_cache=new_resolver_cache(),
             membership_resolver=self.resolver,
             dm_turn_deps=self.deps,
+            notify_owner=notify,
         )
         await run_one_tick(
             now=datetime.now(UTC),
@@ -513,6 +521,7 @@ class Harness:
             dispatch_timeout_s=120,
             dispatcher=self.dispatcher,
             wait_for_completion=True,
+            notify_owner=notify,
         )
 
     async def reload(self, row: RoutineRow) -> RoutineRow | None:
@@ -2591,6 +2600,61 @@ async def test_a_private_jobs_session_takes_only_its_list_before_the_first_send(
     assert _enabled(held["tools"], "agent_toolset_20260401") == kept
     assert not any(tool["default_config"]["enabled"] for tool in held["tools"])
     assert noted == tools_digest(harness.settings), "noted before the job read anything"
+
+
+async def _noted_another_list(harness: Harness, row: RoutineRow) -> None:
+    """Another release than this one wrote what the running fire is held to."""
+    async with harness.factory.begin() as db:
+        assert (
+            await db.scalar(
+                text(
+                    "UPDATE lead_intake_executions SET tools_digest = 'earlier'"
+                    " WHERE routine_id = :id AND tools_digest = :noted RETURNING tools_digest"
+                ),
+                {"id": row.id, "noted": tools_digest(harness.settings)},
+            )
+            == "earlier"
+        )
+
+
+@pytest.mark.parametrize("sending", ["a replacement's message", "a tool decision"])
+async def test_a_private_job_whose_list_changed_while_it_ran_sends_nothing_more(
+    harness: Harness, sending: str
+):
+    """The first session proved its list, and then died before it took the message, or took it
+    and waits for a decision about a tool. Nothing more is sent. Its owner, whose access is as it
+    was, is told that the run could not be confirmed, and not that nothing was sent."""
+    upstream, told = harness.upstream, list[str]()
+    row = await _private_row(harness)
+    if sending == "a tool decision":
+
+        async def asks_for_a_tool(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+            await upstream.wait(lambda: bool(upstream.events(sid, "user.message")))
+            await _noted_another_list(harness, row)
+            async for part in pause_on_public_send(upstream, sid):
+                yield part
+
+        upstream.scripts = [asks_for_a_tool]
+        await harness.fire(row, told)
+    else:
+        upstream.kill_first_send, upstream.create_pause_at = True, 2
+        task = asyncio.create_task(harness.fire(row, told))
+        async with hang_limit("the replacement session"):
+            await upstream.create_entered.wait()
+        await _noted_another_list(harness, row)
+        upstream.create_gate.set()
+        await task
+    sent = [event["type"] for _, event in upstream.sent]
+    assert (upstream.creates, sent.count("user.message")) == (
+        (1, 1) if sending == "a tool decision" else (2, 0)
+    )
+    assert "user.tool_confirmation" not in sent
+    after = await harness.reload(row)
+    assert after is not None and after.delivery_payload is None
+    assert (told, after.last_error) == (
+        ["private_job_unconfirmed"],
+        "Daimon could not confirm this private job's run.\n\nRun it again.",
+    )
 
 
 @pytest.mark.parametrize(
