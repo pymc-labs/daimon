@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,7 +21,9 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._channel_policy import (
+    ChannelReadRefused,
     caller_reach_latched,
+    load_read_policy,
     require_channel_writable,
     require_dm_recipient_allowed,
     require_schedulable,
@@ -39,9 +42,14 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
+from daimon.core.mcp_auth import (
+    NO_CONFIRMATION_LABEL,
+    mint_chat_mcp_token,
+    mint_panel_mcp_token,
+)
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.private_job import SHARED_JOB_HINT, tools_digest
+from daimon.core.private_job_words import SHARED_JOB_ROOMS_HINT
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy as policy_store
@@ -55,6 +63,7 @@ from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
+from daimon.testing.settings_mock import bare_settings
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -793,6 +802,31 @@ async def test_a_room_sealed_by_hand_is_refused_to_a_dm_run(
     for refused in await _both_ways(_app(sessionmaker), who, _window(_LIMITED)):
         assert refused.get("isError") and SHARED_JOB_HINT in _text(refused)
     assert room.fetched == [] and not await _latched(sessionmaker, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("private_jobs", "told"), [("off", SHARED_JOB_HINT), ("on", SHARED_JOB_ROOMS_HINT)]
+)
+async def test_a_shared_job_on_gemini_is_promised_only_the_rooms(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    private_jobs: str,
+    told: str,
+) -> None:
+    sealed = TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS)
+    who = await _caller(db_session, reach=True, attended=False, policy=sealed, run="live")
+    runtime, auth = await _runtime(sessionmaker, who)
+    features = {"provider_private_jobs": private_jobs}
+    settings = bare_settings().model_copy(update={"features": features})
+    read = await load_read_policy(
+        replace(runtime, settings=settings),
+        replace(auth, routine_id=who.routine_id, token_label=NO_CONFIRMATION_LABEL),
+        origin_context_id=who.origin_id,
+    )
+    with pytest.raises(ChannelReadRefused) as refused:
+        read.require(_LIMITED, caller_checked=True)
+    assert str(refused.value) == told
 
 
 @pytest.mark.asyncio

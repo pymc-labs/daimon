@@ -125,7 +125,8 @@ async def switched_request(owned, request):
     backend = params.get("backend", "openai")
     platform = params.get("platform", "slack")
     _, identity, actor, sessions = owned
-    channel_id, thread_id, caller = "channel", "thread", "caller"
+    channel_id, thread_id = params.get("place", ("channel", "thread"))
+    caller = "caller"
     if params.get("receiver_room"):
         from ..test_signed_evidence import ASKER, GENERAL, THREAD
 
@@ -151,6 +152,7 @@ async def switched_request(owned, request):
         mcp_servers=params.get("mcp_servers", ()),
         skills=params.get("skills", ()),
     )
+    native.metadata.update(params.get("metadata", {}))
     if params.get("record"):
         native = await _as_record(
             native, sessions, identity.tenant_id, provider=params.get("record_provider", "gemini")

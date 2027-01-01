@@ -35,6 +35,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._private_argument import private_boolean, private_switch
+from daimon.adapters.mcp.tools._private_job_words import by_provider
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools._web_url import WebUrl, tenant_links
 from daimon.adapters.mcp.tools._words import admin_noun
@@ -70,6 +71,7 @@ from daimon.core import routine_service
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize, build_subject
+from daimon.core.channel_backend import agent_native_provider
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.discord_membership import verify_discord_source
 from daimon.core.errors import RoutineMoved, StoreError
@@ -78,7 +80,11 @@ from daimon.core.features.snapshot import FeaturePlace, place_guardrail
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.permissions import dm_source_limited
 from daimon.core.private_job import PRIVATE_JOB_CONFIRMATION
-from daimon.core.private_job_words import PRIVATE_JOB_WEB_REFUSAL
+from daimon.core.private_job_words import (
+    PRIVATE_JOB_HOSTED_CONFIRMATION,
+    PRIVATE_JOB_WEB_REFUSAL,
+)
+from daimon.core.provider_switch_rules import private_jobs_hosted
 from daimon.core.routine_delivery import discord_creator_may_post
 from daimon.core.routine_destinations import slack_may_deliver
 from daimon.core.routine_sandbox import (
@@ -117,6 +123,7 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.teams_graph import GraphUnavailable
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.tools.base import Tool
 from pydantic import BaseModel, BeforeValidator
 from slack_sdk.errors import SlackApiError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -836,6 +843,27 @@ async def _viewed(runtime: McpRuntime, auth: AuthIdentity, row: RoutineRow) -> R
     return view
 
 
+class PrivateJobView(RoutineView):
+    """A private job as the tool that saved it returns it, where private jobs are not
+    Claude's alone."""
+
+    confirmation: str
+    """What to tell its owner, by what its agent's provider lets it read."""
+
+
+async def saved_view(runtime: McpRuntime, auth: AuthIdentity, row: RoutineRow) -> RoutineView:
+    """`row` as the tool that just saved it returns it."""
+    view = await _viewed(runtime, auth, row)
+    if not row.private or not private_jobs_hosted(runtime.settings):
+        return view
+    async with runtime.session_factory() as session:
+        provider = await agent_native_provider(
+            session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
+        )
+    told = PRIVATE_JOB_CONFIRMATION if provider is None else PRIVATE_JOB_HOSTED_CONFIRMATION
+    return PrivateJobView(**view.model_dump(), confirmation=told)
+
+
 def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def create_routine(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
@@ -925,12 +953,12 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id=origin_context_id,
             private=private,
         )
-        return await _viewed(runtime, auth, row)
+        return await saved_view(runtime, auth, row)
 
     create_routine.__doc__ = (create_routine.__doc__ or "").replace(
         "{PRIVATE_JOB_CONFIRMATION}", PRIVATE_JOB_CONFIRMATION
     )
-    mcp.tool(create_routine)
+    mcp.add_tool(by_provider(Tool.from_function(create_routine), runtime.settings))
 
     @mcp.tool
     async def list_routines(ctx: Context) -> list[RoutineView]:  # pyright: ignore[reportUnusedFunction]
@@ -1009,12 +1037,12 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             clear_destination=clear_destination,
             private=private,
         )
-        return await _viewed(runtime, auth, row)
+        return await saved_view(runtime, auth, row)
 
     update_routine.__doc__ = (update_routine.__doc__ or "").replace(
         "{PRIVATE_JOB_CONFIRMATION}", PRIVATE_JOB_CONFIRMATION
     )
-    mcp.tool(update_routine)
+    mcp.add_tool(by_provider(Tool.from_function(update_routine), runtime.settings))
 
     @mcp.tool
     async def delete_routine(ctx: Context, routine_id: UUID) -> DeleteResult:  # pyright: ignore[reportUnusedFunction]

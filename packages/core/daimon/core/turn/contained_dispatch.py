@@ -26,7 +26,8 @@ from daimon.core.contained_run import (
 from daimon.core.stores import contained_sessions
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
-from daimon.core.turn.mutation_gate import SharedGate, unattended_gate
+from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError
+from daimon.core.turn.mutation_gate import SharedGate, initial_send_check, unattended_gate
 from mux.contracts.resources import EnvironmentSpec, NetworkPolicy
 from mux.drivers.gemini import (
     NO_TOOLS_TOOL,
@@ -158,6 +159,20 @@ class ContainedDispatch:
                 not self._rules.continued or previous != facts.previous_interaction_id
             ):
                 raise self._refused(facts.session_id, "continuation")
+            # All the turn asked just before it gave its message to the driver, asked again: the
+            # driver waits in between, and may offer one message twice. It opens its own short
+            # connections, so it comes before the transaction that holds the locks, and its
+            # answer is as old as the wait for them (`_deciding`).
+            if (admitted := initial_send_check.get()) is not None:
+                try:
+                    await admitted()
+                except (AdmissionDenied, DmSourceSealedError) as error:
+                    # The two whose fixed reason the owner is told, so the turn ends with them
+                    # (`run_turn`). What they came from stays out, as any other error does.
+                    error.__cause__ = error.__context__ = None
+                    raise self._refused(
+                        facts.session_id, f"check failed ({type(error).__name__})"
+                    ) from error
             async with self._deciding(facts, sending=True, proves=held.grant) as db:
                 if not await contained_sessions.note_request(
                     db,
@@ -231,7 +246,11 @@ class ContainedDispatch:
         in between, one lookup runs under the locks, and a deletion or a release of the
         conversation waits for it; only the answer of the turn's own gate can be older than
         that lookup. All of it reads on one connection at a time: a send has no room for
-        another."""
+        another.
+
+        What the turn itself asks before a send (`initial_send_check`) is read before the locks.
+        A source room that is sealed while the send waits for one counts as sealed after the
+        request, as between that question and any other send. The delivery asks again."""
         async with self._sessionmaker() as db:
             await self._gates(db, facts, sending=sending)
         async with self._sessionmaker.begin() as db:
@@ -254,7 +273,11 @@ class ContainedDispatch:
             if not await authority(db, self._settings, self._run, session_id=session_id):
                 raise self._refused(facts.session_id, "the run's authority ended")
             if not proven:
-                raise self._refused(facts.session_id, "the run could not be proven")
+                try:
+                    # The turn ends with this reason, which is no word about its owner's access.
+                    raise AdmissionDenied(reason="private_job_unconfirmed")
+                except AdmissionDenied as reason:
+                    raise self._refused(facts.session_id, "the run could not be proven") from reason
             yield db
 
     async def _gates(self, db: AsyncSession, facts: DispatchFacts, *, sending: bool) -> None:

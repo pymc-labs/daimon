@@ -83,6 +83,7 @@ LEFT = {
     f"{S}/main.py::_fire_deps": "hands the openers to the fire code",
     f"{S}/main.py::_fire_deps.deps": "hands the openers to the fire code",
     f"{S}/workflows/lane_turn.py::HeadlessLaneTurn._dm_channel": "opens the DM for a workflow turn",
+    f"{C}/direct_messages.py::_contained_fire": "opens the owner's DM for a private job's turn",
     f"{C}/direct_messages.py::_run_dm_fire": "an agent's own DM routine turn",
     f"{C}/direct_messages.py::_with_owner_dm": "opens the owner's DM for an agent's own turn",
     f"{C}/direct_messages.py::run_dm_routine": "an agent's own DM routine turn",

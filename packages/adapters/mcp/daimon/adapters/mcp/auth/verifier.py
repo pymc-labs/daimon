@@ -44,7 +44,6 @@ from daimon.core.coding_keys import holds_coding_key_standing
 from daimon.core.config import McpSettings, Settings
 from daimon.core.contained_run import parse_contained_claim, verified_grant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
-from daimon.core.features.snapshot import deployment_on
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_TTL,
     CONTAINED_CLAIM,
@@ -60,6 +59,7 @@ from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.mcp_identity import DOOR_CLAIM, RECEIVER_SESSION_CLAIM, parse_session_receiver
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.provider_switch_rules import dm_fact_signed
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role, is_personal_read_row
 from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -508,7 +508,7 @@ class DaimonJWTVerifier(JWTVerifier):
                 hold_claim=hold_claim,
                 coding_key_standing=coding_key_standing,
                 receiver=receiver,
-                dm_facts=deployment_on(self._settings, "provider_dm_signing", row.platform or "*"),
+                dm_facts=dm_fact_signed(self._settings, row.platform or "*"),
             )
             if refusal == "agent_mismatch" and await self._previous_agent_id(row, access.claims):
                 # One hop only: a token from two conversions back stays refused.
@@ -521,9 +521,7 @@ class DaimonJWTVerifier(JWTVerifier):
                     hold_claim=hold_claim,
                     coding_key_standing=coding_key_standing,
                     receiver=receiver,
-                    dm_facts=deployment_on(
-                        self._settings, "provider_dm_signing", row.platform or "*"
-                    ),
+                    dm_facts=dm_fact_signed(self._settings, row.platform or "*"),
                 )
             if refusal is not None:
                 recorded = await self._audit_refusal(row, identity=identity_row, reason=refusal)

@@ -171,6 +171,11 @@ _REASON_WORDS: Final[Mapping[str, str]] = {
     "fly_job": "Model run",
     "private_job_reports_elsewhere": "Private job reports to another room",
     "private_job_agent_elsewhere": "Private job needs a different agent",
+    "private_job_provider_unsupported": "Private job needs an agent on Claude or Gemini",
+    "private_job_calls_unchecked": "Private job needs tool calls checked on Gemini",
+    "private_job_agent_pinned": "Private job needs an agent without a fixed setup",
+    "private_job_chat_closed": "Private job could not open its owner's chat",
+    "private_job_chat_unavailable": "Private job could not reach its owner's chat for now",
     "private_job_unconfirmed": "Private job could not be confirmed",
 }
 

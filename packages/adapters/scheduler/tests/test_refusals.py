@@ -11,7 +11,15 @@ import structlog
 from daimon.core import scheduler
 from daimon.core.fire import admit, run
 from daimon.core.ops_events import OpsEvent
-from daimon.core.private_job_words import PRIVATE_PROVIDER_REFUSAL, private_destination_refusal
+from daimon.core.private_job_words import (
+    PRIVATE_CHAT_REFUSAL,
+    PRIVATE_CHAT_UNAVAILABLE,
+    PRIVATE_GATE_REFUSAL,
+    PRIVATE_HOSTED_PROVIDER_REFUSAL,
+    PRIVATE_PINNED_REFUSAL,
+    PRIVATE_PROVIDER_REFUSAL,
+    private_destination_refusal,
+)
 from daimon.core.routine_owner_notice import owner_notice_card, owner_notice_facts
 from daimon.core.scheduler import drain_owner_notices, record_refusal
 from daimon.core.stores.domain import RoutineRow
@@ -57,8 +65,8 @@ REFUSALS = {
     "'routine_changed'",
     "'source_provenance_unknown'",
     "'private_job_reports_elsewhere'",
-    "'private_job_agent_elsewhere'",
     "error.reason",
+    "reason",
 }
 # Every refusal admission decides, recorded through `verdict.reason` above.
 ADMIT_REFUSALS = {
@@ -94,6 +102,31 @@ def test_every_refusal_site_is_listed() -> None:
             "private_job_agent_elsewhere",
             PRIVATE_PROVIDER_REFUSAL,
             "private job needs a different agent",
+        ),
+        (
+            "private_job_provider_unsupported",
+            PRIVATE_HOSTED_PROVIDER_REFUSAL,
+            "private job needs an agent on claude or gemini",
+        ),
+        (
+            "private_job_calls_unchecked",
+            PRIVATE_GATE_REFUSAL,
+            "private job needs tool calls checked on gemini",
+        ),
+        (
+            "private_job_agent_pinned",
+            PRIVATE_PINNED_REFUSAL,
+            "private job needs an agent without a fixed setup",
+        ),
+        (
+            "private_job_chat_closed",
+            PRIVATE_CHAT_REFUSAL,
+            "private job could not open its owner's chat",
+        ),
+        (
+            "private_job_chat_unavailable",
+            PRIVATE_CHAT_UNAVAILABLE,
+            "private job could not reach its owner's chat for now",
         ),
         (
             "private_job_unconfirmed",

@@ -201,6 +201,29 @@ async def test_rendered_tool_schema_matches_snapshot(
     _assert_each_matches_snapshot(rendered, snapshot)
 
 
+async def test_where_private_jobs_run_on_gemini_too_their_tools_promise_no_reads(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async def rendered(features: dict[str, str]) -> dict[str, dict[str, Any]]:
+        settings = _fully_configured_settings().model_copy(update={"features": features})
+        app = create_mcp_app(
+            settings=settings,
+            sessionmaker=schema_sessionmaker,
+            auth=StaticTokenVerifier(tokens={}),
+            anthropic=build_stub_anthropic(),
+        )
+        tools = await app.state.mcp.local_provider.list_tools()
+        return {t.name: {"text": t.description, "inputs": t.parameters} for t in tools}
+
+    off, on = await rendered({}), await rendered({"provider_private_jobs": "on"})
+    changed = {name for name in off if on[name] != off[name]}
+    assert changed == {"create_routine", "update_routine", "schedule", "schedules"}
+    for name in changed:
+        told = f"{on[name]['text']} {on[name]['inputs']['properties'].get('private')}"
+        assert "what its agent's provider allows" in told and "`confirmation`" in told
+        assert not re.search(r"(?i)calendar|it reads what you can|Managed\s+Agents only", told)
+
+
 async def test_every_daimon_tool_has_one_title(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

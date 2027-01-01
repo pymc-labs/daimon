@@ -338,6 +338,16 @@ serving apps. Endpoints are public (MCP can be kept private), and private networ
 implemented. Parameters, commands, roles and limitations are in the
 [Azure deployment guide](https://github.com/pymc-labs/daimon/blob/main/deploy/azure/README.md).
 
+## Private jobs on Gemini
+
+An older release refuses to start on `provider_private_jobs`, even when `off`.
+
+1. Upgrade every Daimon service with `DAIMON_FEATURES__PROVIDER_PRIVATE_JOBS` unset.
+2. Set it to `on` for all. Keep `host_call_gate` on.
+3. Before a rollback, let running private jobs end and move their agents back to Claude:
+   turning the feature off moves no agent.
+4. Unset the variable, then start the older release.
+
 ## Connect more
 
 - [Model providers](providers.md): OpenAI, Gemini and the self-hosted harness.

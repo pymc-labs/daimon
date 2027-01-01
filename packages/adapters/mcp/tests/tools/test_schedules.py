@@ -53,11 +53,13 @@ from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import claim_wake
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.discord_membership import verify_discord_source
+from daimon.core.features.deployment import env_features
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.private_job_words import PRIVATE_JOB_CONFIRMATION
 from daimon.core.scope import DeploymentDefault
 from daimon.core.security_audit import capture_decision
 from daimon.core.stores import watches
+from daimon.core.stores.agent_backends import put_revision
 from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.domain import (
     AccountRow,
@@ -84,7 +86,7 @@ from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
-from pydantic import HttpUrl, PostgresDsn, SecretStr
+from pydantic import BaseModel, HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -304,9 +306,45 @@ def test_schedules_tells_agent_when_owner_takeover_makes_job_shared() -> None:
     assert "This job became shared because its owner changed." in SCHEDULES_TEXT
 
 
+@pytest.mark.parametrize(
+    ("hosted", "backend", "confirmation"),
+    [
+        (False, "anthropic", None),
+        (True, "anthropic", PRIVATE_JOB_CONFIRMATION),
+        (
+            True,
+            "gemini",
+            "This is a private job: it reads the rooms you can read and reports only to you. "
+            "On Gemini it does not read your mail, calendar, tasks or documents. "
+            "It cannot message other people or use the web.",
+        ),
+    ],
+)
 async def test_attended_owner_creates_switches_and_remakes_a_private_schedule(
-    world: _World, monkeypatch: pytest.MonkeyPatch
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    hosted: bool,
+    backend: Any,
+    confirmation: str | None,
 ) -> None:
+    """Its owner is told what it does not read by the save itself, which knows its agent."""
+    if hosted:
+        monkeypatch.setenv("DAIMON_FEATURES__PROVIDER_PRIVATE_JOBS", "on")
+        world.runtime.settings.features = {"provider_private_jobs": "on"}
+        env_features.cache_clear()  # a process reads its env once
+        request.addfinalizer(env_features.cache_clear)
+    async with world.sm.begin() as session:
+        await put_revision(
+            session, tenant_id=world.tenant.id, local=1, backend=backend, agent_name="daimon",
+            agent_id=derive_agent_uuid(tenant_id=world.tenant.id, ma_agent_id=AGENT),
+            digest="0" * 64, previous_local=None, preview_digest="0" * 64,
+        )  # fmt: skip
+
+    def told(reply: BaseModel) -> object:
+        said = reply.model_dump(mode="json")
+        return said.get("routine", said).get("confirmation")
+
     def discord_channel(request: httpx.Request) -> httpx.Response:
         channel = request.url.path.rsplit("/", 1)[1]
         return httpx.Response(
@@ -343,6 +381,7 @@ async def test_attended_owner_creates_switches_and_remakes_a_private_schedule(
             origin_context_id=str(origin.id), private=True,
         )  # fmt: skip
         assert not isinstance(made, Timer) and made.private
+        assert told(made) == confirmation
         assert made.destination_kind == "dm" and made.destination_id == "42"
         assert (await world.stored(made.id)).private  # type: ignore[union-attr]
         with pytest.raises(ToolError, match="A private job reports to your private chat"):
@@ -355,11 +394,13 @@ async def test_attended_owner_creates_switches_and_remakes_a_private_schedule(
             changes={"private": False},
         )  # fmt: skip
         assert isinstance(off, Changed) and off.after["private"] is False
+        assert told(off) is None
         on = await _schedules_impl(
             world.runtime, world.auth, action="change", id=str(made.id),
             changes={"private": True},
         )  # fmt: skip
         assert isinstance(on, Changed) and on.after["private"] is True
+        assert told(on) == confirmation
         with pytest.raises(ToolError, match="one-time reminder cannot be private"):
             await _schedule_impl(
                 world.runtime, world.auth, do="once", at=_in(hours=2),

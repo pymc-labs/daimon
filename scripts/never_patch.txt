@@ -38,6 +38,7 @@ daimon.core.private_job.private_run_names
 daimon.core.private_job.private_tool_names
 daimon.core.private_run.private_run_policy
 daimon.core.features.model_input.may_read_skills
+daimon.core.provider_switch_rules.private_job_provider_allowed
 daimon.core.routine_approval.note_private_tools
 daimon.core.stores.execution_grants.record_tools_digest
 daimon.adapters.mcp.contained_access.decide_contained
@@ -153,3 +154,4 @@ daimon.core.turn.admission.decide_who_may
 daimon.core.direct_messages.require_dm_enabled
 daimon.core.direct_messages.admit_cold_dm
 daimon.core.turn.admission.select_skills
+daimon.core.provider_switch_rules.dm_fact_signed

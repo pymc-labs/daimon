@@ -956,11 +956,11 @@ async def mint_agent_mcp_token(
         raise ValueError("a turn runs in a routine's fire or a workflow's step, never both")
     if content_free and workflow_execution is None:
         raise ValueError("a content-free token needs its workflow step")
-    from daimon.core.features.snapshot import deployment_on
+    from daimon.core.provider_switch_rules import dm_fact_signed
 
     dm_facts: dict[str, str | bool] | None = None
     if (
-        deployment_on(settings, "provider_dm_signing", "*")
+        dm_fact_signed(settings, "*")
         and label in TEMPLATE_TURN_LABELS
         and hold is None
         and dm_routine_relay is not None
@@ -1243,7 +1243,7 @@ async def validate_agent_mcp_token(
     Any role holds its own token, an admin acting as themselves included, as on
     a native chat turn; another account's or tenant's token is refused.
     """
-    from daimon.core.features.snapshot import deployment_on
+    from daimon.core.provider_switch_rules import dm_fact_signed
     from daimon.core.stores.accounts import get_account_with_tenant
     from daimon.core.stores.mcp_tokens import get_mcp_token
 
@@ -1289,7 +1289,7 @@ async def validate_agent_mcp_token(
                 now=now,
                 chat_execution=chat_execution,
                 max_ttl_s=max_ttl_s,
-                dm_facts=deployment_on(settings, "provider_dm_signing", row.platform or "*"),
+                dm_facts=dm_fact_signed(settings, row.platform or "*"),
             )
         ):
             raise ValueError("invalid scoped agent token")

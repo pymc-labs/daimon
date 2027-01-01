@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import replace
@@ -44,12 +45,15 @@ from daimon.core.connections.access import list_shares, spaces_of
 from daimon.core.connections.agent_use import AgentUse, agent_use, owner_turn
 from daimon.core.connections.turn_line import routine_line
 from daimon.core.continuity.watch_reports import dispatch_watch_report
+from daimon.core.defaults.loader import load_platform_skills
+from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, tenant_scoped_display_title
 from daimon.core.direct_messages import (
     admit_cold_dm,
     reply_to_dm_result,
     start_cold_dm,
 )
 from daimon.core.discord_card import component_text
+from daimon.core.features.registry import DYNAMIC
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -65,10 +69,12 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts, discord_raw_facts, workspace_members
 from daimon.core.stores import connections as connection_store
+from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.agent_memory_stores import (
     insert_memory_store,
     insert_personal_memory_store,
 )
+from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
     dm_enabled,
@@ -119,6 +125,17 @@ from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience
+from daimon.testing.private_job_grid import (
+    GUIDE_NAME,
+    SKILL_ROWS,
+    TOOL_ROWS,
+    SkillRow,
+    ToolRow,
+    record_saved_list,
+    set_row_features,
+    skill_list,
+    skill_versions,
+)
 from daimon.testing.shared_connections import FakeServer, share_connection
 from daimon.testing.shared_connections import tool as listed_tool
 from daimon.testing.shared_helpers import door_settings
@@ -216,6 +233,7 @@ class Upstream:
             "send_message",
             {"channel": "#general", "text": "my personal notes"},
         )
+        self.skills: Callable[[httpx.Request], httpx.Response | None] = lambda _request: None
         self.scripts: list[Script] = []
         self.changed = asyncio.Condition()
         roster = MARouter()
@@ -238,6 +256,8 @@ class Upstream:
                 await self.download_hook()
             if len(parts) >= 2 and parts[1] == "vaults":
                 return self.vault_request(request, parts)
+            if (found := self.skills(request)) is not None:
+                return found
             if (
                 request.method == "GET"
                 and request.url.path == "/v1/sessions"
@@ -682,8 +702,13 @@ class Harness:
 
 @pytest.fixture
 async def harness(
-    db_engine: Any, db_schema: str, db_clean: None, monkeypatch: pytest.MonkeyPatch
+    request: pytest.FixtureRequest,
+    db_engine: Any,
+    db_schema: str,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[Harness]:
+    """A case may give its agent fields of its own (`indirect`)."""
     execution_engine = build_test_engine(
         db_engine.url.render_as_string(hide_password=False),
         db_schema,
@@ -700,24 +725,23 @@ async def harness(
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("100"))
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
         await set_dm_agent_name(session, tenant_id=tenant.id, agent_name="daimon")
-    agent = ma_agent(
-        id="ag_daimon",
-        name="daimon",
-        tenant_id=tenant.id,
-        tools=[
+    usual: dict[str, Any] = {
+        "tools": [
             SLACK_TOOLSET,
             *[
                 {**SLACK_TOOLSET, "mcp_server_name": name}
                 for name in ("private_a", "private_b", "daimon-mcp")
             ],
         ],
-        mcp_servers=[
+        "mcp_servers": [
             SLACK_SERVER,
             {"type": "url", "name": "private_a", "url": "https://a.example/mcp"},
             {"type": "url", "name": "private_b", "url": "https://b.example/mcp"},
             {"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"},
         ],
-    )
+    }
+    fields = usual | getattr(request, "param", {})
+    agent = ma_agent(id="ag_daimon", name="daimon", tenant_id=tenant.id, **fields)
     environment = ma_environment(id="env_default", name="default", tenant_id=tenant.id)
     upstream = Upstream(agent, environment)
     built = Harness(db_session_factory, tenant, upstream)
@@ -1285,7 +1309,9 @@ def _admit_with_openai_revision(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def native_admit(*args: Any, **kwargs: Any) -> Any:
         admission = await real_admit(*args, **kwargs)
-        revision = type("Revision", (), {"profile": "openai.persistent_workspace"})()
+        revision = type(
+            "Revision", (), {"backend": "openai", "profile": "openai.persistent_workspace"}
+        )()
         return replace(admission, backend_revision=revision, backend_revision_origin="agent")
 
     monkeypatch.setattr(
@@ -1442,8 +1468,6 @@ async def test_protected_final_action_is_refused_through_the_driver(
 
 
 async def test_endpoint_bound_rule_allows_the_unattended_pause(harness: Harness):
-    from daimon.core.stores.agent_tool_rules import set_rule
-
     harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
     async with harness.factory.begin() as db:
         await set_rule(
@@ -1468,8 +1492,6 @@ async def test_endpoint_bound_rule_allows_the_unattended_pause(harness: Harness)
 async def test_replacement_endpoint_cannot_reuse_predecessor_allow(
     harness: Harness, rule_endpoint: str, rule: str
 ):
-    from daimon.core.stores.agent_tool_rules import set_rule
-
     harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
     upstream = harness.upstream
     # Already gated custom agent: no hidden servers or tool overrides at creation.
@@ -1838,7 +1860,6 @@ async def test_cached_agent_hints_cannot_authorize_actual_session_endpoint(
     harness: Harness, monkeypatch: pytest.MonkeyPatch, recovery: bool
 ):
     from daimon.core import ma_resolver
-    from daimon.core.stores.agent_tool_rules import set_rule
 
     harness.with_safety(
         ToolSafetyPolicy(enabled=True, agent_rules=True, trusted_annotations=("slack",))
@@ -2506,6 +2527,20 @@ async def _private_row(harness: Harness) -> RoutineRow:
     return changed
 
 
+async def test_a_private_job_on_claude_opens_no_chat_where_no_server_is_signed(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+):
+    """Its session is held to the private list by its own gate: only a run on another provider
+    has to be bound to its owner's chat."""
+    requests = _sign_dm_routines(harness, monkeypatch, signed=False)
+    row = await _private_row(harness)
+    await harness.fire(row)
+    after = await harness.reload(row)
+    assert after is not None
+    assert (after.last_error, after.last_result_tail) == (None, "private answer")
+    assert requests == []
+
+
 async def test_a_shared_job_keeps_the_session_it_had_before_private_jobs(harness: Harness):
     """A readable record of the shared session before private jobs."""
     _bash_agent(harness)
@@ -2602,6 +2637,114 @@ async def test_a_private_jobs_session_takes_only_its_list_before_the_first_send(
     assert noted == tools_digest(harness.settings), "noted before the job read anything"
 
 
+_DAIMON = {"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}
+_BUILT_IN = {
+    "type": "agent_toolset_20260401",
+    "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    "configs": [],
+}
+
+
+def _shaped(tools: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    return {"tools": [_BUILT_IN, tools], "mcp_servers": [_DAIMON], **fields}
+
+
+@pytest.mark.parametrize(
+    ("harness", "row"),
+    [(_shaped(row.tools, metadata=row.metadata), row) for row in TOOL_ROWS.values()],
+    ids=list(TOOL_ROWS),
+    indirect=["harness"],
+)
+async def test_a_private_jobs_session_has_what_its_agent_and_the_rules_let_it_use(
+    harness: Harness, row: ToolRow
+):
+    """The other half of this comparison is `test_private_fire`, on hosted Gemini."""
+    harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
+    if row.denied is not None:
+        async with harness.factory.begin() as db:
+            await set_rule(
+                db, tenant_id=harness.tenant.id, agent_id="ag_daimon", agent_name="daimon",
+                tool_key=f"daimon-mcp/{row.denied}", server_url="https://mcp.example/mcp",
+                rule="deny", scope="chat_and_routines", set_by=OWNER_A,
+                actor=Subject(is_admin=True),
+            )  # fmt: skip
+        harness.upstream.pause_call = ("daimon-mcp", row.denied, {"channel_id": ROUTE})
+        harness.upstream.scripts = [pause_on_public_send]
+    key = harness.tenant.id, derive_agent_uuid(tenant_id=harness.tenant.id, ma_agent_id="ag_daimon")
+    await record_saved_list(harness.factory, row, harness.tenant.id, "ag_daimon")
+    async with harness.factory.begin() as db:
+        await set_row_features(db, row, harness.tenant.id, "ag_daimon")
+    job = await _private_row(harness)
+    await harness.fire(job)
+    after = await harness.reload(job)
+    assert after is not None and after.last_error is None, after
+    if row.saved is not None:  # The run's own session recorded its list over that one.
+        async with harness.factory() as db:
+            now = await get_enabled_daimon_tools(db, tenant_id=key[0], agent_id=key[1])
+        assert now is not None and "read_channel" in now
+    [sid] = harness.upstream.state.sessions
+    listed = _enabled(_session_arrays(harness, sid)["tools"], "mcp_toolset")
+    answers = harness.upstream.events(sid, "user.tool_confirmation")
+    assert listed == row.used | ({row.denied} if row.denied else set())
+    assert {answer["result"] for answer in answers} == ({"deny"} if row.denied else set())
+
+
+def _skilled(row: SkillRow) -> dict[str, Any]:
+    return _shaped(row.tools, skills=row.skills, metadata={MA_METADATA_KEY_MANAGED: "true"})
+
+
+@pytest.mark.parametrize(
+    ("harness", "row"),
+    [(_skilled(row), row) for row in SKILL_ROWS.values()],
+    ids=list(SKILL_ROWS),
+    indirect=["harness"],
+)
+async def test_a_private_jobs_session_has_these_skills(harness: Harness, row: SkillRow):
+    """The other half of this comparison is `test_private_fire`, on hosted Gemini."""
+    title = tenant_scoped_display_title(tenant_id=harness.tenant.id, name=GUIDE_NAME)
+
+    def skills(request: httpx.Request) -> httpx.Response | None:
+        path = request.url.path
+        if path == "/v1/skills":
+            return skill_list(title)
+        if path.startswith("/v1/skills/") and path.endswith("/versions"):
+            return skill_versions(path.split("/")[3])
+        if request.method == "POST" and path == "/v1/sessions" and row.deleted:
+            # As observed of the provider (`test_sessions._unresolved_skill_400`).
+            gone = f'skill "{row.deleted}" version "9" not found'
+            message = f"Could not resolve one or more skills: {gone}"
+            error = {"type": "invalid_request_error", "message": message}
+            return httpx.Response(400, json={"type": "error", "error": error})
+        return None
+
+    harness.upstream.skills = skills
+    guides = load_platform_skills(Path(__file__).resolve().parents[4] / "defaults")["default"]
+    harness.deps = replace(harness.deps, platform_skills={"daimon": guides})
+    if row.dynamic:
+        async with harness.factory.begin() as db:
+            await set_feature_value(
+                db, tenant_id=harness.tenant.id, key="agent_skills", value=DYNAMIC, set_by=None,
+                target=FeatureTarget("workspace"), surface="chat",
+            )  # fmt: skip
+    job = await _private_row(harness)
+    await harness.fire(job)
+    after = await harness.reload(job)
+    assert after is not None
+    if row.deleted:
+        assert after.last_error == "execution_failed"
+        assert harness.upstream.state.sessions == {}
+        return
+    assert after.last_error is None, after
+    [sid] = harness.upstream.state.sessions
+    attached = {skill.skill_id for skill in harness.upstream.state.sessions[sid].agent.skills}
+    told = json.dumps(harness.upstream.events(sid, "user.message"))
+    offered = set(re.findall(r"- `(skill_\w+)`", told))
+    assert attached.isdisjoint(offered)
+    assert attached | offered == row.held
+    # No routine's session on Claude is told what it goes without, as only a chat's is.
+    assert "so they are missing" not in told
+
+
 async def _noted_another_list(harness: Harness, row: RoutineRow) -> None:
     """Another release than this one wrote what the running fire is held to."""
     async with harness.factory.begin() as db:
@@ -2671,8 +2814,6 @@ async def test_a_room_message_cannot_make_a_private_job_send_anything(
     harness: Harness, call: tuple[str, str, dict[str, Any]]
 ):
     """An admin's rule that allows the call changes nothing, and the owner gets the report."""
-    from daimon.core.stores.agent_tool_rules import set_rule
-
     harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
     async with harness.factory.begin() as db:
         await set_rule(

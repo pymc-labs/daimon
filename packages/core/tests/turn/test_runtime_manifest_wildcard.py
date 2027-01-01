@@ -54,6 +54,7 @@ def fake_request(
     return SimpleNamespace(
         admission=SimpleNamespace(backend_revision=revision, backend_revision_origin="channel"),
         scope=SimpleNamespace(tenant_id=tenant_id, account_id=account_id),
+        tenant_id=tenant_id,
     )
 
 

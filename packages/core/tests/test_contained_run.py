@@ -877,8 +877,8 @@ def _activations(source: str) -> list[tuple[int, str]]:
     return [(line, functions.get(line, "")) for line in sorted(lines)]
 
 
-def test_nothing_gives_an_admission_a_contained_run_yet() -> None:
-    """What starts such a run comes with a change of its own, which names its place here."""
+def test_only_a_private_jobs_fire_gives_an_admission_a_contained_run() -> None:
+    """Whatever else starts such a run comes with a change of its own, which names its place here."""
     planted = """
 Admission(agent, contained=policy)
 replace(admission, memory_read_only=True)
@@ -901,4 +901,6 @@ def outer():
         and "contained" in (source := path.read_text())
         for _, function in _activations(source)
     )
-    assert found == NOT_AN_ADMISSION
+    # A private job's fire, held to the policy made for it.
+    fire = {("core/daimon/core/direct_messages.py", "_contained_fire"): 1}
+    assert found == NOT_AN_ADMISSION | fire
