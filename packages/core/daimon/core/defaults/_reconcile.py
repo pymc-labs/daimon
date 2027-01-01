@@ -30,7 +30,7 @@ from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_str
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.defaults.owned import reconcile_owned_environment
 from daimon.core.defaults.preflight import check_models_accepted
-from daimon.core.defaults.reconcile_agents import reconcile_agent
+from daimon.core.defaults.reconcile_agents import ReportReaderKept, reconcile_agent
 from daimon.core.defaults.reconcile_environments import reconcile_environment
 from daimon.core.defaults.reconcile_skills import reconcile_skill
 from daimon.core.defaults.rename_agents import (
@@ -220,7 +220,8 @@ async def _run_isolated(
 ) -> ResourceOutcome | None:
     """Run one step, recording an error as its outcome; None adds nothing.
 
-    Only a rename that must wait on the workspace is deferred; any other error fails.
+    Only a rename that must wait on the workspace and a report reader kept as it is are
+    deferred; any other error fails.
     """
     try:
         outcome = await fn()
@@ -234,7 +235,7 @@ async def _run_isolated(
             error=str(err),
             causes=backend_refusal_causes(err),
         )
-        deferred = isinstance(err, AgentRenameBlocked | AgentRenameAmbiguous)
+        deferred = isinstance(err, AgentRenameBlocked | AgentRenameAmbiguous | ReportReaderKept)
         action = Action.DEFERRED if deferred else Action.FAILED
         outcome = ResourceOutcome(kind=kind, name=name, action=action, error=str(err))
     except Exception as err:  # per-resource isolation boundary
