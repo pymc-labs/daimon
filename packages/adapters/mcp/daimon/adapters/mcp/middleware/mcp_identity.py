@@ -613,6 +613,7 @@ class IdentityMiddleware(Middleware):
                 absence = authority.absence
             role = Role.ADMIN if is_admin else Role.USER
         elif platform in {"discord", "slack", "teams"}:
+            absence = "unknown"  # no stored account, so nobody to ask the platform about
             is_admin = False
             role = Role.USER
         hold = hold_from_claims(_token.claims if _token else {})
