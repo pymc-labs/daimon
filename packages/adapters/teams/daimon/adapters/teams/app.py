@@ -121,11 +121,9 @@ from daimon.core.continuity.continuation import (
 )
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.messages import (
-    access_changed,
-    render_access_changed_try_again,
-    render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
+    render_turn_busy,
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_turn import pause_for_lost_access
@@ -222,6 +220,7 @@ from daimon.core.turn_origin import (
     build_handoff_notice,
     origin_stamp,
     render_turn_origin,
+    sender_foreign,
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue, TurnTicket
@@ -1993,7 +1992,7 @@ class TeamsApp:
                 vote_buttons=admission.shown("message_feedback", "teams"),
                 card_timer=admission.shown("card_timer", "teams"),
                 direct_chat=inbound.kind == "dm",
-                foreign=inbound.is_foreign,
+                foreign=sender_foreign(admission, foreign=inbound.is_foreign),
                 agent_name=admission.display_name(admission.agent.name),
                 model_id=shown_model(admission).id,
                 markup=self.runtime.turn_deps.markup,
@@ -2146,9 +2145,12 @@ class TeamsApp:
         if isinstance(error, SessionPreparationFailed):
             return render_preparation_failed(name), ()
         if isinstance(error, SessionBusyError):
-            if access_changed(error.pending_reasons) and not queued:
-                return render_access_changed_try_again(), ()
-            return render_current_work_must_finish(name, handoff=True), ()
+            return (
+                render_turn_busy(
+                    name, error.pending_reasons, in_dm=direct_chat, tried_again=queued
+                ),
+                (),
+            )
         owner = "the previous agent"
         with contextlib.suppress(
             anthropic.APIStatusError, ScopeViolation, ProviderError, DaimonError
@@ -2222,6 +2224,7 @@ class TeamsApp:
             return
         # From here the turn is what preparation decided, which may have held it since.
         admission = prepared.admission
+        lifecycle.foreign = sender_foreign(admission, foreign=inbound.is_foreign)
 
         # The messages this turn answers and its status card are not history.
         skip = frozenset(filter(None, (*inbound.message_ids, lifecycle.message_id)))
@@ -2249,6 +2252,7 @@ class TeamsApp:
             previous = holder[-1]
             adopted = new_lifecycle(fresh_cancel, lifecycle.message_id)
             adopted.inherit_stop(previous)
+            adopted.foreign = lifecycle.foreign
             return adopted
 
         attachments = await self._attachments(inbound, history.image_urls if history else ())

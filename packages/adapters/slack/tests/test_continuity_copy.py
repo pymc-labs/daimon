@@ -761,6 +761,11 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
             "uat-agent takes over from your next message here.\n"
             "The message I'm working on now finishes with me.",
         ),
+        (
+            "session_active",
+            "Daimon is still working in this conversation.\n"
+            "Wait for it to finish, then @mention Daimon.",
+        ),
         *(
             (
                 reason,
@@ -770,7 +775,7 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
             for reason in sorted(ACCESS_CHANGED_REASONS)
         ),
     ],
-    ids=["agent_identity", *sorted(ACCESS_CHANGED_REASONS)],
+    ids=["agent_identity", "session_active", *sorted(ACCESS_CHANGED_REASONS)],
 )
 async def test_session_busy_renders_must_finish_copy_and_does_not_run_turn(
     db_session: AsyncSession,

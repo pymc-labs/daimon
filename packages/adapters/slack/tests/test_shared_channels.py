@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anthropic
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
@@ -43,35 +45,39 @@ from daimon.adapters.slack.shared_channel import (
 )
 from daimon.adapters.slack.support_escalation import ASK_HUMAN_ACTION_ID
 from daimon.adapters.slack.tool_confirmation import SlackConfirmationCards
-from daimon.core._models import TurnOrigin
 from daimon.core.config import OutboundSettings
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationPrompt, prompt_for_tool_call
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.posted_controls.confirmation import NOT_YOURS_MESSAGE
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.domain import Role
-from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.domain import PlatformPrincipalRow, Role
+from daimon.core.stores.identity import (
+    get_or_create_platform_principal,
+    mark_principal_foreign,
+)
 from daimon.core.stores.shared_channels import is_channel_shared, mark_channel_shared
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.admission import Admission, admit
-from daimon.core.turn.state import TextBlock, TurnState
+from daimon.core.turn.state import TextBlock, TurnError, TurnState
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.builders import provision_workspace
 from daimon.testing.settings_mock import with_open_workspace_list
-from daimon.testing.turn_fakes import deps_for
+from daimon.testing.turn_fakes import deps_for, read_running_origin
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.web.async_client import AsyncWebClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yarl import URL
 
 from .conftest import shown_text
 from .harness import make_orchestrate_app, register_conversations_info
+from .test_continuation_dispatch_entry import (
+    _make_continuation_row,  # pyright: ignore[reportPrivateUsage]
+)
 
 _HOST = "T_HOST"
 _OTHER = "T_OTHER"
@@ -330,6 +336,8 @@ class _Mention:
     stamped: list[tuple[bool, bool]]
     #: What the agent was sent.
     messages: list[str]
+    #: Every message posted or edited in the channel, as sent.
+    cards: list[dict[str, Any]]
 
 
 async def _run_mention(
@@ -343,9 +351,14 @@ async def _run_mention(
     is_ext_shared: bool | None = None,
     channel: str = _CHANNEL,
     ts: str = "9300000001.000001",
-    shared_after_admission: bool = False,
+    after_admission: Callable[[AsyncSession, PlatformPrincipalRow], Awaitable[None]] | None = None,
+    queued: bool = False,
+    dead_at_first: bool = False,
 ) -> _Mention:
-    """Run one mention through `_orchestrate` with the real `admit`, capturing its call."""
+    """Run one mention through `_orchestrate` with the real `admit`, capturing its call.
+
+    `after_admission` changes what is stored before the session is bound. `queued` runs the
+    turn as work that waited for the thread. `dead_at_first` loses its first session."""
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     await provision_workspace(
         db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
@@ -365,11 +378,9 @@ async def _run_mention(
     async def _spy(*args: Any, **kwargs: Any) -> Admission:
         admission = await admit(*args, **kwargs)
         seen.append((kwargs, admission))
-        if shared_after_admission:
+        if after_admission is not None:
             async with db_session_factory.begin() as s:
-                await mark_channel_shared(
-                    s, tenant_id=tenant_id, platform="slack", channel_id=channel, source="platform"
-                )
+                await after_admission(s, principal)
         return admission
 
     stamped: list[tuple[bool, bool]] = []
@@ -378,9 +389,15 @@ async def _run_mention(
 
     async def _fake_run_turn(*, lifecycle: Any, **kwargs: Any) -> TurnState:
         messages.append(kwargs["user_message"])
-        async with db_session_factory() as s:
-            rows = await s.scalars(select(TurnOrigin).where(TurnOrigin.tenant_id == tenant_id))
-            stamped.extend((row.shared_channel, row.sender_foreign) for row in rows)
+        row = await read_running_origin(db_session_factory, tenant_id, "slack")
+        stamped.append((row.shared_channel, row.sender_foreign))
+        if dead_at_first and len(messages) == 1:
+            gone = anthropic.APIStatusError(
+                "Session not found",
+                response=httpx.Response(404, request=httpx.Request("POST", "https://provider")),
+                body={"type": "not_found_error"},
+            )
+            return TurnState(error=TurnError(kind="upstream", message="gone", cause=gone))
         state = TurnState(content=[TextBlock(kind="text", text="Hello!")])
         await lifecycle.on_terminal_success(state)
         return state
@@ -404,35 +421,63 @@ async def _run_mention(
     ):
         agent.return_value = "agent_test_id"
         env.return_value = "env_test_id"
-        create.return_value = ma_session(
-            id=f"sess-{user_id}",
-            agent=ma_session_agent(id="agent_test_id"),
-            environment_id="env_test_id",
-        )
+        create.side_effect = [
+            ma_session(
+                id=f"sess-{number}",
+                agent=ma_session_agent(id="agent_test_id"),
+                environment_id="env_test_id",
+            )
+            for number in (1, 2)
+        ]
         run_turn.side_effect = _fake_run_turn
-        await app._orchestrate(  # pyright: ignore[reportPrivateUsage]
-            event,
-            team_id=team_id,
-            channel=channel,
-            event_ts=ts,
-            web_client=fake.client,
-            tenant_id=tenant_id,
-        )
+        if queued:
+            row = _make_continuation_row(
+                tenant_id=tenant_id, account_id=principal.account_id, reason="task_handoff"
+            )
+            await app._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
+                row.model_copy(
+                    update={
+                        "thread_id": ts,
+                        "parent_channel_id": channel,
+                        "requester_external_user_id": user_id,
+                        "target_ma_agent_id": "agent_test_id",
+                    }
+                ),
+                "hello",
+                web_client=fake.client,
+                tenant_id=tenant_id,
+                channel=channel,
+                thread_id=ts,
+                team_id=team_id,
+            )
+        else:
+            await app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+                event,
+                team_id=team_id,
+                channel=channel,
+                event_ts=ts,
+                web_client=fake.client,
+                tenant_id=tenant_id,
+            )
         while app._bg_tasks:  # pyright: ignore[reportPrivateUsage]
             await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
             await asyncio.sleep(0)
 
     async with db_session_factory() as s:
         account = await get_account(s, principal.account_id)
-    ephemerals = [
-        req.kwargs["json"]
-        for (_, url), reqs in fake.mock.requests.items()
-        if url == URL("https://slack.com/api/chat.postEphemeral")
-        for req in reqs
-    ]
+
+    def _sent(*methods: str) -> list[dict[str, Any]]:
+        return [
+            req.kwargs["json"]
+            for (_, url), reqs in fake.mock.requests.items()
+            if url in [URL(f"https://slack.com/api/{method}") for method in methods]
+            for req in reqs
+        ]
+
     kwargs, admission = seen[0] if seen else ({}, None)
     role = account.role if account else None
-    return _Mention(kwargs, admission, role, ephemerals, stamped, messages)
+    cards = _sent("chat.postMessage", "chat.update")
+    return _Mention(kwargs, admission, role, _sent("chat.postEphemeral"), stamped, messages, cards)
 
 
 _EXTERNAL_ADMIN = {
@@ -525,6 +570,20 @@ async def test_an_internal_member_in_an_ordinary_channel_is_not_held(
     assert result.admission.hold is None
 
 
+async def _shared(session: AsyncSession, asking: PlatformPrincipalRow) -> None:
+    await mark_channel_shared(
+        session,
+        tenant_id=asking.tenant_id,
+        platform="slack",
+        channel_id=_CHANNEL,
+        source="platform",
+    )
+
+
+async def _found_foreign(session: AsyncSession, asking: PlatformPrincipalRow) -> None:
+    await mark_principal_foreign(session, principal_id=asking.id, home_id=_OTHER)
+
+
 async def test_a_channel_shared_after_an_admin_was_admitted_is_shared_to_the_whole_turn(
     db_session_factory: async_sessionmaker[AsyncSession], fake_slack_web_client: Any
 ) -> None:
@@ -537,7 +596,7 @@ async def test_a_channel_shared_after_an_admin_was_admitted_is_shared_to_the_who
         user_id="U_INTERNAL",
         users_info={**_EXTERNAL_ADMIN, "id": "U_INTERNAL", "team_id": "T_SHARED_MEANWHILE"},
         is_ext_shared=False,
-        shared_after_admission=True,
+        after_admission=_shared,
     )
     assert result.admission is not None and result.admission.hold is None
     assert result.admission.is_admin, "an admin's ordinary turn at first"
@@ -1091,6 +1150,35 @@ async def test_the_answer_of_an_external_members_turn_offers_no_ask_a_human_butt
     block = lifecycle._feedback_block()  # pyright: ignore[reportPrivateUsage]
     assert [e["value"] for e in block["elements"]] == [_EXTERNAL, _EXTERNAL]
     assert len(block["elements"]) == 2, "no Ask a human button for an external member"
+
+
+@pytest.mark.parametrize("dead_at_first", [False, True], ids=["first card", "recovery card"])
+@pytest.mark.parametrize("queued", [False, True], ids=["mention", "queued work"])
+@pytest.mark.parametrize("found", [None, _found_foreign], ids=["a member", "found foreign"])
+async def test_a_member_found_foreign_after_admission_is_offered_no_ask_a_human_button(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    found: Any,
+    queued: bool,
+    dead_at_first: bool,
+) -> None:
+    """Slack still calls them a member of this workspace, as it did at admission. Preparation
+    reads the mark stored since, and each card the turn puts up follows it."""
+    result = await _run_mention(
+        db_session_factory,
+        fake_slack_web_client,
+        team_id="T_FOUND_FOREIGN",
+        user_id="U_INTERNAL",
+        users_info={**_EXTERNAL_ADMIN, "id": "U_INTERNAL", "team_id": "T_FOUND_FOREIGN"},
+        is_ext_shared=False,
+        after_admission=found,
+        queued=queued,
+        dead_at_first=dead_at_first,
+    )
+    assert result.admission is not None and result.admission.hold is None
+    assert len(result.messages) == (2 if dead_at_first else 1)
+    offered = [ASK_HUMAN_ACTION_ID in json.dumps(card) for card in result.cards]
+    assert any(offered) is (found is None)
 
 
 @pytest.mark.parametrize("cause", ["channel_pin", "agent_backend"])

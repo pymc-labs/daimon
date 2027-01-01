@@ -284,11 +284,10 @@ from daimon.core.continuity.continuation import (
     load_asking_agent_id,
 )
 from daimon.core.continuity.messages import (
-    access_changed,
-    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
+    render_turn_busy,
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.credential_requests import SLACK_ACTION_ID as SLACK_CREDENTIAL_ACTION_ID
@@ -380,6 +379,7 @@ from daimon.core.turn_origin import (
     build_handoff_notice,
     origin_stamp,
     render_turn_origin,
+    sender_foreign,
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue
@@ -2943,7 +2943,7 @@ class SlackApp:
             cancel=cancel_event,
             author_id=str(event.get("user") or ""),
             requester_is_admin=admission.is_admin,
-            requester_foreign=standing.foreign,
+            requester_foreign=sender_foreign(admission, foreign=standing.foreign),
             notify_on_completion=admission.shown("completion_pings", "slack"),
             card_timer=admission.shown("card_timer", "slack"),
             trigger_ts=str(event.get("_reaction_ts") or event.get("ts") or "") or None,
@@ -3107,13 +3107,9 @@ class SlackApp:
                 # the change around it would answer as one agent inside
                 # another agent's workspace, so no turn runs here -- the
                 # person is told the in-flight message finishes first and the
-                # switch takes effect at their next message. Changed access has
-                # no switch to announce: the person is asked to send again.
-                busy_text = (
-                    render_access_changed_try_again()
-                    if access_changed(busy.pending_reasons)
-                    else render_current_work_must_finish(admission.agent.name, handoff=True)
-                )
+                # switch takes effect at their next message. Without a switch
+                # `render_turn_busy` says what else it waits for.
+                busy_text = render_turn_busy(admission.agent.name, busy.pending_reasons)
                 if lifecycle.status_ts is not None:
                     await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
                         channel=channel,
@@ -3164,6 +3160,7 @@ class SlackApp:
             # From here the turn is what preparation decided, which may have held it since.
             admission = prepared.admission
             lifecycle.requester_is_admin = admission.is_admin
+            lifecycle.requester_foreign = sender_foreign(admission, foreign=standing.foreign)
             ma_session_id = prepared.ma_session_id
             watermark = prepared.watermark
             reused = prepared.reused
@@ -3356,7 +3353,7 @@ class SlackApp:
                     cancel=cancel,
                     author_id=str(event.get("user") or ""),
                     requester_is_admin=admission.is_admin,
-                    requester_foreign=standing.foreign,
+                    requester_foreign=sender_foreign(admission, foreign=standing.foreign),
                     notify_on_completion=admission.shown("completion_pings", "slack"),
                     card_timer=admission.shown("card_timer", "slack"),
                     trigger_ts=str(event.get("_reaction_ts") or event.get("ts") or "") or None,
@@ -3878,7 +3875,7 @@ class SlackApp:
             cancel=follow_cancel,
             author_id=row.requester_external_user_id,
             requester_is_admin=follow_admission.is_admin,
-            requester_foreign=standing.foreign,
+            requester_foreign=sender_foreign(follow_admission, foreign=standing.foreign),
             notify_on_completion=follow_admission.shown("completion_pings", "slack"),
             card_timer=follow_admission.shown("card_timer", "slack"),
             agent_name=follow_admission.display_name(follow_admission.agent.name),
@@ -3970,7 +3967,7 @@ class SlackApp:
                 cancel=cancel,
                 author_id=row.requester_external_user_id,
                 requester_is_admin=follow_admission.is_admin,
-                requester_foreign=standing.foreign,
+                requester_foreign=sender_foreign(follow_admission, foreign=standing.foreign),
                 notify_on_completion=follow_admission.shown("completion_pings", "slack"),
                 card_timer=follow_admission.shown("card_timer", "slack"),
                 agent_name=follow_admission.display_name(follow_admission.agent.name),

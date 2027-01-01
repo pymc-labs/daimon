@@ -389,12 +389,8 @@ async def _create(
             raise AdmissionDenied(reason="backend_unsupported")
         file: ResourceRef | None = None
         if env is not None:
-            # Uploaded before the claim: a failed upload leaves the create to retry. Keyed to
-            # this lease: an attempt that stops here deletes its file (`_delete_env`), and a
-            # retry of the same create under the same key would be answered with that one.
-            spec, file = await _with_env(
-                request.scope, backend, spec, env, key=f"{key}:env:{lease.fence}"
-            )
+            # Uploaded before the claim: a failed upload leaves the create to retry.
+            spec, file = await _with_env(request.scope, backend, spec, env, key=f"{key}:env")
             if uploaded is not None:
                 uploaded.append((backend, file))
         await store.claim_send(request.scope, key, now=request.now(), fence=lease)

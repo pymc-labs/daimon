@@ -651,7 +651,7 @@ class WebTurns:
                 session_state=None if continued else prepared.continuity.session_state(),
                 page=await self._page_of(thread),
                 workflow=await self._workflow_context(
-                    thread, admission.account_id, principal.role is Role.ADMIN, selected_node
+                    thread, admission.account_id, prepared.admission.is_admin, selected_node
                 ),
             )
 

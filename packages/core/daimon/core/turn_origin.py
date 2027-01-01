@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.features.snapshot import FeatureSnapshot
     from daimon.core.outside_access import RoomReaders
+    from daimon.core.turn.admission import Admission
     from daimon.core.turn.prepare import PreparedTurn
     from daimon.core.turn_hold import TurnHold
     from daimon.core.workflows.context import WorkflowContext
@@ -221,16 +222,30 @@ class OriginStamp(TypedDict):
     shared_channel: bool
 
 
-def origin_stamp(prepared: PreparedTurn, *, foreign: bool = False) -> OriginStamp:
+def sender_foreign(admission: Admission, *, foreign: bool = False) -> bool:
+    """Whether the person asking is from another organisation: by the platform's word
+    (`foreign`), or by the hold `admission` carries. A card asks it again with the prepared
+    admission, which may have found a mark the first one did not."""
+    return foreign or (admission.hold is not None and admission.hold.client)
+
+
+def origin_stamp(
+    prepared: PreparedTurn, *, foreign: bool = False, asker: TurnOriginRow | None = None
+) -> OriginStamp:
     """`turn_origin`'s facts about who asks and where, from the admission the turn's
     credential was signed from. Preparation decides the first admission again, so that one
     may lack a hold this turn carries. `foreign` is the platform's word that the sender is
-    from another organisation where admission is not told (Teams)."""
+    from another organisation where admission is not told (Teams). `asker` is the origin of the
+    turn that asked this one, a helper: what it lacks, this one never has."""
     admission = prepared.admission
-    client = admission.hold is not None and admission.hold.client
+    client = sender_foreign(admission)
+    admin = admission.is_platform_admin and not client
+    if asker is not None:
+        admin = admin and asker.role is Role.ADMIN
+        foreign = foreign or asker.sender_foreign
     return {
         "account_id": admission.account_id,
-        "role": Role.ADMIN if admission.is_platform_admin and not client else Role.USER,
+        "role": Role.ADMIN if admin else Role.USER,
         "sender_foreign": client or foreign,
         "shared_channel": admission.shared_channel,
     }

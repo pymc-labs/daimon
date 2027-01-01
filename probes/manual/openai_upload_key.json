@@ -1,0 +1,12 @@
+{
+  "delete": 200,
+  "new key after the delete: another file": true,
+  "new key after the delete: status": 200,
+  "new key after the delete: that file can be read": 200,
+  "read after the delete": 404,
+  "same key after the delete: answers the deleted file": false,
+  "same key after the delete: status": 200,
+  "same key after the delete: that file can be read": 200,
+  "same key while the file is there: same file": false,
+  "same key while the file is there: status": 200
+}

@@ -1022,6 +1022,38 @@ def test_an_admin_found_held_after_admission_is_stamped_and_told_as_held(client:
     assert _controls(told)["effective_role"] == "user"
 
 
+@pytest.mark.parametrize(
+    ("asker", "client", "stamped"),
+    [
+        pytest.param({"role": Role.USER}, False, (Role.USER, False), id="a user asks"),
+        pytest.param(
+            {"role": Role.USER, "sender_foreign": True},
+            False,
+            (Role.USER, True),
+            id="a foreign person asks",
+        ),
+        pytest.param({"role": Role.ADMIN}, False, (Role.ADMIN, False), id="an admin asks"),
+        pytest.param({"role": Role.ADMIN}, True, (Role.USER, True), id="the helper is held"),
+    ],
+)
+def test_a_helpers_origin_never_says_more_than_its_askers(
+    asker: dict[str, object], client: bool, stamped: tuple[Role, bool]
+) -> None:
+    """The helper is admitted again, here as an admin's: its own answer alone is not enough."""
+    helper = Admission(
+        account_id=uuid.uuid4(),
+        agent=ma_agent(),
+        environment=ma_environment(),
+        config=ResolvedConfig(),
+        is_platform_admin=True,
+        effective_is_admin=True,
+        hold=TurnHold("slack", "C1", client=True) if client else None,
+    )
+    prepared = cast("PreparedTurn", SimpleNamespace(admission=helper))
+    stamp = origin_stamp(prepared, asker=_origin(**asker))
+    assert (stamp["role"], stamp["sender_foreign"]) == stamped
+
+
 def test_every_turn_stamps_its_origin_from_the_admission_it_was_prepared_with() -> None:
     """Preparation decides a turn's admission again, and its credential is signed from that one.
     Tools decide access from the origin, so no caller names these facts itself. The one that

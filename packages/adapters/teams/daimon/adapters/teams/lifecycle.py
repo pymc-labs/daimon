@@ -244,7 +244,7 @@ class TeamsTurnLifecycle(OutputGate):
         self._agent_name_prefix = agent_name_prefix
         self._direct_chat = direct_chat
         # The asker is from another organisation: no 1:1 chat to send them to.
-        self._foreign = foreign
+        self.foreign = foreign
         # Nobody asked, so nothing is owed: no card, no notice, no failure post.
         self._unprompted = unprompted
         self._request_id = request_id
@@ -873,7 +873,7 @@ class TeamsTurnLifecycle(OutputGate):
             reason = state.termination or termination_reason(err)
             request_id = self._request_id()
             nouns = RefusalNouns.for_platform(
-                "teams", place="dm" if self._direct_chat else "channel", foreign=self._foreign
+                "teams", place="dm" if self._direct_chat else "channel", foreign=self.foreign
             )
             notice = render_termination_notice(
                 reason,

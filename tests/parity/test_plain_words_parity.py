@@ -267,13 +267,13 @@ def test_slack_and_discord_word_a_provider_failure_alike(
 
 
 def _reads_reasons_itself(tree: ast.Module) -> list[int]:
-    """The lines that read a refusal's `pending_reasons` for anything but `access_changed`."""
+    """The lines that read a refusal's `pending_reasons` for anything but `render_turn_busy`."""
     asked = {
         id(argument)
         for call in ast.walk(tree)
         if isinstance(call, ast.Call)
         and isinstance(call.func, ast.Name)
-        and call.func.id == "access_changed"
+        and call.func.id == "render_turn_busy"
         for argument in call.args
     }
     return [
@@ -301,10 +301,10 @@ def test_busy_copy_scan_rejects_reasons_read_outside_the_shared_rule(
     assert _reads_reasons_itself(ast.parse(source)) == lines
 
 
-def test_every_chat_app_asks_the_one_rule_whether_access_changed() -> None:
-    """A busy refusal names a takeover or asks to send again by `access_changed` alone. Each
-    app's own tests hold the words (`test_continuity_orchestration`, `test_continuity_copy`,
-    `test_thread_handoff`)."""
+def test_every_chat_app_words_a_busy_turn_by_the_one_rule() -> None:
+    """A busy refusal names a takeover, asks to send again or to wait by `render_turn_busy`
+    alone. Each app's own tests hold the words (`test_continuity_orchestration`,
+    `test_continuity_copy`, `test_thread_handoff`)."""
     adapters = Path(__file__).parents[2] / "packages" / "adapters"
     trees = {
         path.relative_to(adapters).as_posix(): ast.parse(source)
@@ -318,7 +318,7 @@ def test_every_chat_app_asks_the_one_rule_whether_access_changed() -> None:
         if any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "access_changed"
+            and node.func.id == "render_turn_busy"
             for node in ast.walk(tree)
         )
     }

@@ -856,20 +856,38 @@ async def test_session_busy_posts_must_finish_copy_and_runs_no_turn(
     await _assert_no_recoverable_cards(db_session_factory)
 
 
-@pytest.mark.parametrize("reason", sorted(ACCESS_CHANGED_REASONS))
+@pytest.mark.parametrize(
+    ("reason", "said"),
+    [
+        *(
+            (
+                reason,
+                "This channel's access settings changed while I was getting ready.\n"
+                "Send your message again and I'll answer under the new settings.",
+            )
+            for reason in sorted(ACCESS_CHANGED_REASONS)
+        ),
+        (
+            "session_active",
+            "Daimon is still working in this conversation.\n"
+            "Wait for it to finish, then @mention Daimon.",
+        ),
+    ],
+)
 @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
-async def test_session_busy_for_changed_access_says_to_send_again(
+async def test_session_busy_without_a_new_agent_names_no_takeover(
     mock_resolve_config: AsyncMock,
     mock_resolve_env: AsyncMock,
     mock_resolve_agent: AsyncMock,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     reason: str,
+    said: str,
 ) -> None:
     """A seal landing while the turn is prepared, or a session running under another hold of
-    the room, defers it; the copy asks for a resend and names no takeover."""
+    the room, asks for a resend; another turn still running says to wait."""
     guild_id = "700000011"
     await _seed_tenant(db_session, guild_id=guild_id)
     mock_resolve_config.return_value = _stub_resolved_config()
@@ -896,10 +914,7 @@ async def test_session_busy_for_changed_access_says_to_send_again(
         for c in message.channel.send.return_value.edit.call_args_list
         if c.kwargs.get("view") is not None
     ]
-    assert (
-        "This channel's access settings changed while I was getting ready.\n"
-        "Send your message again and I'll answer under the new settings."
-    ) in edited, edited
+    assert said in edited, edited
     await _assert_no_recoverable_cards(db_session_factory)
 
 

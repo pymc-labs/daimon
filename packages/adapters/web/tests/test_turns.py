@@ -43,6 +43,7 @@ from daimon.core.stores import (
     tenants,
     turn_outcomes,
     usage_events,
+    workflows,
 )
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_chat as chat_store
@@ -101,15 +102,10 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 async def _run(
-    turns: WebTurns,
-    factory: async_sessionmaker[AsyncSession],
-    ws: Workspace,
-    text: str = "hi",
-    *,
-    role: WebRoleName = "member",
+    turns: WebTurns, factory: async_sessionmaker[AsyncSession], ws: Workspace, text: str = "hi"
 ) -> tuple[WebThreadRow, list[Event]]:
     thread, message = await new_thread(factory, ws, text)
-    return thread, await _answer(turns, factory, ws, thread, message, role=role)
+    return thread, await _answer(turns, factory, ws, thread, message)
 
 
 async def _answer(
@@ -184,12 +180,41 @@ async def test_a_turn_streams_its_answer_and_saves_it(
     assert turns.streams.running(thread.id) is None, "the stream closes with the turn"
 
 
+@pytest.mark.parametrize("held", [False, True])
 async def test_an_admins_turn_found_held_after_admission_says_so(
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    held: bool,
 ) -> None:
+    """The chat is about another member's private workflow, which only an admin may see."""
     ws = await funded_workspace(db_session_factory, platform="web")
+    async with db_session_factory.begin() as session:
+        tenant = await tenants.get_tenant(session, ws.tenant_id)
+        workflow = await workflows.create_workflow(
+            session,
+            tenant_id=tenant.id,
+            owner_account_id=(await make_account(session, tenant=tenant)).id,
+            name="Month end",
+            spec={},
+        )
+        thread = await chat_store.create_thread(
+            session,
+            tenant_id=ws.tenant_id,
+            person_id=ws.person.id,
+            agent_id=AGENT_ID,
+            agent_name=DEFAULT_AGENT_NAME,
+            title="New chat",
+            subject={"kind": "workflow", "id": str(workflow.id)},
+        )
+        message, _ = await chat_store.insert_user_message(
+            session,
+            tenant_id=ws.tenant_id,
+            thread_id=thread.id,
+            message_id=uuid.uuid4(),
+            content="hi",
+            blocks=WebMessageBlocks(),
+        )
     turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     sent: list[str] = []
     run = turns_module.run_prepared_turn
@@ -198,13 +223,15 @@ async def test_an_admins_turn_found_held_after_admission_says_so(
         sent.append(kwargs["user_message"])
         return await run(*args, **kwargs)
 
-    bind = turns_module.bind_session
-    monkeypatch.setattr(turns_module, "bind_session", holds_an_admins_turn(bind))
+    if held:
+        bind = turns_module.bind_session
+        monkeypatch.setattr(turns_module, "bind_session", holds_an_admins_turn(bind))
     monkeypatch.setattr(turns_module, "run_prepared_turn", reads)
     with one_session():
-        await _run(turns, db_session_factory, ws, role="admin")
-    (message,) = sent
-    assert '"effective_role":"user"' in message.replace(" ", "")
+        await _answer(turns, db_session_factory, ws, thread, message, role="admin")
+    (words,) = sent
+    told = '"effective_role":"user"' in words.replace(" ", ""), "Month end" in words
+    assert told == ((True, False) if held else (False, True))
 
 
 @pytest.mark.parametrize(

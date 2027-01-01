@@ -134,6 +134,7 @@ class Wire:
         self.expected_spend_limit = 4
         # Uploaded files (`/files`) by id, holding the size each upload reports.
         self.files: dict[str, int] = {}
+        self.uploaded = 0
         self.upload_size = 0
         # What the agent saved in the session's workspace, by artifact id.
         self.artifacts: dict[str, bytes] = {}
@@ -159,7 +160,10 @@ class Wire:
 
     def file(self, req: httpx.Request, path: str) -> httpx.Response:
         if req.method == "POST":
-            file_id = f"file-{len(self.files) + 1}"
+            # Observed: each upload makes a file of its own, also under a key used before
+            # (probes/manual/openai_upload_key.py).
+            self.uploaded += 1
+            file_id = f"file-{self.uploaded}"
             self.files[file_id] = self.upload_size
         else:
             file_id = path.removeprefix("/files/")
@@ -778,8 +782,8 @@ def _without_cap(request, runtime):
 
 
 async def test_a_keys_file_deleted_with_its_stopped_create_is_uploaded_again(composed, monkeypatch):
-    """The create is reused, its file is gone: OpenAI would answer the same upload with it."""
-    from daimon.core.turn.provider_env import EnvFile
+    """A stopped attempt deletes its file. The create goes on, with a new one mounted."""
+    from daimon.core.turn.provider_env import PATH, EnvFile
 
     request, wire, store, _, _ = composed
     env = EnvFile(body=b"API_KEY=one\n", sha256="h1")
@@ -796,11 +800,12 @@ async def test_a_keys_file_deleted_with_its_stopped_create_is_uploaded_again(com
         patched.setattr(store, "claim_send", cancelled)
         with pytest.raises(asyncio.CancelledError):
             await prepare_openai(request)
-    assert wire.files == {}
+    assert (wire.uploaded, wire.files) == (1, {})
     await prepare_openai(request)
-    uploads = [r for r in wire.requests if r.method == "POST" and r.url.path.endswith("/files")]
-    assert len({r.headers["Idempotency-Key"] for r in uploads}) == 2
+    assert list(wire.files) == ["file-2"]
     (create,) = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
+    mount = {"type": "file_id", "file_id": "file-2", "path": PATH}
+    assert mount in json.loads(create.content)["environment"]["files"]
     create_key = create.headers["Idempotency-Key"]
     assert ":rejected-" not in create_key, "the same create goes on under its key"
 

@@ -174,10 +174,9 @@ from daimon.core.continuity.continuation import (
     load_asking_agent_id,
 )
 from daimon.core.continuity.messages import (
-    access_changed,
-    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
+    render_turn_busy,
 )
 from daimon.core.continuity.private_chats import (
     PRIVATE_REASONS,
@@ -7368,15 +7367,9 @@ class DaimonBot(commands.Bot):
             # belongs to the OUTGOING responder. Making the change around it
             # would answer as one agent inside another agent's workspace, so no
             # turn runs here -- the person is told the in-flight message
-            # finishes first and the switch applies to their next one. A seal
-            # that landed while the turn was prepared, or a session that runs for
-            # another audience of this room, defers it the same way with no switch
-            # to announce; the next message is prepared for it, so it says to send again.
-            busy_card = notice_card(
-                render_access_changed_try_again()
-                if access_changed(busy.pending_reasons)
-                else render_current_work_must_finish(agent.name, handoff=True)
-            )
+            # finishes first and the switch applies to their next one. Without a
+            # switch `render_turn_busy` says what else it waits for.
+            busy_card = notice_card(render_turn_busy(agent.name, busy.pending_reasons))
             if lifecycle.message_ref is not None:
                 await lifecycle.edit_card(**card_edit(busy_card))
             else:

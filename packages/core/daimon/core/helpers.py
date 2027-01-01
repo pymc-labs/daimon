@@ -461,7 +461,7 @@ class _Desk:
         )
         async with turn_origin(
             deps.sessionmaker,
-            **origin_stamp(prepared, foreign=asking.sender_foreign),
+            **origin_stamp(prepared, asker=asking),
             tenant_id=request.tenant_id,
             platform=asking.platform,
             parent_channel_id=asking.parent_channel_id,

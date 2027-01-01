@@ -10,6 +10,7 @@ from typing import cast
 import anthropic
 from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.constants import MODEL_DISPLAY_NAMES
+from daimon.core.continuity.messages import STILL_WORKING, WAIT_THEN_MENTION, WAIT_THEN_SEND
 from daimon.core.errors import TurnError
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.model_presets import OPUS
@@ -206,11 +207,7 @@ _COPY: dict[TerminationReason, _Copy] = {
         "@mention Daimon again in a little while.",
         "Send your message again in a little while.",
     ),
-    TerminationReason.SESSION_BUSY: _Copy(
-        "Daimon is still working in this conversation.",
-        "Wait for it to finish, then @mention Daimon.",
-        "Wait for it to finish, then send a message.",
-    ),
+    TerminationReason.SESSION_BUSY: _Copy(STILL_WORKING, WAIT_THEN_MENTION, WAIT_THEN_SEND),
     TerminationReason.SESSION_AGENT_MISMATCH: _Copy(
         "{agent} can't continue this conversation.",
         "Start a new conversation to talk to it.",
