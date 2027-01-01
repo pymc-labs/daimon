@@ -238,6 +238,8 @@ _AGENT_NAME_LOCK_EXCEPTIONS = {
     ("agent_convert.py", "convert_agent_to_anthropic"),  # Resumes a move to a provider record.
     ("channel_copies.py", "archive_channel_copy"),  # Serializes archival with name reuse.
     ("channel_rules.py", "set_agent_rule"),  # Rechecks identity before changing its rule.
+    # Rechecks that the agent is not archived before making its key.
+    ("packages/adapters/cli/daimon/adapters/cli/commands/mcp.py", "mint_agent_token"),
 }
 
 

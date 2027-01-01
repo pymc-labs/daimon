@@ -85,7 +85,7 @@ async def _resolve_admin_account(
     return identity
 
 
-async def _audit_token_change(
+async def audit_token_change(
     session: AsyncSession,
     *,
     command: str,
@@ -94,13 +94,14 @@ async def _audit_token_change(
     account_id: uuid.UUID,
     kind: McpTokenKind,
     jti: uuid.UUID,
+    agent_id: uuid.UUID | None = None,
 ) -> None:
     """Record a CLI change to a registered token, in the same transaction as the change."""
     await append_event(
         session,
         tenant_id=tenant_id,
         account_id=account_id,
-        agent_id=None,
+        agent_id=agent_id,
         platform=None,
         platform_user_id=None,
         tool_name=f"cli/{command}",
@@ -149,7 +150,7 @@ async def mint_operator_token(
             ttl_days=ttl_days,
             max_issued_usd=ceiling,
         )
-        await _audit_token_change(
+        await audit_token_change(
             session,
             command="mint-operator-token",
             reason="token_minted",
@@ -211,7 +212,7 @@ async def revoke_token(*, rt: CliRuntime, console: Console, jti: uuid.UUID) -> N
         row = await revoke_mcp_token(session, jti=jti, now=dt.datetime.now(dt.UTC))
         if row is None:
             raise StoreError(f"no live token {jti}")
-        await _audit_token_change(
+        await audit_token_change(
             session,
             command="revoke-token",
             reason="token_revoked",
@@ -241,7 +242,7 @@ async def set_token_scopes(
             raise typer.BadParameter(str(exc)) from exc
         row = await update_mcp_token_scopes(session, jti=jti, scopes=requested)
         assert row is not None, "the row is locked and was live a statement ago"
-        await _audit_token_change(
+        await audit_token_change(
             session,
             command="set-token-scopes",
             reason="token_scopes_narrowed",
