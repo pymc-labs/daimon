@@ -498,6 +498,7 @@ __all__ = [
     "channels_with_outsiders",
     "connection_audience",
     "log_shadow",
+    "owner_is_outsider",
     "person_standing",
     "requester_standing",
     "settled_audience",

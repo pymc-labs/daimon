@@ -143,7 +143,7 @@ def dm_store(monkeypatch):
     monkeypatch.setattr(watch_turn, "get_firing", AsyncMock(return_value=firing))
     monkeypatch.setattr(watch_turn, "pause_watch", pause)
     state.audience = "off"
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # patch-ok: no database here; test_dm_routine_real_path.py reads it
         watch_delivery, "audience_mode", AsyncMock(side_effect=lambda *_: state.audience)
     )
     state.granted = True
