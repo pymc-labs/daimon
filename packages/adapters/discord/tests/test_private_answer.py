@@ -10,6 +10,7 @@ registry has no `on` value yet.
 from __future__ import annotations
 
 import contextlib
+import math
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from daimon.adapters.discord.commands.direct_messages import (
     DirectMessageCog,
     _DmRequest,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.private_answer import (
     BUSY,
     DM_CLOSED,
@@ -56,6 +58,7 @@ from daimon.core.audience_refusal import (
 from daimon.core.authz import AgentRef, Subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.discord_card import component_text
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -571,6 +574,60 @@ async def test_an_answer_gets_the_offer_through_the_turns_sender(
     card = discord.ui.LayoutView()
     await shown.await_args.kwargs["send"](card)
     assert turn_send.await_args.kwargs["view"] is card
+
+
+@pytest.mark.parametrize("mode", ["writer", "reader"])
+@pytest.mark.parametrize("after", ["a refusal", "an answer", "a refused answer"])
+@pytest.mark.parametrize("lost", ["never", "before the send", "reopening", "reopening again"])
+async def test_a_process_that_lost_its_messages_sends_no_offer(
+    db_session_factory: async_sessionmaker[AsyncSession], lost: str, after: str, mode: str
+) -> None:
+    """Asked after the waits of the real offer, and again before a second send."""
+    tenant_id = await _tenant(db_session_factory, "720000979")
+    beats = OwnerHeartbeat(confirmed_at=math.inf)
+    runtime = replace(_make_runtime(db_session_factory), message_mode=mode, heartbeat=beats)
+    cast(Any, runtime.settings.discord).startup_replay_minutes = 0
+    bot: Any = make_bot(runtime)
+    cog = DirectMessageCog(bot)
+    bot.get_cog = MagicMock(return_value=cog)
+    thread = MagicMock(spec=discord.Thread)
+    thread.id = int(THREAD)
+    thread.send = AsyncMock()
+    add = cog.private_offers.add
+
+    def last_step(offer: PrivateOffer) -> str:
+        if lost == "before the send":
+            beats.lost.set()
+        return add(offer)
+
+    def reopened(**_: object) -> None:
+        if thread.edit.await_count == retries:
+            beats.lost.set()
+
+    cog.private_offers.add = last_step  # type: ignore[method-assign]
+    # The transport tries twice, and `safe_thread_send` once more after it.
+    retries = {"reopening": 1, "reopening again": 2}.get(lost, 0)
+    if retries:
+        archived = discord.HTTPException(
+            MagicMock(status=400, reason="archived"), {"code": 50083, "message": "archived"}
+        )
+        thread.send.side_effect = [*[archived] * retries, MagicMock()]
+        thread.edit = AsyncMock(side_effect=reopened)
+    surface = _TurnFailureSurface(
+        private_offer=_offer(tenant_id), audience_refused=lambda: after != "an answer"
+    )
+    surface.thread = thread
+    if after == "a refusal":
+        refusal = AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        await bot._offer_after_refusal(MagicMock(spec=discord.Message), refusal, surface)
+    else:
+        transport = DiscordPostTransport(bot, thread, name="A", avatar_url=None, builtin=True)
+        await bot._offer_after_answer(
+            surface, thread=thread, answered=after == "an answer", send=transport.send
+        )
+    sends = retries if mode == "writer" and lost != "never" else retries + 1
+    # An answer's offer goes through the turn's own sender, which has no third try.
+    assert thread.send.await_count == min(sends, 2 if after == "an answer" else 3)
 
 
 @pytest.mark.parametrize(

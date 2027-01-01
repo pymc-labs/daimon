@@ -1317,6 +1317,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             async with pool_headroom(factory, preparation=preparation):
                 yield
 
+        replayed = str(discord.utils.time_snowflake(discord.utils.utcnow()))
         cases: list[tuple[str, str, dict[str, object], list[tuple[str, str | None]]]] = [
             ("reclaimed-delivery", "5023", {}, [("5023", None)]),
             ("direct", "5010", {}, [("5010", "5010")]),
@@ -1348,7 +1349,8 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                 {"edited_timestamp": "2026-11-19T12:01:00+00:00"},
                 [("5013", None)],
             ),
-            ("startup-replay", "5014", {}, [("5014", None)]),
+            # Only a recent message is replayed, and its id says when it was sent.
+            ("startup-replay", replayed, {}, [(replayed, None)]),
             ("resumed-admission", "5015", {}, [("5015", None)]),
             ("resume-replay-first", "5027", {}, [("5027", None)]),
             ("resume-replay-last", "5046", {}, [("5046", None)]),

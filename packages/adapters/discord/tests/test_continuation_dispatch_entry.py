@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.request_guard import wanted_now
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
@@ -394,13 +395,16 @@ async def _run_continuation(
     stored_roles: tuple[str, ...] | None = ("9001",),
     recorded: bool = False,
     marked_by: str | None = None,
+    lost: list[bool] | None = None,
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
     `prior_role` pre-stamps the requester's account as a previous turn would
     have, so a test can show the continuation re-derives the role rather than
     inheriting it. `recorded` binds the turn to a stored session record, which it marks;
-    another turn's message `marked_by` already does.
+    another turn's message `marked_by` already does. With `lost` the process has lost its
+    messages when the card ends, and the list says for each edit whether it may still go out;
+    a run that refuses nothing else then returns with its answer refused by the room.
     """
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session, platform="discord", workspace_id=workspace_id)
@@ -470,6 +474,13 @@ async def _run_continuation(
 
     bot = make_bot(_make_runtime(db_session_factory))
     thread = _make_thread(guild=guild)
+    if lost is not None:
+
+        async def edit(**_: object) -> None:
+            lost.append(wanted_now()())
+
+        bot.may_show_failure = lambda: False
+        thread.send.return_value.edit = AsyncMock(side_effect=edit)
     bot.get_guild = MagicMock(return_value=thread.guild)
     bot.fetch_guild = AsyncMock(return_value=thread.guild)
     if audience_setup and reason in ("watch_fired", "watch_report", "job_finished"):
@@ -583,6 +594,18 @@ async def _run_continuation(
             if membership_refusal_at == "replaced":
                 kwargs["lifecycle"]._message_ref = replacement
                 await refuse_membership()
+            if lost is not None:
+                from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+                from daimon.core.turn.errors import AdmissionDenied
+                from daimon.core.turn.output import OutputAuthorization
+
+                async def outsiders() -> None:
+                    raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+
+                latch = OutputAuthorization(outsiders)
+                kwargs["lifecycle"].set_audience_latch(latch)
+                with pytest.raises(AdmissionDenied):
+                    await latch.check()
             return run_turn.return_value
 
         run_turn.side_effect = check_origin
@@ -677,6 +700,23 @@ async def test_continuation_keeps_sent_or_ended_cards_and_can_recover_the_origin
         guild=_make_guild(member=_make_member(admin=False)),
         membership_refusal_at=phase,
     )
+
+
+@pytest.mark.parametrize("refusal", ["sent", None])
+async def test_a_continuations_card_does_not_become_an_error_once_its_messages_are_lost(
+    db_session_factory: async_sessionmaker[AsyncSession], refusal: str | None
+) -> None:
+    """Its run failed, or returned with the answer refused by the room."""
+    lost: list[bool] = []
+    await _run_continuation(
+        db_session_factory,
+        workspace_id="710000188",
+        reason="task_handoff",
+        guild=_make_guild(member=_make_member(admin=False)),
+        membership_refusal_at=refusal,
+        lost=lost,
+    )
+    assert lost == [False]
 
 
 async def test_continuation_turn_omits_handoff_notice_for_private_input(

@@ -123,6 +123,82 @@ within that same window. With a five-minute window, it skips a channel last
 used six minutes earlier. To cover more channels, choose a longer window
 (up to 60 minutes) and warm up for the same length of time.
 
+### Recover Discord messages after a restart
+
+Normally a Discord message that was waiting when Daimon stopped, or that was
+being answered when it crashed, can end without a word. Set
+`DAIMON_FEATURES__DISCORD_MESSAGE_LIFECYCLE=on` and restart Discord to have
+Daimon record how a message ends and try to tell the people it did not answer.
+This is off by default and being tried out.
+
+It covers mentions, and replies to Daimon, from the moment Daimon has stored
+them until their progress card is up. That includes follow-ups that wait behind
+a reply in their thread. A turn whose card is up, also one that waits for a free
+slot, is not covered by this. There a restart leaves an answer that is already
+shown, puts an answer that was finished but not shown onto the card, and marks
+only the rest as interrupted. When the process stopped just as the card went
+up, and the next one cannot look for it in that thread, the sender gets the
+notice as well.
+
+- The notice asks the person to send the message again and pings nobody. When
+  the turn fails while Daimon runs, the notice is sent at once, into the thread
+  if one is open already. If that does not work, the regular check for open
+  messages tries again, also without a restart. The check always replies in
+  public where the message was written; for a mention that was to open a
+  thread, that is the parent channel.
+- When the old process stopped cleanly, the notice comes about 30 seconds
+  after the next one is connected to Discord; after a crash, about three
+  minutes. With startup replay on it can wait up to five minutes longer, for
+  the messages that replay may still answer. A long backlog takes longer.
+- A notice is not certain. The check tries it for about 10 minutes, counted
+  from when a check first sees the message, not from when it arrived. Before that it waits up to 10 minutes when it cannot tell
+  whether it may post there. It does not post where a rule forbids it. In rare
+  cases, such as a lost connection to Discord, the same notice appears twice.
+- With startup replay on, the next process answers the messages that it finds
+  inside the replay window and limits and can take over. It sends a notice for
+  the rest: what is older, what a button sent, what the old process still
+  counted as its own during the scan, and a follow-up that the reply before it
+  may have read. That last notice says that Daimon is not sure.
+- With replay off, a stop tries to send the notices for queued messages
+  itself. What it does not manage is left for the next process.
+- Daimon tries to keep chat mentions that arrive while it finishes its running
+  turns for the next process. It tries to leave out those that a workflow may
+  take, and in the last seconds of a stop it stores nothing any more.
+- The waits that Daimon allows itself during a stop add up to 88 seconds.
+  Closing the connection to Discord and giving it over come on top. Keep the
+  95-second timeout above, and give other hosts at least as long.
+
+Every Daimon process that reads these variables must run a release that has
+this setting. An older one refuses to start while the variable is set, also
+when it says `off`. Add it only after all of them are upgraded.
+
+To go back to a release without this setting:
+
+1. Turn it `off` and restart Discord. From then on no new message is recorded
+   for recovery, and this release goes on sending the notices that are owed.
+   This counts the messages that are still open:
+
+   ```sql
+   SELECT count(*) FROM discord_message_admissions
+   WHERE handled IS FALSE
+      OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'));
+   ```
+
+   Messages that are being handled right now count too. At 0 nobody is owed
+   anything. Going back with a higher count is your choice to give up those
+   notices: an older release sends none. No waiting time makes that safe, as a
+   notice can still come long after the switch went off.
+2. Remove the line for the setting from every Daimon process that shares the
+   environment. `off` is not enough, as said above.
+3. Start the older release.
+
+Only one process at a time is connected to Discord. While an old and a new
+release run side by side, both can end up waiting for the other. If neither has
+connected after three minutes, restart the older one.
+
+After you turn it off again, the next process still tries to send the notices
+that were owed. Messages that arrive from then on are not recorded for recovery.
+
 ## Back up and recover
 
 Use managed Postgres with point-in-time recovery in production. Set a recovery

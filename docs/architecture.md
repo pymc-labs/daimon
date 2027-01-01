@@ -112,7 +112,10 @@ also has an optional process-wide limit. A turn over a limit joins an
 in-memory queue after its progress card is posted. Tenants are served
 round-robin, and a restart drops the queue. Routine and MCP turns are exempt.
 A mention queued behind a turn older than three minutes gets one short notice
-that it runs next.
+that it runs next. That is another queue: the follow-ups of one thread, which
+have no card yet. Discord can try to tell their senders when a restart drops
+them: see
+[Recover Discord messages after a restart](operations.md#recover-discord-messages-after-a-restart).
 
 `daimon tenants turn-cap PLATFORM WORKSPACE_ID N` overrides a tenant's limit;
 `default` clears it. See
@@ -162,7 +165,10 @@ On shutdown every chat process marks that it is ending
 (`RunningTurns.begin_shutdown`). Discord refuses new turns, waits up to 60
 seconds, then cancels the rest. A turn cut short keeps its busy marker, so the
 next process delivers its answer or posts a restart notice. Any other end
-releases the marker.
+releases the marker. While Discord records how messages end, a shutdown with a
+drain also tries to store chat mentions that arrive before its last seconds. The
+next process tries to answer those it finds and can take over, and to tell the
+senders of the rest.
 
 ### Outside text is data
 

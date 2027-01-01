@@ -1,14 +1,18 @@
 {
   "timing": [
     "daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL",
+    "daimon.adapters.discord.bot._DRAIN_CARD_EDITS_S",
     "daimon.adapters.discord.bot._DRAIN_CLEANUP_S",
     "daimon.adapters.discord.bot._DRAIN_GRACE_S",
     "daimon.adapters.discord.bot._DRAIN_NOTICES_S",
+    "daimon.adapters.discord.bot._OFFER_FILES_S",
     "daimon.adapters.discord.commands.direct_messages._REMIND_SECONDS",
     "daimon.adapters.discord.confirm_click.HANDLER_TIMEOUT_S",
     "daimon.adapters.discord.lifecycle._DEBOUNCE_S",
     "daimon.adapters.discord.lifecycle._PROGRESS_SETTLE_S",
     "daimon.adapters.discord.lifecycle._TERMINAL_EDIT_S",
+    "daimon.adapters.discord.message_lifecycle.PASS_INTERVAL_S",
+    "daimon.adapters.discord.message_lifecycle.SAY_S",
     "daimon.adapters.discord.post_transport._CREATE_WAIT_SECONDS",
     "daimon.adapters.discord.room_write_approval._EDIT_BUDGET_S",
     "daimon.adapters.discord.room_write_approval._SETTLEMENT_WATCH_S",

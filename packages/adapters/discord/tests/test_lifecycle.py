@@ -44,6 +44,7 @@ from daimon.adapters.discord.embed import (
     without_summary_line,
 )
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
+from daimon.adapters.discord.request_guard import wanted_now
 from daimon.adapters.discord.views import CancelView
 from daimon.core.discord_card import component_text
 from daimon.core.errors import TurnError, UserFacingError
@@ -63,6 +64,7 @@ from daimon.core.turn.state import McpServerFailure, TextBlock, ToolUseBlock, Tu
 from daimon.core.turn.status_lines import SUMMARY_GAP as GAP
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_channel_budget, make_ledger_entry, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from discord.http import HTTPClient, Route
@@ -501,6 +503,68 @@ async def test_progress_settled_before_terminal_or_missing_needs_no_repair(
         await lc.on_terminal_success(_make_success_state("Answer"))
     assert lc._terminal_reassert_task is None
     assert edit_count == 2, "one progress edit and the finished card; the answer is a send"
+
+
+@pytest.mark.parametrize("late", ["progress", "replacement"])
+@pytest.mark.parametrize(
+    ("ending", "is_failure"),
+    [("failure", True), ("markup", True), ("empty", True), ("done", False), ("stopped", False)],
+)
+async def test_only_a_failure_asks_again_whenever_its_card_is_written_again(
+    ending: str, is_failure: bool, late: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A progress write lands after the last render, which is then written again; the debit is
+    written later still. Lost in between, a failure is not written; an answer or a stop is."""
+    card, other = MagicMock(spec=discord.Message), MagicMock(spec=discord.Message)
+    card.id, other.id = 1, 2
+    started, release = asyncio.Event(), asyncio.Event()
+    may, wanted = [True], list[bool]()
+
+    async def send(**_: Any) -> Any:
+        return card
+
+    async def edit(_ref: Any, **_: Any) -> Any:
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return other if late == "replacement" else None
+        wanted.append(wanted_now()())
+
+    lc = DiscordTurnLifecycle(
+        send=send, edit=edit, agent_name="test", model_id="m", may_show_failure=lambda: may[0]
+    )
+    await lc.post_initial()
+    lc._last_flush = time.monotonic() - 11
+    tick = asyncio.create_task(lc.on_render(_running_tool_turn()))
+    async with hang_limit("the progress edit"):
+        await started.wait()
+    pending = set(lc._progress_edits)
+    lc.on_render_stopped()
+    tick.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tick
+    tool = _tool_use_block(id="tu_1", name="bash", input={}, status="complete")
+    states = {
+        "markup": TurnState(content=[TextBlock(kind="text", text="<tool_call>read()</tool_call>")]),
+        "empty": TurnState(),
+        "done": TurnState(content=[tool]),
+        "stopped": TurnState(termination=TerminationReason.INTERRUPTED),
+    }
+    with monkeypatch.context() as patch_time:
+        patch_time.setattr(lifecycle_module, "_PROGRESS_SETTLE_S", 0.01)
+        if ending == "failure":
+            await lc.on_terminal_failure(TurnState(), RuntimeError("boom"))
+        else:
+            await lc.on_terminal_success(states[ending])
+    shown = len(wanted)
+    assert shown and all(wanted)
+    may[0] = False
+    release.set()
+    async with hang_limit("the late write"):
+        await asyncio.gather(*pending)
+    assert len(wanted) == shown + 1, "the last render again"
+    assert await lc._show_late_debit(0.5)
+    assert wanted[shown:] == [not is_failure] * 2
 
 
 async def test_abandoned_render_does_not_leave_a_progress_task_waiting_for_terminal() -> None:

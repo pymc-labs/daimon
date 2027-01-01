@@ -28,10 +28,16 @@ from daimon.adapters.discord.card import (
 )
 from daimon.adapters.discord.embed import is_working_content, is_working_headline
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle, edit_recovered_card
+from daimon.adapters.discord.message_lifecycle import HandOver, MessagesLost, NotStarted
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.discord_card import CARD_TEXT_BUDGET, component_text
-from daimon.core.stores.discord_message_admissions import finish_messages, release_unposted_messages
+from daimon.core.stores.discord_message_admissions import (
+    DISCORD_ROWS,
+    finish_messages,
+    release_unposted_messages,
+)
 from daimon.core.stores.domain import TurnCardIntentRow
+from daimon.core.stores.message_endings import decide_at_card
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
     mark_turn_card_intent_unrecoverable,
@@ -81,6 +87,9 @@ async def post_initial_turn_card(
     make_lifecycle: Callable[
         [UUID, Callable[[discord.Message], Awaitable[None]]], DiscordTurnLifecycle
     ],
+    hand: HandOver | None = None,
+    may_act: Callable[[], bool] = lambda: True,
+    on_card: Callable[[UUID], None] | None = None,
 ) -> tuple[TurnCardIntentRow, DiscordTurnLifecycle]:
     """Commit a durable intent before posting, then persist Discord's response ID.
 
@@ -90,6 +99,11 @@ async def post_initial_turn_card(
     successfully. Unprompted turns may defer their first visible post until the
     render loop; that post still commits its response ID before the render hook
     returns.
+
+    With `hand` (a writer's turn) the messages and the intent commit together or not at all:
+    `MessagesLost` when one of them is somebody else's, `NotStarted` when `may_act` turned no
+    before the commit. It is asked under the rows' locks and again after the write, as a stop
+    can begin in between. `on_card` gets the intent's id once the card's own id is recorded.
     """
     intent_started = time.perf_counter()
     async with sessionmaker() as session:
@@ -102,10 +116,36 @@ async def post_initial_turn_card(
             turn_token=uuid4(),
             owner_key=owner_key,
         )
-        await finish_messages(
-            session, tenant_id=tenant_id, message_ids=message_ids, intent_id=intent.id
-        )
+        if hand is not None:
+            assert owner_key is not None  # Only a claimed message has a hand-over.
+            lost = await decide_at_card(
+                session,
+                DISCORD_ROWS,
+                hand.keys,
+                me=owner_key,
+                intent_id=intent.id,
+                proceed=may_act,
+            )
+            # Both leave the block without a commit: no intent stays.
+            if not may_act():  # Asked first: then an undecided message is not somebody else's.
+                raise NotStarted(queued=False)
+            if lost:
+                hand.lost = frozenset(lost)
+                raise MessagesLost
+            hand.stage = "committing"
+        # Only a turn with an admitted message has rows, and then it has an owner key.
+        elif message_ids and owner_key is not None:
+            await finish_messages(
+                session,
+                tenant_id=tenant_id,
+                message_ids=message_ids,
+                owner_key=owner_key,
+                intent_id=intent.id,
+            )
         await session.commit()
+        if hand is not None:
+            hand.stage = "committed"
+            hand.settle()
     log.info(
         "turn.card_intent_committed",
         tenant_id=str(tenant_id),
@@ -124,6 +164,10 @@ async def post_initial_turn_card(
                     "Discord initial turn card intent no longer accepts its message ID"
                 )
             await session.commit()
+        if hand is not None:
+            hand.stage = "carded"
+        if on_card is not None:
+            on_card(intent.id)
 
     lifecycle = make_lifecycle(intent.id, record_posted_message)
     if post:

@@ -412,6 +412,24 @@ def _in_thread(post: WaitPost) -> bool:
     return post.addressee_account_id is None
 
 
+async def awaits_reply(sm: Sessions, reply: Reply) -> bool:
+    """Whether an open ask waits where `reply` was written. Decides nothing."""
+    if not reply.tenant_ids or (reply.thread_id is None and reply.reply_to is None):
+        return False
+    async with sm() as session:
+        return bool(await _open_posts(session, reply))
+
+
+async def _open_posts(session: AsyncSession, reply: Reply) -> list[tuple[WaitPost, Wait]]:
+    return await workflow_waits.list_open_posts_for(
+        session,
+        tenant_ids=reply.tenant_ids,
+        platform=reply.platform,
+        thread_id=reply.thread_id,
+        reply_to=reply.reply_to,
+    )
+
+
 async def claim_reply(
     sm: Sessions, settings: Settings, reply: Reply, *, now: datetime | None = None
 ) -> Claimed | None:
@@ -419,13 +437,7 @@ async def claim_reply(
     if not reply.tenant_ids or (reply.thread_id is None and reply.reply_to is None):
         return None
     async with sm() as session:
-        found = await workflow_waits.list_open_posts_for(
-            session,
-            tenant_ids=reply.tenant_ids,
-            platform=reply.platform,
-            thread_id=reply.thread_id,
-            reply_to=reply.reply_to,
-        )
+        found = await _open_posts(session, reply)
         if not found:
             return None
         if len(found) > 1:

@@ -1302,7 +1302,7 @@ async def test_no_card_crash_returns_the_linked_message_to_replay_atomically(
         owner_key=11,
     )
     await finish_messages(
-        db_session, tenant_id=tenant.id, message_ids=("200",), intent_id=intent.id
+        db_session, tenant_id=tenant.id, message_ids=("200",), owner_key=11, intent_id=intent.id
     )
     await db_session.commit()
     assert not await claim_message(
@@ -1347,7 +1347,7 @@ async def test_a_recorded_card_never_releases_its_input_for_another_turn(
         db_session, tenant_id=tenant.id, platform="discord", thread_id="200", turn_token=uuid4()
     )
     await finish_messages(
-        db_session, tenant_id=tenant.id, message_ids=("200",), intent_id=intent.id
+        db_session, tenant_id=tenant.id, message_ids=("200",), owner_key=11, intent_id=intent.id
     )
     await record_turn_card_message(db_session, id=intent.id, message_id="300")
     await db_session.commit()

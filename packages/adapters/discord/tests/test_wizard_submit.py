@@ -29,6 +29,7 @@ from daimon.core.stores.wizard_session import get_wizard_session, update_wizard_
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
 from daimon.core.wizard.state import build_custom_id
 from daimon.testing.factories import make_wizard_session
+from sqlalchemy import Engine, event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _REQUESTER_ID = "300000000000000001"
@@ -348,6 +349,34 @@ async def test_a_submit_during_drain_claims_nothing_and_leaves_the_form_tappable
         component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
     )
     assert "restarting" in message, "the refusal must say the bot is restarting"
+
+
+async def test_a_stop_that_begins_during_the_claim_leaves_the_form_tappable(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    row = await _seed(db_session_factory, current_step=1)
+    bot = _fake_bot(db_session_factory, [])
+    interaction = _interaction(user_id=_REQUESTER_ID, client=bot)
+
+    def stops(conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if statement.startswith("UPDATE wizard_session"):
+            bot.draining = True
+
+    item = await WizardSubmitButton.from_custom_id(interaction, MagicMock(), _submit_match(row.id))
+    assert await item.interaction_check(interaction) is True
+    event.listen(Engine, "before_cursor_execute", stops)
+    try:
+        await item.callback(interaction)
+    finally:
+        event.remove(Engine, "before_cursor_execute", stops)
+
+    async with db_session_factory() as session:
+        after = await get_wizard_session(session, short_id=row.id)
+    assert bot.draining, "the stop came while the claim was written"
+    assert after is not None and after.status == "open"
+    assert bot.spawned == []
+    interaction.edit_original_response.assert_not_awaited()
+    interaction.followup.send.assert_awaited_once()
 
 
 # --- authorization -------------------------------------------------------------

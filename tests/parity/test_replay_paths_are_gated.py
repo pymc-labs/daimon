@@ -34,6 +34,9 @@ _TRIGGERS = {"reclaim", "_replay"}
 # A function that triggers a replay and need not check, with why.
 _NEED_NOT_CHECK = {
     ("bot", "_archive_when_idle"): "hands back a mention that already passed the way-in gate",
+    ("bot", "_resumer"): "the same, where messages are recorded",
+    ("bot", "resume"): "the same, where messages are recorded",
+    ("bot", "admit_again"): "the same, where messages are recorded",
     ("bot", "dispatch"): "the way-in gate itself",
     ("app", "_recover"): "its replay entry points (_reclaim, catch-up) check",
 }

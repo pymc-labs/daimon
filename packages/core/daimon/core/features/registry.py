@@ -809,6 +809,25 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="teams.md#turn-on-private-and-shared-channel-messages-optional",
     ),
     FeatureSpec(
+        key="discord_message_lifecycle",
+        name="Message recovery",
+        category="capabilities",
+        effect="capability",
+        values=_ON_OFF,
+        default="off",
+        tiers=("deployment",),
+        binds="restart",
+        doc=(
+            "Daimon tries to send one short notice for a mention that a restart, a crash or a "
+            "failed reply left without an answer, asking the person to send it again. Off, and "
+            "being tried out. Whoever runs Daimon sets it; it applies after a restart. An older "
+            "release does not start while this is set, whatever its value."
+        ),
+        platforms=frozenset({"discord"}),
+        authority=_ADMIN,
+        page="operations.md#recover-discord-messages-after-a-restart",
+    ),
+    FeatureSpec(
         key="direct_messages",
         name="Direct messages",
         category="capabilities",

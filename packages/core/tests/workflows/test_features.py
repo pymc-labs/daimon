@@ -36,7 +36,7 @@ def test_workflow_features_defaults() -> None:
 def test_features_are_read_at_home_through_one_helper() -> None:
     """D2: workflows read features through `gate.home_features`; only the mention check
     (its own channel) and `_budget`'s workspace-level list view read them elsewhere."""
-    allowed = {("mentions.py", "claim_mention"), ("service.py", "_budget")}
+    allowed = {("mentions.py", "_heard"), ("service.py", "_budget")}
     root = Path(gate.__file__).parent
     found: list[tuple[str, str]] = []
     for path in sorted(root.glob("*.py")):

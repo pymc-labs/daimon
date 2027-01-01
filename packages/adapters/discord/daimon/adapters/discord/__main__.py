@@ -108,6 +108,8 @@ async def start_when_leased(
     try:
         await connect_gateway(bot, token)
     finally:
+        # First of all: after an error no signal came, and the cleanup that follows waits.
+        bot.stop_intake()
         # Here rather than in the drain task: bot.start returns once close()
         # is done, and the runtime then tears down the owner connection the
         # lease lives on. Released only after a clean close, so a successor
@@ -115,6 +117,16 @@ async def start_when_leased(
         # the successor must wait for this process to stop being alive.
         if lease is not None and bot.is_closed() and await _gateway_closed(bot):
             await lease.release()
+
+
+def stop_on_signal(bot: DaimonBot, stop: asyncio.Event, started: asyncio.Event) -> None:
+    """Nothing new begins after this step, whenever the drain's own task first runs."""
+    mark_shutting_down()
+    stop.set()
+    bot.stop_intake()
+    # Before the gateway connection there is nothing to drain.
+    if started.is_set():
+        asyncio.create_task(bot._drain_and_close())  # pyright: ignore[reportPrivateUsage]  # entrypoint owns the bot lifecycle
 
 
 async def _gateway_closed(bot: DaimonBot) -> bool:
@@ -178,16 +190,9 @@ async def main() -> None:
         loop = asyncio.get_running_loop()
         stop, started = asyncio.Event(), asyncio.Event()
 
-        def on_signal() -> None:
-            mark_shutting_down()
-            stop.set()
-            # Before the gateway connection there is nothing to drain.
-            if started.is_set():
-                asyncio.create_task(bot._drain_and_close())  # pyright: ignore[reportPrivateUsage]  # entrypoint owns the bot lifecycle
-
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, on_signal)
+                loop.add_signal_handler(sig, stop_on_signal, bot, stop, started)
         # OB-3 liveness responder on the loop asyncio.run() created (co-location is
         # the property that a hung loop fails the probe and Fly restarts us).
         health_server = await start_liveness_responder(settings.discord.health_port)
@@ -212,6 +217,9 @@ async def main() -> None:
             owner_drain.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await owner_drain
+            # An error can end the gateway without closing the client, and the runtime closes
+            # the database next.
+            await bot.close_record()
             health_server.close()
             await health_server.wait_closed()
             if confirm_click_server is not None:

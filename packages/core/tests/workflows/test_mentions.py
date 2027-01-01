@@ -81,6 +81,11 @@ async def test_a_mention_starts_one_run_as_its_author_and_a_redelivery_starts_no
 ) -> None:
     sm, tenant_id, _ = await _setup(db_session)
     mention = _mention(tenant_id)
+    people = select(func.count()).select_from(PlatformPrincipal)
+    for author in ("u1", "never seen before"):  # asked while nobody may be written down
+        said = _mention(tenant_id, author=author)
+        assert await mentions.listens_for(sm, _on(), said, NOW), author
+    assert await _counts(db_session) == (0, 0) and await db_session.scalar(people) == 1
     claimed = await mentions.claim_mention(sm, _on(), mention, NO_LINKS, NOW)
     assert claimed is not None and claimed.card is not None, claimed
     assert "Run 1" in claimed.card.headline, claimed.card
@@ -125,6 +130,8 @@ async def test_a_mention_that_starts_nothing_stays_chat(
     settings = (
         _on({"workflows": "on", "workflow_mentions": "off"}) if case == "mentions_off" else _on()
     )
+    # It does not ask who may run the workflow: that is the claim's to find out.
+    assert await mentions.listens_for(sm, settings, mention, NOW) is (case == "stranger")
     assert await mentions.claim_mention(sm, settings, mention, NO_LINKS, NOW) is None
     assert await _counts(db_session) == (0, 0), "nothing is recorded"
     if case == "mentions_off":
