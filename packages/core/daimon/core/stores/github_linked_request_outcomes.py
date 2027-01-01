@@ -16,10 +16,11 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_access_requests import AccessRequest, ready_and_continue
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_person_identity import GitHubIdentity
+from daimon.core.stores.task_continuations import get_continuation
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-LinkedOutcome = Literal["resumed", "checking", "no_access", "ask_again", "gone"]
+LinkedOutcome = Literal["resumed", "checking", "no_access", "ask_again", "handed_out", "gone"]
 
 
 async def commit_linked_request(
@@ -82,4 +83,7 @@ async def commit_linked_request(
         resumed = await ready_and_continue(
             session, tenant_id=tenant_id, request_id=row.id, now=current
         )
-        return "resumed" if resumed else "gone"
+        if not resumed:
+            return "gone"
+        queued = await get_continuation(session, idempotency_key=row.id)
+        return "handed_out" if queued is None else "resumed"

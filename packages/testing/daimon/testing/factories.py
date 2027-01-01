@@ -28,6 +28,7 @@ from daimon.core._models import (
     AgentMemoryStore,
     AgentSkillFollow,
     CliPrincipal,
+    GitHubAccessRequest,
     GitHubAccountAccess,
     GitHubAppInstallation,
     GitHubRemovalNotice,
@@ -93,7 +94,9 @@ from daimon.core.stores.domain import (
     WebPersonRow,
     WizardSessionRow,
 )
+from daimon.core.stores.github_access_requests import grant_wake_key
 from daimon.core.stores.security_audit import SecurityAuditRow
+from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenant_ledger import insert_entry
 from daimon.core.stores.web_people import upsert_member
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
@@ -101,6 +104,38 @@ from daimon.core.wizard.state import new_short_id
 from mux.contracts.config import BackendConfig
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def approve_github_request_before_release(
+    session: AsyncSession,
+    *,
+    request_id: uuid.UUID,
+    approver_id: uuid.UUID,
+    queued_at: datetime | None = None,
+) -> None:
+    """What an approval left before requests closed at approval: the request stays open with its
+    approver, and its work is queued under `grant_wake_key`. None with no `queued_at`."""
+    request = await session.get_one(GitHubAccessRequest, request_id)
+    request.approved_by_account_id = approver_id
+    if queued_at is None:
+        return
+    await record_continuation(
+        session,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        parent_channel_id=request.parent_channel_id,
+        thread_id=request.thread_id,
+        requester_account_id=request.requester_account_id,
+        requester_external_user_id=request.requester_platform_user_id,
+        target_ma_agent_id=request.ma_agent_id,
+        target_name=request.agent_name,
+        reason="github_access_ready",
+        attended=True,
+        idempotency_key=grant_wake_key(request_id),
+        requested_work=request.requested_work,
+        available_at=queued_at,
+        counts_from=queued_at,
+    )
 
 
 async def clear_task_continuations(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:

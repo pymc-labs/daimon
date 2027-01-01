@@ -344,17 +344,14 @@ async def test_a_request_that_expires_before_the_decision_is_not_approved(
     assert await made.left() == UNTOUCHED
 
 
-@pytest.mark.parametrize(
-    ("mode", "status"), [("on", "ready"), ("off_linked", "ready"), ("off_unlinked", "open")]
-)
+@pytest.mark.parametrize("mode", ["on", "off_linked", "off_unlinked"])
 async def test_an_approval_holds_when_the_request_expires_after_the_decision(
     committing_sessionmaker: Sessions,
     db_committing_engine: AsyncEngine,
     clock: Clock,
     mode: str,
-    status: str,
 ) -> None:
-    """An asker with no sign-in keeps an open request: its one wake shows them the sign-in card."""
+    """The approval closes the request and queues its work, whether or not its asker signed in."""
     made = await scene(committing_sessionmaker, clock, mode=mode)
     approved = await after_wait(
         committing_sessionmaker,
@@ -367,7 +364,7 @@ async def test_an_approval_holds_when_the_request_expires_after_the_decision(
         expect="pg_advisory_xact_lock",
     )
     assert approved is True
-    assert await made.left() == {**APPROVED, "status": status}
+    assert await made.left() == APPROVED
 
 
 async def test_a_request_that_expires_before_the_decision_does_not_wait_for_github(

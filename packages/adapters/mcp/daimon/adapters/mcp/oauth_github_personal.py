@@ -604,7 +604,9 @@ def build_personal_link_routes(
                 if delivery is None or delivery.message_id is None:
                     return
                 card, needs_link = _linked_request_card(
-                    waiting, login=login, resumed=outcomes[waiting.id] == "resumed"
+                    waiting,
+                    login=login,
+                    resumed=outcomes[waiting.id] in ("resumed", "handed_out"),
                 )
                 link_url: str | None = None
                 if needs_link:

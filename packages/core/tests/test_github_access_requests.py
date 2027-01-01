@@ -61,6 +61,7 @@ from daimon.core.stores.github_request_actions import (
 )
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import (
+    approve_github_request_before_release,
     make_account,
     make_github_account_access,
     make_github_repo_facts,
@@ -835,27 +836,23 @@ async def test_confirmed_connection_applies_one_admin_decision(
         )
         assert {grant.repo_id for grant in grants} == {700, 701}
         assert all(grant.baseline_access == "write" for grant in grants)
-        assert await get_continuation(db_session, idempotency_key=request.id) is None
-        grant_wake = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
-        assert grant_wake is not None and grant_wake.reason == "github_access_ready"
+        wake = await get_continuation(db_session, idempotency_key=request.id)
+        assert wake is not None
+        assert (wake.reason, wake.status) == ("github_access_ready", "pending")
+        assert (
+            await get_continuation(db_session, idempotency_key=grant_wake_key(request.id)) is None
+        )
+        saved = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
+        assert saved is not None
+        assert (saved.status, saved.approved_by_account_id) == ("ready", admin_id)
         assert (
             await list_waiting(
                 db_session, tenant_id=tenant_id, visible_agent_ids=frozenset({agent_id})
             )
             == []
         )
-        assert [
-            row.id
-            for row in await list_asker_requests(
-                db_session, tenant_id=tenant_id, account_id=asker_id
-            )
-        ] == [request.id]
-        assert await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
-        wake = await get_continuation(db_session, idempotency_key=request.id)
-        assert wake is not None and wake.reason == "github_access_ready"
-        grant_wake = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
-        assert grant_wake is not None
-        assert (wake.status, grant_wake.status) == ("pending", "cancelled"), "the work runs once"
+        assert await list_asker_requests(db_session, tenant_id=tenant_id, account_id=asker_id) == []
+        assert not await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
 
 
 @pytest.mark.asyncio
@@ -1117,14 +1114,9 @@ async def test_approval_tail_wakes_by_switch_mode(
         db_session, tenant_id=tenant_id, request_id=request.id, account_id=admin_id
     )
     decided = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
-    assert decided is not None and decided.status == ("ready" if mode == "on" else "open")
-    assert (await get_continuation(db_session, idempotency_key=request.id) is not None) is (
-        mode == "on"
-    )
-    assert (
-        await get_continuation(db_session, idempotency_key=uuid.uuid5(request.id, "agent-grant"))
-        is not None
-    ) is (mode != "on")
+    assert decided is not None and decided.status == "ready"
+    assert await get_continuation(db_session, idempotency_key=request.id) is not None
+    assert await get_continuation(db_session, idempotency_key=grant_wake_key(request.id)) is None
 
 
 @pytest.mark.asyncio
@@ -1172,12 +1164,9 @@ async def test_an_archived_workspace_gets_no_expiry_notice_until_it_is_back(
     assert {row.tenant_id for row in back} == {archived_id}
 
 
-@pytest.mark.parametrize(
-    ("before", "ended"),
-    [("none", "cancelled"), ("read", "expired"), ("hidden", "replaced")],
-)
+@pytest.mark.parametrize("before", ["none", "read", "hidden"])
 async def test_a_direct_message_goes_on_once_its_agent_may_write(
-    db_session: AsyncSession, before: str, ended: str
+    db_session: AsyncSession, before: str
 ) -> None:
     """An admin adds the repo in the server, or gives more of one the agent already had."""
     tenant = await make_tenant(db_session)
@@ -1208,35 +1197,54 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
     if before == "hidden":
         await db_session.execute(update(AgentGitHubGrant).values(app_visible=False))
 
-    async def ask(repo_name: str) -> AccessRequest:
-        return await request_access(
-            db_session,
-            tenant_id=tenant.id,
-            requester_account_id=asker.id,
-            requester_platform_user_id="person",
-            platform="discord",
-            parent_channel_id="channel",
-            thread_id="dm:1b4e",
-            agent_id=agent_id,
-            ma_agent_id="ag_helper",
-            agent_name="Helper",
-            repo_name=repo_name,
-            requested_work="Fix the footer",
-            is_admin=False,
-            required_ability="write",
-        )
-
-    request = await ask("example/repo")
+    request = await request_access(
+        db_session,
+        tenant_id=tenant.id,
+        requester_account_id=asker.id,
+        requester_platform_user_id="person",
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="dm:1b4e",
+        agent_id=agent_id,
+        ma_agent_id="ag_helper",
+        agent_name="Helper",
+        repo_name="example/repo",
+        requested_work="Fix the footer",
+        is_admin=False,
+        required_ability="write",
+    )
     assert await go_on_with_granted_dms(db_session, tenant_id=tenant.id) == 0, "nobody gave it yet"
     await grant("write")
     assert await go_on_with_granted_dms(db_session, tenant_id=tenant.id) == 1
 
-    async def queued() -> str:
-        work = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
-        assert work is not None
-        return work.status
+    work = await get_continuation(db_session, idempotency_key=request.id)
+    assert work is not None and work.status == "pending", "whether or not GitHub is linked"
+    saved = await get_request(db_session, tenant_id=tenant.id, request_id=request.id)
+    assert saved is not None
+    assert (saved.status, saved.approved_by_account_id) == ("ready", admin.id)
 
-    assert await queued() == "pending", "the asker still has to link GitHub"
+
+@pytest.mark.parametrize("ended", ["cancelled", "expired", "replaced", "ready"])
+async def test_a_request_approved_before_the_release_takes_its_queued_work_along(
+    db_session: AsyncSession, ended: str
+) -> None:
+    tenant = await make_tenant(db_session)
+    asker, admin = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+
+    async def ask(repo_name: str) -> AccessRequest:
+        return await request_access(
+            db_session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="channel", thread_id="dm:1b4e", agent_id=tenant.id,
+            ma_agent_id="ag_helper", agent_name="Helper", repo_name=repo_name,
+            requested_work="Fix the footer", is_admin=False, required_ability="write",
+        )  # fmt: skip
+
+    request = await ask("example/repo")
+    queued_at = datetime(2026, 12, 30, 9, 0, tzinfo=UTC)
+    await approve_github_request_before_release(
+        db_session, request_id=request.id, approver_id=admin.id, queued_at=queued_at
+    )
     if ended == "replaced":
         await ask("example/other")
     elif ended == "expired":
@@ -1244,11 +1252,18 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
         assert not await ready_and_continue(
             db_session, tenant_id=tenant.id, request_id=request.id, now=late
         )
+    elif ended == "ready":
+        assert await ready_and_continue(db_session, tenant_id=tenant.id, request_id=request.id)
     else:
         assert await cancel_request(
             db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
         )
-    assert await queued() == "cancelled", "a request that ended does no work"
+    earlier = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
+    assert earlier is not None and earlier.status == "cancelled"
+    own = await get_continuation(db_session, idempotency_key=request.id)
+    assert (own and (own.status, own.created_at)) == (
+        ("pending", queued_at) if ended == "ready" else None
+    )
 
 
 @pytest.mark.parametrize("own_level", ["write", "read"])

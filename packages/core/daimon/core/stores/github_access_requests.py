@@ -24,7 +24,11 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.github_lock_order import acquire_github_locks
-from daimon.core.stores.task_continuations import cancel_wake_row, record_continuation
+from daimon.core.stores.task_continuations import (
+    cancel_wake_row,
+    get_continuation,
+    record_continuation,
+)
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, or_, select, text
@@ -448,14 +452,14 @@ async def list_waiting(
 
 
 def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
-    """The work queued while a request stays open: its agent has the repo, and the asker still
-    has to link GitHub."""
+    """The work an approval queued before requests closed at approval, while the asker had not
+    linked GitHub. None is queued now; such a request stays open up to its deadline."""
     return uuid.uuid5(request_id, "agent-grant")
 
 
-async def _withdraw_grant_wake(session: AsyncSession, row: GitHubAccessRequest) -> None:
+async def _withdraw_grant_wake(session: AsyncSession, row: GitHubAccessRequest) -> bool:
     """Take back the work queued for a request that ends, unless its turn has started."""
-    await cancel_wake_row(
+    return await cancel_wake_row(
         session,
         tenant_id=row.tenant_id,
         idempotency_key=grant_wake_key(row.id),
@@ -605,9 +609,10 @@ async def ready_and_continue(
 ) -> bool:
     """Close one pending request and enqueue its remaining work atomically.
 
-    The work an admin's approval queued is withdrawn when it has not started, so the same
-    work is not done twice. A turn that started while the asker still had to link GitHub
-    could only show them where: the work is still to do.
+    Work is handed out once. An open request with an approver, or with a `grant_wake_key` entry,
+    is from before requests closed at approval, and that entry carried its work. One that has
+    not started is replaced, counting from when it was queued, so a message the asker wrote
+    since still supersedes it. After one that started, nothing more is queued.
     """
     current = now or datetime.now(UTC)
     locked = await acquire_github_locks(
@@ -618,14 +623,17 @@ async def ready_and_continue(
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False
-    await _withdraw_grant_wake(session, row)
+    earlier = await get_continuation(session, idempotency_key=grant_wake_key(row.id))
+    withdrawn = await _withdraw_grant_wake(session, row)
+    approved = row.status == "open" and row.approved_by_account_id is not None
+    handed_out = not withdrawn and (earlier is not None or approved)
     if row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
         return False
     row.status = "ready"
     row.updated_at = current
-    if row.requested_work:
+    if row.requested_work and not handed_out:
         await record_continuation(
             session,
             tenant_id=row.tenant_id,
@@ -641,6 +649,7 @@ async def ready_and_continue(
             idempotency_key=row.id,
             requested_work=row.requested_work,
             available_at=current,
+            counts_from=earlier.created_at if earlier is not None else None,
         )
     return True
 

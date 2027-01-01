@@ -26,7 +26,6 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_request,
-    grant_wake_key,
     request_access,
 )
 from daimon.core.stores.github_lock_order import acquire_github_locks
@@ -133,10 +132,9 @@ async def test_a_repo_an_admin_added_lets_a_direct_message_go_on(
 
     async def goes_on_now() -> bool:
         await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
-        # The asker has not linked GitHub: the agent goes on to show them the link.
-        key = grant_wake_key(request.id)
+        # The asker has not linked GitHub, which the approved work does not wait for.
         async with committing_sessionmaker() as session:
-            return await get_continuation(session, idempotency_key=key) is not None
+            return await get_continuation(session, idempotency_key=request.id) is not None
 
     await set_provision_status(committing_sessionmaker, tenant_id=tenant.id, archive=True)
     assert not await goes_on_now(), "nothing goes on in an archived workspace"
@@ -289,7 +287,7 @@ async def _check_after_the_pass(
     sessions: async_sessionmaker[AsyncSession], request: AccessRequest, admin_id: uuid.UUID,
     *, mode: str, goes_on: bool,
 ) -> None:  # fmt: skip
-    """These askers have not signed in: only with personal access On does the request end here."""
+    """These askers have not signed in, and the request ends here all the same."""
     async with sessions() as session:
         saved = await get_request(session, tenant_id=request.tenant_id, request_id=request.id)
         final = await get_continuation(session, idempotency_key=request.id)
@@ -298,14 +296,11 @@ async def _check_after_the_pass(
         )
     assert saved is not None
     assert saved.approved_by_account_id == (admin_id if goes_on else None)
-    assert saved.status == ("ready" if goes_on and mode == "on" else "open")
-    work = ("Continue task", "pending")
+    assert saved.status == ("ready" if goes_on else "open")
     assert (final and (final.requested_work, final.status)) == (
-        work if goes_on and mode == "on" else None
+        ("Continue task", "pending") if goes_on else None
     )
-    assert (wake and (wake.requested_work, wake.status)) == (
-        work if goes_on and mode != "on" else None
-    )
+    assert wake is None, "one entry for one request"
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])
@@ -626,11 +621,9 @@ async def test_dm_wake_uses_the_mode_committed_during_its_lock_wait(
             assert await running == 1
         async with committing_sessionmaker() as session:
             saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
-            on_wake = await get_continuation(session, idempotency_key=request.id)
-            off_wake = await get_continuation(session, idempotency_key=grant_wake_key(request.id))
-        assert saved is not None and saved.status == ("ready" if mode_after == "on" else "open")
-        assert (on_wake is not None) == (mode_after == "on")
-        assert (off_wake is not None) == (mode_after == "off")
+            work = await get_continuation(session, idempotency_key=request.id)
+        assert saved is not None and saved.status == "ready"
+        assert work is not None and work.status == "pending"
     finally:
         if running is not None and not running.done():
             running.cancel()
