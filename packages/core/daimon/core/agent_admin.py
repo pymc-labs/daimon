@@ -197,6 +197,7 @@ async def copy(
         async with agent_creation(
             deps.client,
             deps.session_factory,
+            subject=actor.subject,
             tenant_id=actor.tenant_id,
             name=spec.name,
             scope=actor.scope(),

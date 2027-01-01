@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib
 import inspect
 import pkgutil
@@ -14,12 +15,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, Self
+from unittest.mock import AsyncMock, MagicMock, call
 
 import discord
 import httpx
 import pytest
+import structlog.testing
 from cryptography.fernet import Fernet
 from daimon.adapters.discord import agent_setup
 from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView
@@ -52,10 +54,11 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.testing.builders import provision_workspace
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_spaces import save_unreadable_policy
 from daimon.testing.shared_helpers import role_and_invitations
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -80,6 +83,11 @@ MOVED_ON = "This panel has moved on. Use the controls currently shown."
 #: What the stored roles and the Daimon-admin grants are read with.
 MEMBERSHIP, GRANT = "SELECT workspace_members.role_ids", "SELECT daimon_admins.subject_id"
 UNREAD = "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
+CREATE_REFUSED = "Only the team here can create an agent. Ask someone on the team."
+CREATED = (
+    "**scout** was created. Not answering in any channel yet. An admin can make it answer in "
+    "this channel; it will then appear in setup here."
+)
 ROOM_PANEL = ["## Agents in #acme-room", "**room-agent**", "-# answers here"]
 
 
@@ -124,22 +132,18 @@ class _Server:
         self.provider_reads: list[str] = []
         self.reads_when_answered = -1
         self.provider_refuses = False
-        router = MARouter()
-        agents = [
-            ma_agent(id=f"ag_{name}", name=name, tenant_id=tenant_id)
-            for name in ("room-agent", "space-agent", *more_agents)
-        ]
-        router.add_agent_list(*agents)
-        for agent in agents:
-            router.add_agent(agent)
-        router.add("GET", r"/v1/skills", lambda _r, _m: list_response([]))
+        self.agents = FakeMAState()
+        for name in ("room-agent", "space-agent", *more_agents):
+            agent = ma_agent(id=f"ag_{name}", name=name, tenant_id=tenant_id)
+            self.agents.agents[agent.id] = agent.model_dump(mode="json")
+        provider = make_fake_ma_handler(self.agents)
 
         def handle(request: httpx.Request) -> httpx.Response:
             self.provider_reads.append(f"{request.method} {request.url.path}")
             if self.provider_refuses:
                 error = {"type": "invalid_request_error", "message": "no"}
                 return httpx.Response(400, json={"type": "error", "error": error})
-            return router.dispatch(request)
+            return provider(request)
 
         self.runtime = _runtime(
             sessionmaker=sessions,
@@ -180,6 +184,7 @@ class _Server:
         interaction.guild_id = GUILD_ID
         interaction.data = {"values": []}
         interaction.response.send_modal = AsyncMock()
+        interaction.delete_original_response = AsyncMock()
         room = _mock(discord.TextChannel, ROOM_ID)
         room.category_id, room.overwrites = None, {}
         room.name = "acme-room"
@@ -220,12 +225,37 @@ class _Server:
     ) -> MagicMock:
         """One press as discord.py dispatches it: the checks, then the callback."""
         interaction = self.click(user, answered=answered)
+        interaction.data["custom_id"] = item.custom_id
         await view._scheduled_task(item, interaction)  # pyright: ignore[reportPrivateUsage]
         return interaction
+
+    def made(self) -> list[str]:
+        """The agents the provider holds that were not there before."""
+        return [str(a["name"]) for key, a in self.agents.agents.items() if key[:3] != "ag_"]
 
     async def principals(self) -> int:
         async with self.sessions() as session:
             return await session.scalar(text("SELECT count(*) FROM platform_principals")) or 0
+
+    async def own_the_rooms_agent(self) -> uuid.UUID:
+        """Make the person `room-agent`'s owner; returns their account."""
+        async with self.sessions.begin() as session:
+            principal = await get_or_create_platform_principal(
+                session, tenant_id=self.tenant_id, platform="discord", external_id=str(USER_ID)
+            )
+            await set_owner(
+                session,
+                tenant_id=self.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=self.tenant_id, ma_agent_id="ag_room-agent"),
+                owner_account_id=principal.account_id,
+                source="admin_assigned",
+            )
+        return principal.account_id
+
+    async def keys(self) -> int:
+        """How many coding keys there are."""
+        async with self.sessions() as session:
+            return await session.scalar(text("SELECT count(*) FROM mcp_tokens")) or 0
 
     async def store_role(self, role: int) -> None:
         """What the stored member list says the person holds."""
@@ -260,11 +290,11 @@ class _Server:
             event.remove(connection, "after_cursor_execute", seen)
 
     @contextmanager
-    def failing(self, marker: str) -> Iterator[None]:
-        """The database refuses each statement that holds `marker`."""
+    def failing(self, marker: str, asked_for: str = "") -> Iterator[None]:
+        """The database refuses each statement that holds `marker` and asks for `asked_for`."""
 
         def refuse(*call: Any) -> None:
-            if marker in call[2]:
+            if marker in call[2] and asked_for in str(call[3]):
                 raise OperationalError(call[2], None, Exception("connection lost"))
 
         connection = self.sessions.kw["bind"].sync_connection
@@ -381,7 +411,7 @@ def _github_app_settings() -> Settings:
         {
             "database": {"url": "postgresql+asyncpg://test:test@localhost/daimon_test"},
             "anthropic": {"api_key": "test"},
-            "mcp": {"public_url": "https://mcp.test/mcp"},
+            "mcp": {"public_url": "https://mcp.test/mcp", "jwt_secret": "s" * 32},
             "crypto": {"keys": [Fernet.generate_key().decode()]},
             "github_app": {
                 "app_id": "1",
@@ -555,6 +585,40 @@ async def test_staff_and_admins_open_the_rooms_agent_and_set_it_up(server: Build
     assert granted.state.answering is not None and granted.state.answering.name == "room-agent"
 
 
+@pytest.mark.parametrize(
+    ("role", "admin", "answer"),
+    [
+        (TEAM_ROLE, None, CREATED),
+        (GUEST_ROLE, "server", CREATED),
+        (GUEST_ROLE, "daimon", "## scout"),
+        (GUEST_ROLE, None, CREATE_REFUSED),
+        (NO_ROLE, None, CREATE_REFUSED),
+        (None, None, NOT_KNOWN),
+    ],
+    ids=["staff", "server-admin", "daimon-admin", "guest", "no-role", "not-known"],
+)
+async def test_core_decides_who_creates_an_agent_even_past_the_door(
+    server: Build, role: int | None, admin: str | None, answer: str
+) -> None:
+    """The form's own handler with no door before it is what a control that forgot it would be."""
+    here = await server()
+    if admin == "daimon":
+        await here.make_daimon_admin()
+    opened = await here.open(_member(TEAM_ROLE))
+    form = await _new_agent_form(here, opened, _member(TEAM_ROLE))
+    sent = here.click(_member(role, server_admin=admin == "server"))
+
+    with structlog.testing.capture_logs() as logs:
+        await form.on_submit(sent)
+
+    assert here.made() == ([] if answer in (CREATE_REFUSED, NOT_KNOWN) else ["scout"])
+    if admin == "daimon":  # their panel lists every agent, so it shows them the new one
+        assert _told(sent) == [] and _text(_shown(sent)).splitlines()[0] == answer
+    else:
+        assert _told(sent) == [answer], "the sentence alone: an expected refusal has no Ref"
+    assert {log["log_level"] for log in logs} <= {"debug", "info"}, logs
+
+
 async def test_back_from_github_gives_a_daimon_admin_the_panel_the_command_gives(
     server: Build,
 ) -> None:
@@ -654,17 +718,65 @@ async def test_an_open_panel_is_drawn_again_when_the_persons_authority_has_chang
     )
 
 
+async def _new_agent_form(here: _Server, panel: RosterView, user: MagicMock) -> Any:
+    """The form as the panel's own button opens it, filled in and not sent."""
+    opened = await here.press(panel, _button(panel, "➕ New agent"), user)
+    form = opened.response.send_modal.await_args.args[0]
+    form.name_label.component._value = "scout"
+    model = form.model_label.component
+    model._values = [model.options[0].value]
+    return form
+
+
+@pytest.mark.parametrize("waits_for", ["the-read-of-who-pressed", "discord-taking-it-away"])
+async def test_a_form_sent_once_done_is_pressed_makes_nothing(
+    server: Build, waits_for: str
+) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    form = await _new_agent_form(here, panel, staff)
+    button = _button(panel, "Done")
+    done, sent = here.click(staff), here.click(staff)
+    done.data["custom_id"] = button.custom_id
+    waiting, over = asyncio.Event(), asyncio.Event()
+
+    async def wait() -> None:
+        waiting.set()
+        await over.wait()
+
+    class HeldSession(AsyncSession):
+        async def __aenter__(self) -> Self:
+            await wait()
+            return await super().__aenter__()
+
+    if waits_for == "the-read-of-who-pressed":
+        held = async_sessionmaker(class_=HeldSession, **here.sessions.kw)
+        done.client.runtime = replace(here.runtime, sessionmaker=held)
+    else:
+        done.delete_original_response.side_effect = wait
+    closing = asyncio.create_task(panel._scheduled_task(button, done))
+    async with hang_limit("Done to end the open form"):
+        await waiting.wait()
+        done.delete_original_response.assert_has_awaits(
+            [] if waits_for == "the-read-of-who-pressed" else [call()]
+        )
+        await form._scheduled_task(sent, [], {})
+        over.set()
+        await closing
+
+    assert _told(sent) == [MOVED_ON] and form.is_finished()
+    assert here.made() == []
+    assert _told(done) == [] and done.delete_original_response.await_count == 1
+
+
 @pytest.mark.parametrize("roster", ["not-yet-drawn-again", "drawn-again-by-another-press"])
 async def test_a_form_sent_after_a_demotion_makes_nothing(server: Build, roster: str) -> None:
     here = await server()
     staff = _member(TEAM_ROLE)
     await here.make_daimon_admin()
     panel = await here.open(staff)
-    opened = await here.press(panel, _button(panel, "➕ New agent"), staff)
-    form = opened.response.send_modal.await_args.args[0]
-    form.name_label.component._value = "scout"
-    model = form.model_label.component
-    model._values = [model.options[0].value]
+    form = await _new_agent_form(here, panel, staff)
     assert form.timeout == 600, "as long as the panel"
     await here.make_daimon_admin(revoke=True)
     if roster == "drawn-again-by-another-press":
@@ -834,6 +946,39 @@ async def test_github_on_an_open_panel_says_so_when_the_agents_cannot_be_read(
     assert "room-agent: no repos yet" in _text(github)
 
 
+async def test_github_on_an_open_panel_answers_before_it_reads_and_says_when_it_cannot(
+    server: Build,
+) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+
+    with here.failing("FROM feature_values", "github_user_access"):  # only the button reads it
+        pressed = await here.press(panel, _button(panel, "🐙 GitHub"), staff)
+
+    pressed.response.defer.assert_awaited_once()
+    [told] = _told(pressed)
+    assert told.startswith(UNREAD)
+
+
+async def test_an_outside_person_gets_no_coding_key_for_an_agent_that_is_not_theirs(
+    server: Build,
+) -> None:
+    """Past the door, by the key's own rule. Passes on the base too: this must not change."""
+    here = await server()
+    here.runtime = replace(here.runtime, settings=_github_app_settings())
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    details = _shown(await here.press(panel, _button(panel, "🔍 Details"), staff))
+
+    refused = here.click(_member(GUEST_ROLE))
+    await details._on_coding_tools(refused)
+
+    [told] = _told(refused)
+    assert told.startswith("Only an admin or this agent's owner can make a coding key.")
+    assert await here.keys() == 0
+
+
 async def test_back_keeps_the_page_and_says_so_when_the_agents_cannot_be_read(
     server: Build,
 ) -> None:
@@ -865,22 +1010,12 @@ async def test_github_connect_without_an_agent_connects_the_rooms_agent(
     """The person owns the room's agent. Passes on the base too: this must not change."""
     here = await server()
     here.runtime = replace(here.runtime, settings=_github_app_settings())
-    async with here.sessions.begin() as session:
-        principal = await get_or_create_platform_principal(
-            session, tenant_id=here.tenant_id, platform="discord", external_id=str(USER_ID)
-        )
-        await set_owner(
-            session,
-            tenant_id=here.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=here.tenant_id, ma_agent_id="ag_room-agent"),
-            owner_account_id=principal.account_id,
-            source="admin_assigned",
-        )
+    account_id = await here.own_the_rooms_agent()
 
     sent = await here.run(GitHubCog, "connect", _member(role, server_admin=server_admin))
 
     assert [told.splitlines()[0] for told in _told(sent)] == ["### Connect GitHub"]
-    _role, invitations = await role_and_invitations(here.sessions, principal.account_id)
+    _role, invitations = await role_and_invitations(here.sessions, account_id)
     assert [row["agent_ma_id"] for row in invitations] == ["ag_room-agent"]
 
 

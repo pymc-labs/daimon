@@ -25,7 +25,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import reachability
-from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+from daimon.adapters.mcp.tools._authz_facts import creation_refused, creator_subject, mcp_subject
 from daimon.adapters.mcp.tools._channel_policy import require_agent_creatable, turn_origin_place
 from daimon.adapters.mcp.tools._ctx import (
     _auth,  # pyright: ignore[reportPrivateUsage]
@@ -63,6 +63,7 @@ from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import (
     AgentArchiveChanged,
+    AgentCreationRefused,
     AgentDiscardFailedError,
     agent_creation,
     archive_agent_and_cleanup,
@@ -951,13 +952,15 @@ async def _create_agent_impl(
     try:
         ma_agent_id = await agent_editing.create_agent(
             _edit_deps(runtime),
-            actor=_edit_actor(auth),
+            actor=replace(_edit_actor(auth), subject=await creator_subject(runtime, auth)),
             spec=spec,
             owner=owner,
             start=start,
         )
     except agent_editing.AgentNameTakenError as exc:
         raise ToolError(_name_taken(auth, spec.name)) from exc
+    except AgentCreationRefused as exc:
+        raise creation_refused(exc) from exc
     except agent_editing.AgentDiscardFailedError as exc:
         raise ToolError(str(exc)) from exc
     except agent_editing.AgentEditError as exc:
@@ -1402,6 +1405,7 @@ async def _fork_agent_impl(
         async with agent_creation(
             runtime.client,
             runtime.session_factory,
+            subject=await creator_subject(runtime, auth),
             tenant_id=auth.tenant_id,
             name=new_name,
             scope=_edit_actor(auth).scope(),
@@ -1481,6 +1485,8 @@ async def _fork_agent_impl(
                 )
             except DaimonError as exc:
                 raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
+    except AgentCreationRefused as exc:
+        raise creation_refused(exc) from exc
     except AgentDiscardFailedError as exc:
         raise ToolError(str(exc)) from exc
     agent_fork.queue_agent_face(

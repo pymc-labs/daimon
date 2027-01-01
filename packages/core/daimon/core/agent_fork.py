@@ -291,6 +291,7 @@ async def copy_agent(
         agent_lifecycle.agent_creation(
             anthropic,
             sessionmaker,
+            subject=subject,
             tenant_id=tenant_id,
             name=new_name,
             scope=resource_scope(tenant_id=str(tenant_id)),

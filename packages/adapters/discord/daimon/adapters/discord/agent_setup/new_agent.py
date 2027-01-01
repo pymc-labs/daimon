@@ -17,12 +17,14 @@ import uuid
 import anthropic
 import structlog
 from daimon.adapters.discord.agent_setup.details_view import DetailsView
+from daimon.adapters.discord.agent_setup.door import setup_subject
 from daimon.adapters.discord.agent_setup.hydrate import load_details_for, panel_viewer
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.tenant import resolve_tenant_for_panel
 from daimon.adapters.discord.agent_setup.write import create_blank_agent, validate_model_id
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.errors import generate_request_id, render_error
+from daimon.core.agent_lifecycle import AgentCreationRefused
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.errors import DaimonError, UserFacingError
@@ -132,6 +134,7 @@ class NewAgentModal(SetupModal, title="New agent"):
             tenant_id = await resolve_tenant_for_panel(self.runtime, interaction)
             created = await create_blank_agent(
                 self.runtime,
+                subject=await setup_subject(interaction),
                 tenant_id=tenant_id,
                 name=new_name,
                 system=system_value,
@@ -211,6 +214,9 @@ class NewAgentModal(SetupModal, title="New agent"):
                 ).bind_render_interaction(interaction, panel=self.state),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+        except AgentCreationRefused as refused:
+            log.info("agent_setup.new.refused")
+            await interaction.followup.send(view=notice_card(str(refused)), ephemeral=True)
         except (DaimonError, anthropic.APIError) as err:
             rid = generate_request_id()
             log.exception(

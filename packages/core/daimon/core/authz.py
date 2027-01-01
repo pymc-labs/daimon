@@ -1145,6 +1145,7 @@ def build_subject(
     client: bool = False,
     origin_channel_ids: Collection[str] = (),
     operator: bool = False,
+    membership_lookup_failed: bool = False,
 ) -> Subject:
     """Who is acting. The one place a caller's identity becomes a `Subject`.
 
@@ -1161,6 +1162,7 @@ def build_subject(
         membership_fresh=membership_fresh and verified_membership is True and not client,
         origin_channel_ids=frozenset(origin_channel_ids),
         operator=operator,
+        membership_lookup_failed=membership_lookup_failed,
     )
 
 

@@ -9,6 +9,7 @@ import structlog
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import create_user_agent
+from daimon.core.authz import Subject
 from daimon.core.defaults.report import ResourceOutcome
 from daimon.core.errors import SpecError
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
@@ -42,6 +43,7 @@ async def load_agent_inline_pat(runtime: DiscordRuntime, *, agent_id: uuid.UUID)
 async def create_blank_agent(
     runtime: DiscordRuntime,
     *,
+    subject: Subject,
     tenant_id: uuid.UUID,
     name: str,
     system: str | None,
@@ -69,6 +71,7 @@ async def create_blank_agent(
     outcome = await create_user_agent(
         runtime.anthropic,
         runtime.sessionmaker,
+        subject=subject,
         tenant_id=tenant_id,
         spec=spec,
         account_id=account_id,

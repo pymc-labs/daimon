@@ -60,7 +60,7 @@ from daimon.core.agent_detail_lists import DetailListName
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
 from daimon.core.agent_editing import AgentEditDeps
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_lifecycle import create_blank_agent
+from daimon.core.agent_lifecycle import AgentCreationRefused, create_blank_agent
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.answering_map import AnsweringMap, load_answering_map, routed_agent_names
@@ -912,6 +912,11 @@ class SetupPanel:
             try:
                 outcome = await create_blank_agent(
                     self._runtime.anthropic,
+                    subject=build_subject(
+                        is_admin=actor.is_admin,
+                        platform_user_id=actor.user_id,
+                        client=actor.foreign,
+                    ),
                     tenant_id=actor.tenant_id,
                     name=name,
                     system=values["purpose"] or None,
@@ -924,6 +929,9 @@ class SetupPanel:
                 created_id = outcome.anthropic_id
                 if created_id is None:
                     error = "Agent creation did not return an identity. Reopen setup and retry."
+            except AgentCreationRefused as refused:
+                log.info("teams.agent_setup.new_agent_refused", tenant_id=str(actor.tenant_id))
+                error = str(refused)
             except DaimonError as exc:
                 error = str(exc)
         if error is not None or created_id is None:

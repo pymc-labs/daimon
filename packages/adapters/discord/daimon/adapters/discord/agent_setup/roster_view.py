@@ -318,17 +318,17 @@ class RosterView(PanelViewBase):
         from daimon.core.ma_identity import derive_tenant_uuid
 
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
-        async with self.runtime.sessionmaker() as session:
-            offered = await personal_link_offered(session, tenant_id)
-        admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
-        if not (admin or offered):
-            await interaction.response.send_message(
-                view=notice_card("Only a server admin can connect GitHub."), ephemeral=True
-            )
-            return
-        self.state.github_link_offered = offered
         await interaction.response.defer()
         try:
+            async with self.runtime.sessionmaker() as session:
+                offered = await personal_link_offered(session, tenant_id)
+            admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
+            if not (admin or offered):
+                await interaction.followup.send(
+                    view=notice_card("Only a server admin can connect GitHub."), ephemeral=True
+                )
+                return
+            self.state.github_link_offered = offered
             home = await load_home(self.state, interaction, runtime=self.runtime)
         except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as error:
             await self.say_not_loaded(interaction, error)

@@ -15,6 +15,7 @@ from daimon.adapters.discord.agent_setup.write import (
 from daimon.adapters.discord.errors import render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import agent_lifecycle
+from daimon.core.authz import Subject
 from daimon.core.errors import AgentNameCollision
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -177,6 +178,7 @@ async def test_create_blank_agent_is_not_marked_managed(
 
     await create_blank_agent(
         runtime,
+        subject=Subject(),
         tenant_id=tenant_id,
         name="data scientist",
         system="be helpful",
@@ -233,6 +235,7 @@ async def test_create_blank_agent_rejects_duplicate_tenant_name(
     with pytest.raises(AgentNameCollision, match="existing-agent") as caught:
         await create_blank_agent(
             runtime,
+            subject=Subject(),
             tenant_id=tenant_id,
             name="existing-agent",
             system="be helpful",
@@ -286,6 +289,7 @@ async def test_create_blank_agent_rejects_name_held_by_other_owner(
     with pytest.raises(AgentNameCollision, match="taken-name") as caught:
         await create_blank_agent(
             runtime,
+            subject=Subject(),
             tenant_id=tenant_id,
             name="taken-name",
             system=None,
@@ -330,6 +334,7 @@ async def test_create_blank_agent_queues_the_new_agents_face(
 
     await create_blank_agent(
         runtime,
+        subject=Subject(),
         tenant_id=tenant_id,
         name="Atlas Birch",
         system=None,

@@ -48,6 +48,8 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
 
     #: Every screen stands behind the set-up door, except one that `/github home` also opens.
     behind_door: ClassVar[bool] = True
+    #: Which press is Done, once the screen has that button.
+    _done_id: str = ""
 
     def __init__(
         self,
@@ -73,9 +75,15 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
                 view=notice_card(INVOKER_ONLY_MESSAGE), ephemeral=True
             )
             return False
+        done = (interaction.data or {}).get("custom_id") == self._done_id
+        if done:
+            # Before anything is waited for: a form opened from this panel is over with it.
+            self.state.render_seq += 1
         standing = await ask_setup_door(interaction) if self.behind_door else None
         if self.behind_door and standing is None:
             return False
+        if done:
+            return True
         if self._is_superseded():
             await interaction.response.send_message(
                 view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
@@ -166,6 +174,7 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         button: discord.ui.Button[Self] = discord.ui.Button(
             label="Done", style=discord.ButtonStyle.secondary
         )
+        self._done_id = button.custom_id or ""
         button.callback = self._on_done  # type: ignore[method-assign]  # per-instance callback; the class defines no button decorator
         return button
 

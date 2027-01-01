@@ -8,20 +8,35 @@ owner's ordinary member powers, never an admin's.
 from __future__ import annotations
 
 import datetime as dt
+import json
+import logging
 import re
 import uuid
 
 import httpx
+import pytest
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_owners import set_owner
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    MARouter,
+    build_fake_anthropic,
+    json_body,
+    list_response,
+    make_fake_ma_handler,
+)
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -137,12 +152,12 @@ async def coding_key_surface(
 
 
 async def _owner_key(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: async_sessionmaker[AsyncSession], *, provider_agent_id: str = "agent_move"
 ) -> tuple[str, uuid.UUID, uuid.UUID, uuid.UUID]:
     """An owner's registered coding key: (token, tenant, owner account, agent)."""
-    agent_id = uuid.uuid4()
     async with sessionmaker.begin() as s:
         tenant = await make_tenant(s, platform="discord", workspace_id="owner-coding-key")
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=provider_agent_id)
         owner = await make_account(s, tenant=tenant)
         await make_platform_principal(
             s, platform="discord", external_id="u-owner", tenant=tenant, account=owner
@@ -241,3 +256,140 @@ async def test_the_session_a_key_starts_runs_on_the_owners_member_credential(
     assert "### sync_skills" in as_admin, "the search does surface admin tools to an admin"
     assert "### sync_skills" not in as_owner, "and not to the owner"
     assert "### archive_agent" not in as_owner
+
+
+async def _hold_outside_people(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    roles: tuple[str, ...] | None,
+) -> None:
+    """The server holds people from outside; `roles` is what the owner has now."""
+    async with sessionmaker.begin() as s:
+        await set_access_policy(
+            s, tenant_id=tenant_id, policy=TenantAccessPolicy(internal_role_ids=("710",))
+        )
+        await set_feature_value(
+            s,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="audience_hold",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        if roles is not None:
+            await upsert_member(
+                s,
+                tenant_id=tenant_id,
+                platform_user_id="u-owner",
+                is_admin=False,
+                now=dt.datetime.now(dt.UTC),
+                role_ids=roles,
+            )
+
+
+async def test_an_owners_key_goes_on_working_once_they_lost_the_role(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Passes on the base too. The key verifies, lists its tools and calls one."""
+    token, tenant_id, owner_id, _ = await _owner_key(sessionmaker)
+    await _hold_outside_people(sessionmaker, tenant_id, ("720",))
+
+    await coding_key_surface(
+        sessionmaker,
+        token=token,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        other_id=uuid.uuid4(),
+        provider_agent_id="agent_move",
+    )
+
+
+_ALL_ON = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+
+
+class _Logged(logging.Handler):
+    """What FastMCP logs. It keeps its records from the root logger, so `caplog` has none."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.mark.parametrize(
+    ("roles", "refusal"),
+    [
+        (("710",), None),
+        (
+            ("720",),
+            "Only the team here can create an agent. Ask someone on the team.",
+        ),
+        (None, "I couldn't check your access just now."),
+    ],
+    ids=["on-the-team", "lost-the-role", "roles-not-known"],
+)
+async def test_a_session_an_old_key_starts_makes_an_agent_only_for_the_team(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    roles: tuple[str, ...] | None,
+    refusal: str | None,
+) -> None:
+    """The key was made while its owner was on the team. What it starts runs on its owner's
+    chat credential, which has both tools."""
+    _, tenant_id, owner_id, agent_id = await _owner_key(sessionmaker)
+    await _hold_outside_people(sessionmaker, tenant_id, roles)
+    async with sessionmaker.begin() as s:
+        session_token, _, _ = await mint_chat_mcp_token(
+            s,
+            account_id=owner_id,
+            agent_id=agent_id,
+            secret=SECRET.encode(),
+            now=dt.datetime.now(dt.UTC),
+        )
+    state = FakeMAState()
+    source = ma_agent(id="agent_move", name="move-agent", tenant_id=tenant_id)
+    state.agents["agent_move"] = source.model_dump(mode="json")
+    provider = make_fake_ma_handler(state)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        """The real API fills in what a created agent's toolset leaves out; the stand-in does not."""
+        if request.method == "POST":
+            body = json_body(request)
+            for tool in body.get("tools", []):
+                tool.setdefault("default_config", _ALL_ON)
+            request = httpx.Request(request.method, request.url, json=body)
+        return provider(request)
+
+    app = _make_app(sessionmaker, build_fake_anthropic(answer))
+
+    async def call(tool: str, /, **arguments: object) -> str:
+        told = await mcp_session(
+            app,
+            token=session_token,
+            method="tools/call",
+            params={"name": "call_tool", "arguments": {"name": tool, "arguments": arguments}},
+        )
+        return json.dumps(told.get("result", told), ensure_ascii=False)
+
+    logged = _Logged()
+    logging.getLogger("fastmcp").addHandler(logged)
+    try:
+        answers = [
+            await call("create_agent", name="scout", model="claude-sonnet-5-6"),
+            await call(
+                "fork_agent",
+                source_name="move-agent",
+                new_name="move-copy",
+                expected_ma_agent_id="agent_move",
+            ),
+        ]
+    finally:
+        logging.getLogger("fastmcp").removeHandler(logged)
+
+    made = {str(agent["name"]) for agent in state.agents.values()} - {"move-agent"}
+    assert made == ({"scout", "move-copy"} if refusal is None else set()), answers
+    assert refusal is None or all(refusal in answer for answer in answers), answers
+    # An expected refusal is no error in the log.
+    assert [r.getMessage() for r in logged.records if r.levelno > logging.INFO] == []

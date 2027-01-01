@@ -53,7 +53,8 @@ from daimon.adapters.slack.errors import generate_request_id, render_error_text
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_identity import identity_enabled_for, queue_agent_face
-from daimon.core.agent_lifecycle import create_blank_agent
+from daimon.core.agent_lifecycle import AgentCreationRefused, create_blank_agent
+from daimon.core.authz import build_subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
@@ -277,6 +278,11 @@ async def run_new_agent_submission(
                 )
             outcome = await create_blank_agent(
                 runtime.anthropic,
+                subject=build_subject(
+                    is_admin=False,
+                    platform_user_id=user_id,
+                    client=creator.foreign_home_id is not None,
+                ),
                 tenant_id=tenant_id,
                 name=name,
                 system=purpose,
@@ -291,13 +297,17 @@ async def run_new_agent_submission(
                     "Agent creation did not return an identity. Reopen setup and retry."
                 )
         except (DaimonError, anthropic.APIError, SQLAlchemyError) as exc:
-            log.error(
-                "slack.agent_setup.new_agent_failed",
-                team_id=team_id,
-                exc_info=exc,
-                causes=backend_refusal_causes(exc),
-            )
-            _capture(exc)
+            refused = isinstance(exc, AgentCreationRefused)
+            if refused:
+                log.info("slack.agent_setup.new_agent_refused", team_id=team_id)
+            else:
+                log.error(
+                    "slack.agent_setup.new_agent_failed",
+                    team_id=team_id,
+                    exc_info=exc,
+                    causes=backend_refusal_causes(exc),
+                )
+                _capture(exc)
             await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
                 view_id=view_id,
                 view=build_new_agent_form(
@@ -307,7 +317,9 @@ async def run_new_agent_submission(
                     initial_purpose=purpose,
                     initial_model=model,
                     # Plain lines and a Ref; the form escapes them itself.
-                    error=render_error_text(exc, request_id=generate_request_id()),
+                    error=str(exc)
+                    if refused
+                    else render_error_text(exc, request_id=generate_request_id()),
                 ),
             )
             return

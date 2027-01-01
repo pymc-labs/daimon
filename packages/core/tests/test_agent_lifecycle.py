@@ -680,6 +680,7 @@ async def test_two_creators_can_share_a_two_connection_pool(
                 else agent_lifecycle.create_user_agent(
                     client,
                     sessions,
+                    subject=Subject(),
                     tenant_id=tenant.id,
                     spec=AgentSpec(name="first", model="gpt-6-astra"),
                     account_id=account.id,

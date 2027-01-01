@@ -18,6 +18,7 @@ from daimon.adapters.discord.checks import event_roles, is_platform_admin, read_
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.authz import Subject, build_subject
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.setup_door import setup_door_refusal
@@ -67,6 +68,20 @@ async def setup_standing(interaction: discord.Interaction[Any]) -> SetupStanding
         standing = SetupStanding(is_admin=is_admin, refusal=refusal, person=asking.person)
     interaction.extras[_SETTLED] = standing
     return standing
+
+
+async def setup_subject(interaction: discord.Interaction[Any]) -> Subject:
+    """The person acting through the panel, as core's own rules see them."""
+    standing = await setup_standing(interaction)
+    shut = standing.refusal is not None
+    return build_subject(
+        is_admin=standing.is_admin,
+        platform_user_id=str(interaction.user.id),
+        client=shut,
+        membership_lookup_failed=shut
+        and standing.person is not None
+        and standing.person.internal is None,
+    )
 
 
 async def ask_setup_door(interaction: discord.Interaction[Any]) -> SetupStanding | None:
