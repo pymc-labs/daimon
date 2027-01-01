@@ -77,7 +77,10 @@ from daimon.core.connector_relay import (
     RELAY_PATH,
     Connector,
     ToolsCache,
+    finds_agent_by_id,
+    github_app_set_up,
     record_connector_access,
+    routed_through_app,
     turn_verdict,
 )
 from daimon.core.db_transient import is_database_io_failure
@@ -140,7 +143,7 @@ if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from cryptography.fernet import MultiFernet
     from daimon.adapters.mcp.runtime import McpRuntime
-    from daimon.core.config import Settings
+    from daimon.core.config import GithubAppSettings, Settings
     from daimon.core.mcp_oauth.connector_tokens import HttpFactory
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.stores.host_call_cards import HostCallCardRow
@@ -1025,8 +1028,8 @@ class ConnectorRelay:
                     text=REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
                 )
         # A harness has no address of a data server: its turn reads one by connection alone.
-        hosted_receiver = declared and (
-            provider_turn or (connection and claims.get("anthropic_disabled") is True)
+        hosted_receiver = finds_agent_by_id(self._settings, key, provider_turn=provider_turn) or (
+            declared and connection and claims.get("anthropic_disabled") is True
         )
         unbound = turn is None and credential is None
         # Provider reconnects can negotiate MCP without accessing the turn or its tools.
@@ -1825,11 +1828,16 @@ def is_github_connector(url: str, public_url: str) -> bool:
     )
 
 
-def route_github(connectors: Mapping[str, Connector], public_url: str) -> dict[str, Connector]:
-    """Point the `github` connector at Daimon's router, which picks each call's App token."""
+def route_github(
+    connectors: Mapping[str, Connector], app: GithubAppSettings, public_url: str
+) -> dict[str, Connector]:
+    """Point the `github` connector at Daimon's router, which picks each call's App token, as on
+    Claude. Without the App every connector keeps its address as saved, and the key it has there."""
+    if not github_app_set_up(app):
+        return dict(connectors)
     router = github_router_url(public_url)
     return {
-        key: replace(c, url=router) if is_github_connector(c.url, public_url) else c
+        key: replace(c, url=router) if routed_through_app(app, c.url, public_url) else c
         for key, c in connectors.items()
     }
 
@@ -1845,10 +1853,6 @@ class TurnRouters:
         self._sessionmaker, self._config = sessionmaker, settings.github_app
         self._bearers: dict[uuid.UUID, tuple[datetime, str | None]] = {}
         self._locks: dict[uuid.UUID, asyncio.Lock] = {}
-
-    @property
-    def configured(self) -> bool:
-        return self._config.app_id is not None and self._config.private_key is not None
 
     async def bearer(self, turn: RelayTurn, fernet: MultiFernet) -> str | None:
         from daimon.core.github_app_session import GitHubTokenMintUnavailable
@@ -1974,8 +1978,7 @@ def build_connector_relay(
         turn: RelayTurn, origin: TurnOriginRow, saved: BetaManagedAgentsAgent | None = None, /
     ) -> Mapping[str, Connector]:
         found = await _load_connectors(turn, origin, saved)
-        # With the GitHub App, `github` reaches the agent's repos as on Claude.
-        return route_github(found, public_url) if routers.configured else found
+        return route_github(found, runtime.settings.github_app, public_url)
 
     async def _load_connectors(
         turn: RelayTurn, origin: TurnOriginRow, saved: BetaManagedAgentsAgent | None
@@ -2018,7 +2021,7 @@ def build_connector_relay(
             return None
         source, saved = read
         found = connectors_of(source.spec)
-        return (route_github(found, public_url) if routers.configured else found), saved
+        return route_github(found, runtime.settings.github_app, public_url), saved
 
     async def load_agent(turn: RelayTurn) -> BetaManagedAgentsAgent | None:
         from anthropic import AnthropicError

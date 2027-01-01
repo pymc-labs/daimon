@@ -140,20 +140,15 @@ async def dialled_servers(
     the App's GitHub router, which calls under a key of its own, whether the agent has its address
     or GitHub's, which the relay then takes there.
     """
-    from daimon.core.connector_relay import connectors_of
+    from daimon.core.connector_relay import connectors_of, routed_through_app
     from daimon.core.mcp_identity import identity_relay_urls, relay_server_name
-    from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
     from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 
-    app = settings.github_app
-    routed = app.app_id is not None and app.private_key is not None
     ordinary = {server.name: server for server in settings.mcp_identity.ordinary_servers}
 
     async def dials(url: str) -> bool:
         if not identity_relay_urls((url,), public_url=public_url):
-            return not same_mcp_url(url, github_router_url(public_url)) and not (
-                routed and same_mcp_url(url, GITHUB_COPILOT_MCP_URL)
-            )
+            return not routed_through_app(settings.github_app, url, public_url)
         server = ordinary.get(relay_server_name(url, public_url) or "")
         if server is None or thread_id.startswith(DM_SCOPE_PREFIX):
             return False

@@ -84,7 +84,7 @@ class _Approved(Connection):
             # Of what the server lists now, only what a call would run.
             assert isinstance(self.caller, ByAgent), "a contained run is an agent's"
             runs = await calls.reads_let_through(
-                self.deps, self.caller, self.reach, [tool.name for tool in listed]
+                self.deps, self.caller, self.reach, [tool.name for tool in listed], ask=True
             )
             listed = [tool for tool in listed if tool.name in runs]
         if not self.proof_missing:

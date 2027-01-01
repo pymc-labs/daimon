@@ -3780,7 +3780,8 @@ async def test_what_can_i_use_names_only_what_the_grant_holds(
         assert await run.text(run.contained, "what_can_i_use", {}) == (
             True,
             "- Tools (tools)\n"
-            '  read on Tools (tools): reads\n\nTakes: {"type": "object"}\n\n'
+            '  read on Tools (tools): reads\n\nTakes: {"type": "object"}\n'
+            '  summary on Tools (tools): reads\n\nTakes: {"type": "object"}\n\n'
             "Run a listed connection tool with use_tool.",
         )
 

@@ -739,12 +739,19 @@ async def _listed(
 
 
 async def _tool_rows(
-    deps: CallDeps, conn: ConnectionRow, listed: Sequence[review.Listed] = ()
+    deps: CallDeps,
+    conn: ConnectionRow,
+    listed: Sequence[review.Listed] = (),
+    *,
+    asked: bool = True,
 ) -> list[store.ConnectionToolRow]:
     """The connection's tools for the caller the server `listed` them for, each with its level
-    (`review.as_listed`)."""
+    (`review.as_listed`). `asked` is False where the server was not: what is `listed` and not
+    stored yet then counts as listed for the first time (`review.first_listed`)."""
     async with deps.upstream.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    if not asked:
+        rows += review.first_listed(conn, rows, listed)
     return within(deps.upstream.identity, conn, review.as_listed(conn, rows, listed))
 
 
@@ -824,17 +831,18 @@ async def _ready(
     *,
     arguments: Mapping[str, JsonValue] | None = None,
     listed: Sequence[review.Listed] | None = None,
+    asked: bool = True,
     placed: bool = True,
 ) -> Offered:
     """The steps before a tool runs, in the one order every use has: the server lists it, its
     level says what it may do, it works in this place, and the gate lets the call through; else
     `Stop`. `arguments` are a call's own, and only then has tool safety a say; `listed` is what
-    the server lists, where the caller has it. `attached` is a use from a session that has the
-    server from before: a card for a change, none for a read. `placed` is False where the caller
-    knows itself whether the tool works from there."""
+    the server lists, where the caller has it, and `asked` is `_tool_rows`'. `attached` is a use
+    from a session that has the server from before: a card for a change, none for a read. `placed`
+    is False where the caller knows itself whether the tool works from there."""
     if listed is None:
         listed = await _listed(deps, caller, reach, patient=True)
-    rows = await _tool_rows(deps, reach.connection, listed)
+    rows = await _tool_rows(deps, reach.connection, listed, asked=asked)
     offered = review.tool_standing(listed, rows, tool)
     rule: Rule = "allow"
     attended, step, app = True, False, isinstance(caller, Person)
@@ -860,23 +868,27 @@ async def reads_let_through(
     reach: Reach,
     tools: Collection[str],
     *,
-    listed: Sequence[review.Listed] | None = None,
+    ask: bool,
 ) -> frozenset[str]:
     """Those of `tools` that a call which only reads would run now: `_ready` decides each, as it
-    does for the call itself. A call's arguments change no rule of a connection's tool. `listed`
-    is `_ready`'s; without it the server is asked, as for a list. Nothing is recorded."""
+    does for the call itself. A call's arguments change no rule of a connection's tool. With `ask`
+    each is checked now against the ordinary listing, which asks the server on a cache miss
+    (`_listed`). Without, each is taken for a read that the server lists, and the call makes that
+    check. Nothing is recorded."""
+    listed: Sequence[review.Listed]
     try:
         let_in(reach)
-        if listed is None:
+        if ask:
             listed = await _listed(deps, caller, reach)
         else:
             await _planned(deps, caller, reach.connection)
+            listed = [{"name": tool, "annotations": {"readOnlyHint": True}} for tool in tools]
     except Stop:
         return frozenset()
     let = set[str]()
     for tool in tools:
         try:
-            await _ready(deps, caller, reach, tool, "read", arguments={}, listed=listed)
+            await _ready(deps, caller, reach, tool, "read", arguments={}, listed=listed, asked=ask)
         except Stop:
             continue
         let.add(tool)

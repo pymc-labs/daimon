@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlsplit
 
 from daimon.core.agent_record_facts import server_rules
+from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
+    from daimon.core.config import GithubAppSettings, Settings
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.tool_safety import ToolSafetyPolicy, ToolVerdict
     from daimon.core.turn.approvals import RuleLookup
@@ -42,10 +44,13 @@ __all__ = [
     "ToolsCache",
     "connectors_of",
     "daimon_destination",
+    "finds_agent_by_id",
+    "github_app_set_up",
     "harness_connectors",
     "relay_key",
     "relay_url",
     "relay_verdict",
+    "routed_through_app",
 ]
 
 RELAY_PATH: Final = "/connectors"
@@ -103,6 +108,25 @@ def _native_permission(enabled: bool | None, policy: str | None) -> Permission |
         return "auto"
     # An unresolved policy is never permission to run: a person is asked.
     return "ask" if policy is not None or enabled is not None else None
+
+
+def finds_agent_by_id(settings: Settings, key: str, *, provider_turn: bool) -> bool:
+    """How the agent whose server `key` a turn calls is found: by its id for a registered data
+    server on a provider, and otherwise by its name, which another agent may have taken since."""
+    return provider_turn and any(door.name == key for door in settings.mcp_identity.doors)
+
+
+def github_app_set_up(app: GithubAppSettings) -> bool:
+    """Whether Daimon can act on GitHub as its App, so that its router has tokens to give."""
+    return app.app_id is not None and app.private_key is not None
+
+
+def routed_through_app(app: GithubAppSettings, url: str, public_url: str) -> bool:
+    """Whether the relay treats a server at `url` as Daimon's GitHub router, which no contained run
+    may dial: at the router's own address, however spelled, and at GitHub's with the App set up."""
+    return same_mcp_url(url, github_router_url(public_url)) or (
+        github_app_set_up(app) and same_mcp_url(url, GITHUB_COPILOT_MCP_URL)
+    )
 
 
 def connectors_of(spec: AgentSpec) -> dict[str, Connector]:
