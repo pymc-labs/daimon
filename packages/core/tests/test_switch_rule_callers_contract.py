@@ -1116,7 +1116,7 @@ _EXTRA_RULES = {
     ): ProviderRule("runtime", "raises", "current Discord turn or delivery permission"),
     (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
-        "DaimonBot._run_watch_report.run_turn",
+        "DaimonBot._run_watch_report.refuse_dm_report",
     ): ProviderRule("runtime", "raises", "current Discord turn or delivery permission"),
     (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
@@ -1147,10 +1147,6 @@ _EXTRA_RULES = {
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_access.py",
         "require_watch_thread_access",
-    ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
-    (
-        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
-        "_refuse_watch_dm_access",
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
@@ -1211,6 +1207,9 @@ _EXTRA_RULES = {
     ),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): ProviderRule(
         "runtime", "raises", "current watch owner, delivery, or turn state"
+    ),
+    ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): ProviderRule(
+        "runtime", "raises", "current private conversation permission and agent choice"
     ),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): ProviderRule(
         "runtime", "raises", "current private conversation permission and agent choice"
@@ -1331,8 +1330,8 @@ _SITE_COUNTS = {
     ),
     (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
-        "DaimonBot._run_watch_report.run_turn",
-    ): (1, 0),
+        "DaimonBot._run_watch_report.refuse_dm_report",
+    ): (2, 0),
     (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
         "DirectMessageCog._turn",
@@ -1369,10 +1368,6 @@ _SITE_COUNTS = {
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_access.py",
         "require_watch_thread_access",
-    ): (1, 0),
-    (
-        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
-        "_refuse_watch_dm_access",
     ): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "_watch_of"): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "deliver_dm_report"): (
@@ -1427,6 +1422,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/continuity/watch_turn.py", "pause_for_lost_access"): (1, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): (3, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (2, 0),
+    ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "start_cold_dm"): (1, 0),
     ("packages/core/daimon/core/door_comparison.py", "require_current_permission"): (1, 0),

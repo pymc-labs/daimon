@@ -7,7 +7,8 @@ DM recipient: nothing on the row or the card can name anyone else.
 A DM report runs as a fresh private DM turn of the owner under watch posture
 (`direct_messages.run_dm_watch`). Before the turn and before each chunk the
 tenant's DMs must be on, the owner allowed to receive them, still a human member
-of the guild (read over REST), and the watch still due to report. Turned-off DMs,
+of the guild (read over REST), and the watch still due to report. Once the turn ran,
+its own access question is asked there too (`FinishedReport.may_leave`). Turned-off DMs,
 DMs Discord refuses, or a sealed source pause the watch; anything else stops this
 report only. A watch made in a DM leaves the person's open conversation there as it
 was: its next turn is told what the report said (`agent_notices.dm_report_notice`).
@@ -23,12 +24,14 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import structlog
 from daimon.adapters.discord.watch_access import require_watch_parent_access
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.continuity.watch_notices import watch_label
+from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admission
 from daimon.core.membership import MembershipResolver
@@ -41,7 +44,6 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.watches import (
     get_firing,
     get_watch,
-    pause_watch,
     record_delivery_thread,
     watch_seed,
 )
@@ -55,13 +57,28 @@ import discord
 
 log = structlog.get_logger(__name__)
 
-__all__ = ["deliver_dm_report", "open_report_thread", "report_thread_name"]
+__all__ = [
+    "FinishedReport",
+    "deliver_dm_report",
+    "open_report_thread",
+    "report_thread_name",
+]
 
 _DISCORD_MAX_CHARS = 2000
 _THREAD_NAME_CHARS = 90
 
-#: Runs the DM turn and returns its final text.
-RunDmTurn = Callable[[WatchRow], Awaitable[str]]
+
+@dataclass(frozen=True)
+class FinishedReport:
+    """A report's text, and the question whether its owner may still have it, which raises the
+    refusal."""
+
+    text: str
+    may_leave: Callable[[], Awaitable[None]]
+
+
+#: Runs the DM turn.
+RunDmTurn = Callable[[WatchRow], Awaitable[FinishedReport]]
 #: Opens a DM with a human member of a guild: `(guild_id, user_id)`.
 DmOpener = Callable[[int, int], Awaitable[discord.abc.Messageable]]
 #: Whether `(guild_id, user_id)` is still a human member, read over REST.
@@ -80,14 +97,6 @@ async def _watch_of(
     return watch, firing
 
 
-async def _refuse_watch_dm_access(
-    sessionmaker: async_sessionmaker[AsyncSession], firing: WatchFiringRow, reason: str
-) -> AdmissionDenied:
-    async with sessionmaker.begin() as db:
-        await pause_watch(db, firing.watch_id, reason=reason, at_revision=firing.revision)
-    return AdmissionDenied(reason="invoker_not_allowed")
-
-
 async def deliver_dm_report(
     sessionmaker: async_sessionmaker[AsyncSession],
     row: TaskContinuationRow,
@@ -103,9 +112,10 @@ async def deliver_dm_report(
 
     The report opens with a small line naming the watch and its server (`server_of`).
     Raises `AdmissionDenied` when the report may not start or stops partway, and
-    `OutputRefused` when the turn ran and nobody could tell whether its answer may leave.
+    `OutputRefused` when the turn ran and a check could not tell whether its answer may leave.
+    What the opening or a send raised comes as it is.
     """
-    watch, firing = await _watch_of(sessionmaker, row)
+    watch, _ = await _watch_of(sessionmaker, row)
     if watch.delivery != "dm":
         raise AdmissionDenied(reason="invoker_not_allowed")
     owner = watch.owner_external_id
@@ -117,8 +127,8 @@ async def deliver_dm_report(
         if tenant is None or tenant.archived_at is not None:
             raise AdmissionDenied(reason="invoker_not_allowed")
         if not enabled:
-            raise await _refuse_watch_dm_access(
-                sessionmaker, firing, "Watch paused: Daimon DMs are off here."
+            raise await pause_for_lost_access(
+                sessionmaker, row, "Watch paused: Daimon DMs are off here."
             )
         granted = await sender_admission(
             sessionmaker,
@@ -126,7 +136,10 @@ async def deliver_dm_report(
             agent_name=watch.agent_name,
             user_id=owner,
             groups=roles_by_membership(
-                membership_resolver, tenant_id=watch.tenant_id, guild_id=tenant.external_id
+                membership_resolver,
+                tenant_id=watch.tenant_id,
+                guild_id=tenant.external_id,
+                fresh=True,
             ),
         )
         if granted is None:
@@ -136,8 +149,8 @@ async def deliver_dm_report(
                 else "membership_unavailable"
             )
         if not (dm_policy(watch.tenant_id).allows(owner) and granted):
-            raise await _refuse_watch_dm_access(
-                sessionmaker, firing, "Watch paused: you can no longer get DMs from Daimon here."
+            raise await pause_for_lost_access(
+                sessionmaker, row, "Watch paused: you can no longer get DMs from Daimon here."
             )
         return int(tenant.external_id)
 
@@ -147,7 +160,7 @@ async def deliver_dm_report(
             if await watch_seed(db, row, now=datetime.now(UTC)) is None:
                 raise AdmissionDenied(reason="runs_elsewhere")
 
-    async def still_open() -> int:
+    async def still_open(report: FinishedReport | None = None) -> int:
         guild = await guild_id()
         try:
             present = await member_present(guild, int(owner))
@@ -159,29 +172,25 @@ async def deliver_dm_report(
             present = False
         if not present:
             raise AdmissionDenied(reason="invoker_not_allowed")
+        if report is not None:
+            await report.may_leave()
         await still_due()
         return guild
 
-    async def opened() -> tuple[int, discord.abc.Messageable]:
-        """The server and the owner's DM, opened right after the check that allows it."""
-        guild = await still_open()
-        return guild, await open_dm(guild, int(owner))
-
-    async def after_turn[T](
-        check: Callable[[], Awaitable[T]], *, final: tuple[type[Exception], ...] = ()
-    ) -> T:
-        """`check` once the turn ran: a read that fails is asked again, then ends the
-        report. It must not put one that ran back on the queue, nor read as a refusal."""
+    async def after_turn[T](check: Callable[[], Awaitable[T]]) -> T:
+        """`check` once the turn ran. Only a found refusal comes as it is: any fault ends the
+        report as one that could not tell. It is not the opening's, and must not put a report
+        that ran back on the queue."""
         try:
-            return await ask_until_decided(check, final=final)
-        except AdmissionDenied as error:
-            if is_decided(error):
+            return await check()
+        except Exception as error:
+            if isinstance(error, AdmissionDenied) and is_decided(error):
                 raise
             raise OutputRefused(error) from error
 
     await still_open()
     try:
-        text = await run_turn(watch)
+        report = await run_turn(watch)
     except OutputRefused:
         # Closed DMs and a lost agent grant pause the watch, as after any other turn.
         try:
@@ -191,23 +200,36 @@ async def deliver_dm_report(
             if isinstance(error, AdmissionDenied) and is_decided(error):
                 raise
         raise
+
+    async def may_send() -> int:
+        """The one check before the opening's every try and before each later part."""
+        return await after_turn(lambda: still_open(report))
+
+    async def opened() -> tuple[int, discord.abc.Messageable]:
+        """The server and the owner's DM, opened right after the check that allows it. Opening
+        takes a moment too, in which the owner may pause or change the watch."""
+        guild = await may_send()
+        dm = await open_dm(guild, int(owner))
+        await after_turn(still_due)
+        return guild, dm
+
     label = f'Watch "{watch_label(watch)}"' if watch.instructions.strip() else "Watch"
     head = ""
     posted: list[str] = []
     try:
-        # Opening sends nothing, so it may be tried again, each time after a new check: access
+        # Opening sends nothing, so it may be tried again, each time from the check on: access
         # may have changed during the wait. A send is never tried again.
-        guild, dm = await after_turn(opened, final=(discord.Forbidden, LookupError))
+        guild, dm = await ask_until_decided(opened, final=(discord.Forbidden, LookupError))
         head = f"{small_line(label, server_of(str(guild)))}\n\n"
-        for chunk in split_fenced(head + text, _DISCORD_MAX_CHARS, word_boundary=True):
-            # Opening takes a moment, in which the owner may pause or change the watch.
-            await after_turn(still_open if posted else still_due)
+        for chunk in split_fenced(head + report.text, _DISCORD_MAX_CHARS, word_boundary=True):
+            if posted:
+                await ask_until_decided(may_send)
             await dm.send(content=chunk, allowed_mentions=discord.AllowedMentions.none())
             posted.append(chunk)
     except discord.Forbidden:
         # The owner closed their DMs to Daimon: every later report would fail the same way.
-        raise await _refuse_watch_dm_access(
-            sessionmaker, firing, "Watch paused: Discord does not let Daimon DM you."
+        raise await pause_for_lost_access(
+            sessionmaker, row, "Watch paused: Discord does not let Daimon DM you."
         ) from None
     finally:
         # Whatever reached the DM, even a cut-off report, is told to the conversation.

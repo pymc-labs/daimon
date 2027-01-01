@@ -3218,6 +3218,7 @@ async def decide_who_may(
     space: Callable[[AsyncSession, Admission, TenantAccessPolicy, datetime], Awaitable[str | None]]
     | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    fresh: bool = False,
 ) -> WhoMay:
     """The first question of `reauthorize`: whether this person may still have this agent's
     answer here. It decides the person, the agent, the room and a DM's source room, and asks
@@ -3227,7 +3228,8 @@ async def decide_who_may(
     The policy, the hold and what `space` answers are decided from one snapshot, taken after the
     wait for room facts, at one evaluation time, `now` called once after the snapshot is taken.
     `space` is given the snapshot's session, the held turn, the policy and that time. A
-    membership lookup keeps its resolver's own time."""
+    membership lookup keeps its resolver's own time; with `fresh` the platform is asked, and no
+    remembered answer will do."""
     grant = admission.grant
     if grant is None:
         return WhoMay(admission)
@@ -3281,7 +3283,8 @@ async def decide_who_may(
             tenant_id=grant.tenant_id,
             user_id=grant.subject.platform_user_id,
             # The web app gets no gateway events to expire its cache: it always asks.
-            require_fresh=grant.act_for_creator
+            require_fresh=fresh
+            or grant.act_for_creator
             or grant.surface is Surface.WEB
             or bool(agent_invoker_roles(policy, grant.agent.names)),
         )

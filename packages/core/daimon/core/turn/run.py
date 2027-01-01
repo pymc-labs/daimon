@@ -556,6 +556,7 @@ class RunOutcome:
 
     `refusal` is what withheld the finished answer: the last check before it leaves did not
     pass. `state` then holds no content and `outputs` is None, so no reader can deliver any.
+    `admission` is the one the final attempt ran under.
     """
 
     state: TurnState
@@ -568,6 +569,7 @@ class RunOutcome:
     # deliver or the turn never reached a provider.
     outputs: OutputRuntime | None = None
     refusal: Exception | None = None
+    admission: Admission | None = None
 
     @property
     def termination(self) -> TerminationReason:
@@ -3913,7 +3915,7 @@ async def run_prepared_turn_impl(
                 raise superseded
             await first_attempt.flush_held_failure()
             refusal = first_attempt.refusal
-            if isinstance(refusal, AdmissionDenied):
+            if refusal is not None:
                 cancel.set()
             return RunOutcome(
                 state=first_attempt.outcome(state),
@@ -4372,6 +4374,7 @@ async def run_prepared_turn_impl(
         )
     return replace(
         outcome,
+        admission=active_admission,
         outputs=None
         if outcome.refusal is not None
         else turn_output_runtime(

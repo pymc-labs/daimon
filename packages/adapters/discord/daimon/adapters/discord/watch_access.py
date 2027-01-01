@@ -20,12 +20,10 @@ from dataclasses import dataclass
 
 from daimon.core.audience_gate import PostAudience
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
-from daimon.core.continuity.continuation import WATCH_REASONS
+from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.watches import get_firing, pause_watch
-from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.protection import protection_state
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -177,12 +175,7 @@ async def require_watch_thread_access(
             raise
         reason = "Watch paused: reporting thread or owner membership is unavailable."
     if reason is not None:
-        if row.reason in WATCH_REASONS:
-            async with sessions.begin() as db:
-                firing = await get_firing(db, row.idempotency_key)
-                if firing is not None:
-                    await pause_watch(db, firing.watch_id, reason=reason)
-        raise AdmissionDenied(reason="invoker_not_allowed")
+        raise await pause_for_lost_access(sessions, row, reason)
     assert member is not None
     return WatchThreadAccess(member=member, category_id=category_id)
 
@@ -269,8 +262,4 @@ async def require_watch_parent_access(
             raise
         reason = "Watch paused: reporting channel or owner membership is unavailable."
     if reason is not None:
-        async with sessions.begin() as db:
-            firing = await get_firing(db, row.idempotency_key)
-            if firing is not None:
-                await pause_watch(db, firing.watch_id, reason=reason)
-        raise AdmissionDenied(reason="invoker_not_allowed")
+        raise await pause_for_lost_access(sessions, row, reason)

@@ -18,7 +18,6 @@ import httpx
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsAgentToolUseEvent
 from daimon.adapters.web.watch_runner import WebWatchRunner
-from daimon.core._models import TaskContinuation, Watch, WatchFiring
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.connections.agent_use import own_turn
 from daimon.core.connections.manage import go_on
@@ -35,17 +34,16 @@ from daimon.core.stores.domain import (
     WebRefusalCard,
     WebThreadRow,
 )
-from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenant_ledger import insert_entry
 from daimon.core.stores.turn_origins import list_active_origins
-from daimon.core.stores.watches import get_firing, set_watch_control
+from daimon.core.stores.watches import get_firing
 from daimon.core.turn.errors import SessionBusyError, TurnNotStarted
 from daimon.core.turn.state import TurnState
 from daimon.core.web_identity import place_of, principal_of, thread_key
 from daimon.testing.builders import file_meta
 from daimon.testing.hang_limit import HANG_LIMIT_S, hang_limit
 from daimon.testing.turn_router import AGENT_TEXT, ENV_ID, build_turn_router, turn_events
-from daimon.testing.watch_fixtures import install_poll_ports
+from daimon.testing.watch_fixtures import add_due_report, make_readable, make_unreadable
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     list_response,
@@ -137,58 +135,19 @@ async def _due_report(
     factory: async_sessionmaker[AsyncSession], ws: Workspace, thread: WebThreadRow
 ) -> TaskContinuationRow:
     """A watch made in `thread` that reports in a new chat, with one report due."""
-    now, key, chat = datetime.now(UTC), uuid.uuid4(), thread_key(thread.id)
     async with factory.begin() as db:
-        await install_poll_ports(db)
-        await set_watch_control(db, scope="global", enabled=True)
-        watch = Watch(
+        return await add_due_report(
+            db,
             tenant_id=ws.tenant_id,
             owner_account_id=ws.person.account_id,
             owner_external_id=str(ws.person.id),
             platform="web",
             parent_channel_id=place_of(ws.person.id),
-            thread_id=chat,
+            thread_id=thread_key(thread.id),
             agent_id=thread.agent_id,
             agent_name=thread.agent_name,
-            session_id=None,
             delivery="new_thread",
-            instructions="Report changes.",
-            producer=f"poll:{uuid.uuid4()}",
-            page_id=uuid.uuid4(),
-            source="poll",
-            source_state={"tool": "read_thread", "arguments": {"thread_id": "other"}},
-            rule={"projection": ".rows", "kind": "change"},
-            expires_at=now + timedelta(days=1),
         )
-        db.add(watch)
-        await db.flush()
-        db.add(
-            TaskContinuation(
-                tenant_id=ws.tenant_id,
-                attended=False,
-                platform="web",
-                parent_channel_id=place_of(ws.person.id),
-                thread_id=chat,
-                requester_account_id=ws.person.account_id,
-                requester_external_user_id=str(ws.person.id),
-                target_ma_agent_id=thread.agent_id,
-                target_name=thread.agent_name,
-                requested_work=None,
-                reason="watch_report",
-                idempotency_key=key,
-                available_at=now,
-            )
-        )
-        await db.flush()
-        db.add(
-            WatchFiring(
-                wake_key=key, watch_id=watch.id, revision=1, generation=0, events=[], omitted=0
-            )
-        )
-    async with factory() as db:
-        row = await get_continuation(db, idempotency_key=key)
-    assert row is not None
-    return row
 
 
 class _Lines(httpx.AsyncByteStream):
@@ -307,6 +266,7 @@ async def _ask(
     [
         ("none", "secret rows", ["rows.csv"], "done"),
         ("role_needed", "", [], "stopped"),
+        ("access_rules_unreadable", "", [], "stopped"),
         # Deliberate: in a chat, money withholds the answer too (`test_watch_reports_out_of_money`).
         ("budget_used_up", "", [], "stopped"),
     ],
@@ -334,6 +294,8 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
             if change == "role_needed":
                 policy = TenantAccessPolicy(invoker_role_ids=("9009",))
                 await set_access_policy(db, tenant_id=ws.tenant_id, policy=policy)
+            elif change == "access_rules_unreadable":
+                await make_unreadable(db, "tenant_access_policies")
             elif change == "budget_used_up":
                 await insert_entry(
                     db,
@@ -347,7 +309,12 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
     with monkeypatch.context() as quick:
         quick.setattr("daimon.core.output_delivery._POLL_DELAYS_S", (0.0, 0.0, 0.0))
         quick.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0.0)
-        await dispatch_watch_report(db_session_factory, row, run_report=runner.run_report)
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        try:
+            await dispatch_watch_report(db_session_factory, row, run_report=runner.run_report)
+        finally:
+            async with db_session_factory.begin() as db:
+                await make_readable(db, "tenant_access_policies")
     async with db_session_factory() as db:
         firing = await get_firing(db, row.idempotency_key)
         assert firing is not None and firing.delivery_thread_id is not None
