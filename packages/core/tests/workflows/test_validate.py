@@ -94,6 +94,7 @@ def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() 
         "agent": "a",
         "instructions": "Decide this mail.",
         "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+        "contained": {"profile": "closed"},
         "session": "fresh",
         "skills": ["lead-intake"],
         "untrusted_waiver": "Each mail is decided alone.",
@@ -119,22 +120,22 @@ def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() 
         return sorted(p.code for p in validate_document(spec, None).errors)
 
     assert codes(decides) == [], "it publishes, with no output of its own"
-    assert codes({**decides, "skills": None}) == ["decide_profile"], "it needs the skill"
-    assert codes(decides, item=False) == ["decide_item"]
-    assert codes({**decides, "untrusted_waiver": None}) == ["decide_waiver"]
+    # Which skills it must hold is lead intake's own rule, checked at its admission.
+    assert codes({**decides, "skills": None}) == []
+    assert codes(decides, item=False) == ["contained_item"]
+    assert codes({**decides, "untrusted_waiver": None}) == ["contained_waiver"]
     for extra in (
-        {"tools": [READ_SOURCE_TOOL, DECIDE_TOOL, "crm/search"]},
         {"builtins": "read"},
         {"memory": "personal"},
-        {"skills": ["lead-intake", "research"]},
-        {"skills": ["research"]},
         {"can_ask": True},
         {"can_finish_early": True},
         {"output": {"x": {"type": "string"}}},
         {"session": "shared"},
         {"session": None},
     ):
-        assert codes({**decides, **extra}) == ["decide_profile"], extra
+        assert codes({**decides, **extra}) == ["contained_profile"], extra
+    added = {**decides, "tools": [READ_SOURCE_TOOL, DECIDE_TOOL, "crm/search"]}
+    assert codes(added) == ["contained_tool"]
 
 
 def test_a_one_time_schedule_must_be_in_the_future() -> None:
@@ -612,6 +613,7 @@ def test_a_step_that_researches_a_lead_has_only_a_domain_and_the_web() -> None:
         "agent": "a",
         "instructions": "Look up the company.",
         "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+        "contained": {"profile": "lookup"},
         "session": "fresh",
         "untrusted_waiver": "Each lead's company is looked up alone, by its domain only.",
     }
@@ -636,10 +638,9 @@ def test_a_step_that_researches_a_lead_has_only_a_domain_and_the_web() -> None:
         return sorted(p.code for p in validate_document(spec, None).errors)
 
     assert codes(researches) == [], "it publishes, with no output of its own"
-    assert codes(researches, item=False) == ["research_item"]
-    assert codes({**researches, "untrusted_waiver": None}) == ["research_waiver"]
+    assert codes(researches, item=False) == ["contained_item"]
+    assert codes({**researches, "untrusted_waiver": None}) == ["contained_waiver"]
     for extra in (
-        {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL, DECIDE_TOOL]},
         {"builtins": "read"},
         {"memory": "personal"},
         {"skills": ["lead-intake"]},
@@ -648,4 +649,6 @@ def test_a_step_that_researches_a_lead_has_only_a_domain_and_the_web() -> None:
         {"output": {"x": {"type": "string"}}},
         {"session": "shared"},
     ):
-        assert "research_profile" in codes({**researches, **extra}), extra
+        assert "contained_profile" in codes({**researches, **extra}), extra
+    added = {**researches, "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL, DECIDE_TOOL]}
+    assert "contained_tool" in codes(added)

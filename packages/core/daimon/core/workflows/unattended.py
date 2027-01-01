@@ -17,7 +17,6 @@ from typing import Final, Literal
 
 from daimon.core.continuity.watch_projection import project
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
-from daimon.core.lead_intake_execution import is_decide_step, is_research_step
 from daimon.core.own_tools import REPEATABLE_STEP_TOOLS
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -35,6 +34,8 @@ from daimon.core.workflows.spec import (
     Spec,
     WriteRule,
     WriteScope,
+    containment,
+    held_tools,
 )
 from daimon.core.workflows.taint import Catalog, node_scopes, tainted_steps, waiver_of
 from pydantic import JsonValue
@@ -129,8 +130,8 @@ def write_rule(writes: StepWrites, tool: str) -> Writes:
 
 def other_tools_of(spec: Spec, node: AgentNode) -> OtherTools:
     """What a call outside the step's approved tools does: its own word, else the workflow's.
-    A lead intake step has only its own tools."""
-    if is_decide_step(node) or is_research_step(node):
+    A contained step has only its own tools."""
+    if containment(node) is not None:
         return "refuse"
     return node.other_tools or (spec.defaults and spec.defaults.other_tools) or "refuse"
 
@@ -144,7 +145,10 @@ def unset_rule(writes: StepWrites, tool: str) -> bool:
 
 def preapproved(node: AgentNode, tool: str) -> bool:
     """Whether publishing approved this tool for the step: listed, with its writes allowed. A
-    step with no `tools` list approves only what its `writes` names, never by `*` or a word."""
+    step with no `tools` list approves only what its `writes` names, never by `*` or a word.
+    A contained step approves only a tool it holds (`held_tools`)."""
+    if containment(node) is not None and tool not in held_tools(node):
+        return False
     if isinstance(node.tools, list):
         return tool in node.tools and write_rule(node.writes, tool) == "allow"
     return isinstance(node.writes, Mapping) and node.writes.get(tool) == "allow"

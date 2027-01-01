@@ -35,9 +35,12 @@ from daimon.core.lead_intake_access import (
 )
 from daimon.core.lead_intake_discord import RestNativeLeadPermissions
 from daimon.core.lead_intake_execution import (
+    DECIDE_STEP_SKILLS,
+    DECIDE_STEP_TOOLS,
+    DECIDE_TOOL,
+    RESEARCH_STEP_TOOLS,
+    RESEARCH_SUBJECT_TOOL,
     WorkflowExecution,
-    is_decide_step,
-    is_research_step,
     research_item,
 )
 from daimon.core.lead_intake_ports import HttpIntakePorts
@@ -62,8 +65,9 @@ from daimon.core.workflows.delivery import place_refusal, speaker_refusal
 from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import StepWork, key_of, running_agent_work, spec_of
-from daimon.core.workflows.spec import ActionNode, ForEachNode
-from daimon.core.workflows.validate import decide_step_problems, research_step_problems
+from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, containment
+from daimon.core.workflows.tool_declarations import Profile
+from daimon.core.workflows.validate import contained_step_problems
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -215,6 +219,66 @@ async def admit_workflow_step(
     )
 
 
+def _lists(node: object, tool: str) -> bool:
+    tools = node.tools if isinstance(node, AgentNode) else None
+    return isinstance(tools, list) and tool in tools
+
+
+def _lead_step_problems(
+    spec: Spec,
+    node_id: str,
+    *,
+    kind: str,
+    marker: str,
+    profile: Profile,
+    tools: frozenset[str],
+    skills: frozenset[str],
+) -> list[str]:
+    """The engine's checks of a contained step, and that it is exactly lead intake's: the
+    engine lets a step list any tools of its profile, lead intake admits only its own."""
+    outer = spec.nodes.get(node_id)
+    node = outer.do if isinstance(outer, ForEachNode) else outer
+    if not isinstance(node, AgentNode) or not _lists(node, marker):
+        return [f"{kind}_tool"]
+    problems = contained_step_problems(spec, node_id)
+    found = containment(node)
+    listed = frozenset(node.tools if isinstance(node.tools, list) else [])
+    if (
+        found is None
+        or found.profile != profile
+        or listed != tools
+        or frozenset(node.skills or ()) != skills
+    ):
+        problems.append(f"{kind}_profile")
+    return problems
+
+
+def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
+    """Why the step at `node_id` may not decide lead intake mail; empty when it may."""
+    return _lead_step_problems(
+        spec,
+        node_id,
+        kind="decide",
+        marker=DECIDE_TOOL,
+        profile="closed",
+        tools=DECIDE_STEP_TOOLS,
+        skills=DECIDE_STEP_SKILLS,
+    )
+
+
+def research_step_problems(spec: Spec, node_id: str) -> list[str]:
+    """Why the step at `node_id` may not research a lead; empty when it may."""
+    return _lead_step_problems(
+        spec,
+        node_id,
+        kind="research",
+        marker=RESEARCH_SUBJECT_TOOL,
+        profile="lookup",
+        tools=RESEARCH_STEP_TOOLS,
+        skills=frozenset(),
+    )
+
+
 def _item_field(step: workflow_runs.StepRow, field: str) -> str | None:
     """A text field of the item a For each step runs for, as `{"item": {field: ...}}`."""
     inputs: object = step.inputs
@@ -295,8 +359,8 @@ async def run_left_undone(
     still lack research. Such a lead waits for research while it is due (`research_due`, the
     next run's own list); once it went out without research, research is closed for good."""
     loops = {k: n.do for k, n in work.spec.nodes.items() if isinstance(n, ForEachNode)}
-    decide = {k for k, step in loops.items() if is_decide_step(step)}
-    research = {k for k, step in loops.items() if is_research_step(step)}
+    decide = {k for k, step in loops.items() if _lists(step, DECIDE_TOOL)}
+    research = {k for k, step in loops.items() if _lists(step, RESEARCH_SUBJECT_TOOL)}
     async with sessions() as session:
         items = await workflow_runs.list_items(session, run_id=work.run.id)
     mails = {mail for i in items if i.node_id in decide and (mail := _mail_of(i))}

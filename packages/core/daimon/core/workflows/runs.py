@@ -24,7 +24,7 @@ from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.connections.declared import declared_policy
 from daimon.core.content_free_logs import marked
-from daimon.core.lead_intake_execution import is_decide_step, lane_grant
+from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
@@ -84,6 +84,7 @@ from daimon.core.workflows.spec import (
     FinishNode,
     ForEachNode,
     Spec,
+    is_content_free,
     parse_spec,
     private_steps,
 )
@@ -1573,7 +1574,7 @@ async def claim(
         started: dict[str, JsonValue] = {"attempt": attempt}
         spec = await spec_of(session, run)
         node = node_of(spec, step)
-        content_free = is_decide_step(node)
+        content_free = is_content_free(node)
         if step.lane is not None:
             lane = await _take_lane(session, run, step, step.lane)
             step = step.model_copy(update={"lane": lane})
@@ -1609,7 +1610,7 @@ async def _decided(
     session: AsyncSession, run: RunRow, step: StepRow, node: AnyNode
 ) -> Outcome | None:
     """The result a deciding step's running attempt already recorded, as its outcome."""
-    if not is_decide_step(node):
+    if not is_content_free(node):
         return None
     attempt = await workflow_runs.running_attempt(session, step.id)
     if attempt is None:
@@ -1710,7 +1711,7 @@ async def _execute(
             outcome = classify_step_error(
                 err,
                 site=f"workflow.runs.execute.{node.kind}",
-                include_traceback=not is_decide_step(node),
+                include_traceback=not is_content_free(node),
             )
             if claimed.content_free:
                 capture_exception_with_scope(err)

@@ -14,8 +14,8 @@ from typing import Annotated
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.core.lead_intake_execution import DECIDE_ONLY, is_decide_step
 from daimon.core.workflows import step_tools, waits
+from daimon.core.workflows.spec import contained_words, is_content_free
 from daimon.core.workflows.step_tools import FailKind, Grant, StepRefused
 from daimon.core.workflows.waits import AskField
 from fastmcp import Context, FastMCP
@@ -30,14 +30,14 @@ async def _on_step(
     runtime: McpRuntime, auth: AuthIdentity, step: uuid.UUID, act: Act, *, words: bool = False
 ) -> str:
     """Act on the running step; `words` marks a finish that carries the agent's own text,
-    which a lead intake decide step may not use (`is_decide_step`)."""
+    which a `closed` step may not use."""
     try:
         async with runtime.session_factory.begin() as s:
             g = await step_tools.grant(
                 s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id, lock=True
             )
-            if words and is_decide_step(g.node):
-                raise StepRefused(DECIDE_ONLY)
+            if words and is_content_free(g.node):
+                raise StepRefused(contained_words(g.node))
             return await act(s, g)
     except StepRefused as err:
         raise ToolError(str(err)) from err
