@@ -176,6 +176,7 @@ async def scan(
     scope: ColumnElement[bool],
     window_s: float,
     as_of: datetime | None = None,
+    spared: Collection[int] = (),
     after: Owed | None = None,
     limit: int | None = None,
 ) -> list[Owed]:
@@ -184,7 +185,7 @@ async def scan(
     At most `limit` of them, behind `after`, the last one of the page before. `as_of` is a bound
     on `created_at`, and the moment as of which a window is judged that had started by then. One
     that started later is judged now, and so is everything else: who owns a message and who is
-    alive.
+    alive. The messages of the processes in `spared` are left out, also once those are dead.
     Nothing is locked: a row may have moved by the time it is acted on. The table must
     have a `created_at`. A waiting message is returned when its owner is a writer, or when it
     is mine and offered to a reply. Any other one is left out: its own process, or the
@@ -229,6 +230,7 @@ async def scan(
                 ),
             ),
             or_(c.owner_key == me, and_(c.owner_key != me, not_(alive(c.owner_key)))),
+            c.owner_key.not_in(spared),
         )
         .order_by(*place)
         .limit(limit)
@@ -606,6 +608,7 @@ async def expire(
     me: int,
     owner: int,
     window_s: float,
+    proceed: Callable[[], bool] | None = None,
 ) -> list[Key]:
     """Close, with nothing sent, what has been owed for longer than the notice window.
 
@@ -637,6 +640,7 @@ async def expire(
             **_no_body(rows),
         },
         pin=None if mine else me,
+        proceed=proceed,
     )
 
 

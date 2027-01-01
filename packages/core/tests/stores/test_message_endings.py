@@ -1810,6 +1810,13 @@ CALLED_OFF: dict[str, tuple[Mapping[str, Any], Write, object]] = {
         lambda db, go: uncertain(db, SHARED_ROWS, [A, B], me=ME, owner=DEAD_WRITER, proceed=go),
         [],
     ),
+    "expire": (
+        {**OWED, "owner_key": DEAD_WRITER},
+        lambda db, go: expire(
+            db, SHARED_ROWS, [A, B], me=ME, owner=DEAD_WRITER, window_s=600, proceed=go
+        ),
+        [],
+    ),
     "stamp": (
         {**WAITING, "owner_key": DEAD_WRITER, "pass_seen_at": None},
         lambda db, go: stamp(

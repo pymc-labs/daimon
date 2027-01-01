@@ -1362,19 +1362,44 @@ async def test_a_process_that_may_take_nothing_finishes_only_its_own(platform: S
     assert await _read(platform) == theirs, "not even its clock was started"
 
 
+@pytest.mark.parametrize("learns", ["before the visit", "while it waits for the row"])
 async def test_a_process_that_may_take_nothing_does_not_close_a_dead_ones_late_notice(
-    platform: StandIn,
+    platform: StandIn, learns: str
 ) -> None:
     """Its clock runs already and its window is over, so to close it is the first write."""
     late = {**NOTICE, "owner_key": DEAD_WRITER, "pass_seen_at": LONG_AGO}
     await _start(platform, {A: late})
     since = await _now(platform)
-    platform.acts = False
     messages = MessagePass(platform)
-    await messages.run_once()
+    if learns == "before the visit":
+        platform.acts = False
+        await messages.run_once()
+    else:
+        with stopped_clock() as clock:
+            async with _locked_by_another(platform) as (lock, holder):
+                platform.database = [_nothing, _nothing, lock]
+                round_ = asyncio.create_task(messages.run_once())
+                await clock.finish(
+                    _until(lambda: platform.open == 1 and platform.order.count("transaction") == 3)
+                )
+                await clock.finish(_blocked(platform, holder()))
+                platform.acts = False
+            await clock.finish(round_)
     assert (platform.calls, await _read(platform)) == ([], late)
     platform.acts = True
     await messages.run_once()
+    assert platform.calls == []
+    await _assert_row(platform, since, {**late, **EXPIRED})
+
+
+async def test_a_process_that_may_take_nothing_still_closes_its_own_late_notice(
+    platform: StandIn,
+) -> None:
+    late = {**NOTICE, "pass_seen_at": LONG_AGO}
+    await _start(platform, {A: late})
+    since = await _now(platform)
+    platform.acts = False
+    await MessagePass(platform).run_once()
     assert platform.calls == []
     await _assert_row(platform, since, {**late, **EXPIRED})
 
@@ -2653,11 +2678,49 @@ async def test_a_notice_whose_window_closes_behind_a_page_is_still_sent(platform
     assert (platform.told_keys, logs) == ([A, B], [])
 
 
-async def test_a_notice_another_process_stamped_during_the_round_gets_no_time_of_this_one(
+def _while_a_is_told(platform: StandIn, meanwhile: Gate) -> None:
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if row.key == A:
+            await meanwhile()
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+
+
+def _adoptions(sent: Sequence[str]) -> list[str]:
+    """The writes that take a notice over as it is; to close one names its ending too."""
+    sets = [statement.split(" FROM ")[0] for statement in sent if "SET owner_key" in statement]
+    assert sets, "none of the writes was recognized"
+    return [one for one in sets if "ending=" not in one]
+
+
+async def test_what_a_process_leaves_behind_during_a_round_waits_for_the_next(
     platform: StandIn,
 ) -> None:
-    """It may have sent the notice, and died before it could say so: its window counts from its
-    own stamp, and is over when this round comes to the message."""
+    """B is older than C, whose window runs: C is not held up by it."""
+    await _start(
+        platform,
+        {
+            A: {**NOTICE, "created_at": _day(1)},
+            B: {**NOTICE, "created_at": _day(2), "owner_key": LIVE_WRITER},
+            C: {**OWED_SINCE_NOW, "created_at": _day(3)},
+        },
+    )
+    _while_a_is_told(platform, lambda: _the_other_dies(platform))
+    messages = MessagePass(platform, page_rows=1)
+    await messages.run_once()
+    assert platform.told_keys == [A, C]
+    await messages.run_once()
+    assert platform.told_keys == [A, C, B]
+
+
+async def test_a_notice_that_a_process_stamped_before_it_died_during_a_round_is_not_sent_again(
+    platform: StandIn,
+) -> None:
+    """It may have sent it, and died before it could say so. This round leaves it alone, and for
+    the next one its window, here of no length, is over."""
     await _start(
         platform,
         {
@@ -2665,26 +2728,40 @@ async def test_a_notice_another_process_stamped_during_the_round_gets_no_time_of
             B: {**NOTICE, "created_at": _day(2), "owner_key": LIVE_WRITER},
         },
     )
-    may_post = platform.may_post
 
-    async def while_the_other_sends(row: Owed) -> Literal["yes", "no", "unknown"]:
-        if row.key == A:
-            await _seen(platform, B, 0)
-            over = (await _read(platform, B))["pass_seen_at"] + timedelta(seconds=0.3)
-            while await _now(platform) <= over:
-                pass
-            await _the_other_dies(platform)
-        return await may_post(row)
+    async def stamps_and_dies() -> None:
+        await _seen(platform, B, 0)
+        await _the_other_dies(platform)
 
-    platform.may_post = while_the_other_sends
+    _while_a_is_told(platform, stamps_and_dies)
+    messages = MessagePass(platform, window_s=0, page_rows=1)
+    await messages.run_once()
+    left = await _read(platform, B)
+    assert (left["owner_key"], left["ending"]) == (LIVE_WRITER, NOTICE["ending"])
+    assert left["pass_seen_at"] is not None
     with statements(platform.sessions.kw["bind"]) as sent:
-        await MessagePass(platform, window_s=0.3, page_rows=1).run_once()
+        await messages.run_once()
     assert B not in platform.told_keys
-    writes = [statement.split(" FROM ")[0] for statement in sent if "SET owner_key" in statement]
-    assert writes and all("ending=" in write for write in writes), (
-        "closed without having been adopted, so not for being two windows late"
-    )
     assert (await _read(platform, B))["ending"] == "expired"
+    assert _adoptions(sent) == []
+
+
+async def test_a_stamp_from_during_the_round_is_judged_on_its_own_clock(platform: StandIn) -> None:
+    """Another process put it on a dead one's notice. The window, of no length, is over at once,
+    which as of the round's first page it would not be."""
+    await _start(
+        platform,
+        {
+            A: {**NOTICE, "created_at": _day(1)},
+            B: {**NOTICE, "created_at": _day(2), "owner_key": DEAD_WRITER},
+        },
+    )
+    _while_a_is_told(platform, lambda: _seen(platform, B, 0))
+    with statements(platform.sessions.kw["bind"]) as sent:
+        await MessagePass(platform, window_s=0, page_rows=1).run_once()
+    assert B not in platform.told_keys
+    assert (await _read(platform, B))["ending"] == "expired"
+    assert _adoptions(sent) == []
 
 
 async def test_a_failure_is_recorded_once_in_a_round_of_several_pages(platform: StandIn) -> None:

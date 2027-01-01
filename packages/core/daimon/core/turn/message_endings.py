@@ -30,7 +30,7 @@ from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext,
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, NamedTuple, Protocol, cast
 from uuid import UUID
 
 import structlog
@@ -60,6 +60,7 @@ from daimon.core.stores.message_endings import (
     take_over,
     uncertain,
 )
+from daimon.core.stores.message_workers import others_alive
 from sqlalchemy import ColumnElement, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -657,6 +658,14 @@ _LAST_TRIES_S = 1.5
 _CANCEL_S = 0.5
 
 
+class _Began(NamedTuple):
+    """The bound of a round's pages, and the other processes that its first transaction found
+    alive right after."""
+
+    at: datetime
+    others: Collection[int]
+
+
 class MessagePass:
     """The periodic pass of one process over one platform's messages."""
 
@@ -974,19 +983,21 @@ class MessagePass:
 
         All pages have one bound on `created_at`, the moment of the first, or a steady stream
         would keep the round going for ever. What is owed is judged when its page is read: a
-        message from before that moment that is committed late joins where it is ahead. A window
-        that had started by then is judged as of that moment: the rows of an earlier page can
-        take longer than a window, and must not silence the ones behind them.
+        message from before that moment that is committed late joins where it is ahead. What belongs
+        to a process that the first page's transaction found alive is in no page, also when that
+        process dies during the round: the next round has it. A window that had started by the
+        bound is judged as of it: the rows of an earlier page can take longer than a window, and
+        must not silence the ones behind them, up to the limit that `_still_owed` sets.
         Nothing is carried over: after a page that failed the next round starts afresh, and a
         notice behind that page whose window has closed meanwhile is then closed unsent.
         """
         self._page = 1
         is_alive, is_writer = await self._standing()
         await self._retry_records()
-        as_of: datetime | None = None
+        began: _Began | None = None
         last: Owed | None = None
         while is_alive and await self._may_scan():
-            as_of, page = await self._read_page(as_of, last)
+            began, page = await self._read_page(began, last)
             if last is None and not self._frozen:
                 await self._sweep(page)
             await self._visit_all(page, is_writer=is_writer)
@@ -1006,17 +1017,21 @@ class MessagePass:
         return answer and not self._frozen
 
     async def _read_page(
-        self, as_of: datetime | None, last: Owed | None
-    ) -> tuple[datetime, list[Owed]]:
-        async def read(session: AsyncSession) -> tuple[datetime, list[Owed]]:
-            moment = as_of or await database_time(session)
-            return moment, await scan(
+        self, began: _Began | None, last: Owed | None
+    ) -> tuple[_Began, list[Owed]]:
+        async def read(session: AsyncSession) -> tuple[_Began, list[Owed]]:
+            me = self._platform.me
+            first = began or _Began(
+                await database_time(session), await others_alive(session, me=me)
+            )
+            return first, await scan(
                 session,
                 self._platform.rows,
-                me=self._platform.me,
+                me=me,
                 scope=self._platform.in_scope(),
                 window_s=self._window_s,
-                as_of=moment,
+                as_of=first.at,
+                spared=first.others,
                 after=last,
                 limit=self._page_rows,
             )
@@ -1290,7 +1305,13 @@ class MessagePass:
         if not await self._step(
             row.key,
             lambda session: expire(
-                session, rows, keys, me=me, owner=owner, window_s=self._window_s
+                session,
+                rows,
+                keys,
+                me=me,
+                owner=owner,
+                window_s=self._window_s,
+                proceed=None if row.mine else platform.may_act,
             ),
         ):
             return "nothing"
