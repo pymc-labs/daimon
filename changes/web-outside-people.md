@@ -5,4 +5,5 @@
   still manage agents, channels and workspace settings. If Daimon cannot check
   someone's roles, it tells them how to get help. The same restriction applies,
   on shared pages too, when Slack records someone as belonging to another
-  workspace, even with the setting off.
+  workspace, even with the setting off. A person's own profile opens even when
+  Daimon cannot read the access settings.

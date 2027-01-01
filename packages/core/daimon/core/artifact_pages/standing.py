@@ -16,7 +16,7 @@ from daimon.core.access_policy import standing_of
 from daimon.core.channel_audience import audience_mode
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores import web_people as people_store
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import internal_role_ids
 from daimon.core.stores.workspace_members import list_chat_standings
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +35,7 @@ async def outsider_accounts(
     if not discord or await audience_mode(session, FeaturePlace(tenant_id, "discord")) != "on":
         return frozenset(outsiders)
     # No internal role configured, or none mirrored for the member: an outsider (fail closed).
-    internal = (await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids
+    internal = await internal_role_ids(session, tenant_id=tenant_id)
     outsiders |= {c.account_id for c in discord if standing_of(c.role_ids, internal) != "internal"}
     return frozenset(outsiders)
 
