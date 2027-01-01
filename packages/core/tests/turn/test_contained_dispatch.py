@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from daimon.core._models import Account, GeminiRecord, PlatformPrincipal, Tenant
-from daimon.core.contained_run import RunIdentity
+from daimon.core.contained_run import ContainedGrant, RunIdentity, authority
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import contained_sessions
 from daimon.core.stores.gemini_runtime_state import delete_records_for_account
@@ -43,6 +43,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..conftest import wait_for_pg_blocker
+from ..test_contained_run import WATCH_SESSION, watch_run
 
 FACTS = DispatchFacts("first", "env-1", None)
 OFFLINE: dict[str, JsonValue] = {"sources": [], "network": "disabled"}
@@ -181,7 +182,7 @@ def _driver(rig: Rig, check: ContainedDispatch) -> tuple[GeminiManagedAgents, Sc
     return driver, scope
 
 
-async def _create(driver: GeminiManagedAgents, scope: Scope) -> ResourceRef:
+async def _create(driver: GeminiManagedAgents, scope: Scope, key: str = "session") -> ResourceRef:
     """Make the run's session, held to a grant without tools."""
     agent = await driver.agents.create(
         scope,
@@ -206,7 +207,7 @@ async def _create(driver: GeminiManagedAgents, scope: Scope) -> ResourceRef:
         config_revision=1,
         extensions={SESSION_NAMESPACE: extension},
     )
-    return (await driver.sessions.create(scope, spec, key="session")).ref
+    return (await driver.sessions.create(scope, spec, key=key)).ref
 
 
 async def test_the_driver_makes_the_environment_the_check_allows(workers: Rig) -> None:
@@ -300,6 +301,24 @@ async def test_no_environment_is_made_after_the_run_lost_its_authority(rig: Rig)
     assert rig.posts == []
 
 
+@pytest.mark.parametrize("delivery", ["new_thread", "thread"])
+async def test_a_watch_report_is_refused_until_its_chat_session_is_given(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, delivery: str
+) -> None:
+    """A live report with its authority. The watch's own change turns this round."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    async with rig.sessions.begin() as db:
+        run = await watch_run(db, delivery)
+        assert await authority(db, None, run, session_id=WATCH_SESSION)
+    watch = replace(rig, run=run)
+    check = watch.check()
+    await check.session("first")
+    with dispatching(FACTS), pytest.raises(ContainmentRefused) as refused:
+        await watch.transport(check).create_environment(OFFLINE)
+    assert refused.value.reason == "watch_report: the run's authority ended"
+    assert watch.posts == []
+
+
 async def test_a_refusing_gate_is_a_refusal_before_the_post(rig: Rig) -> None:
     check = rig.check()
     await check.session("first")
@@ -329,11 +348,10 @@ async def test_a_second_session_needs_its_announcement(rig: Rig) -> None:
         pytest.raises(ContainmentRefused, match="not a session of the run"),
     ):
         await rig.transport(check).create_environment(OFFLINE)
-    check.replacing("unknown")
-    with pytest.raises(ContainmentRefused):
+    with check.replacing("unknown"), pytest.raises(ContainmentRefused):
         await check.session("second")
-    check.replacing("first")
-    await check.session("second")
+    with check.replacing("first"):
+        await check.session("second")
     with pytest.raises(ContainmentRefused):
         await check.session("third")
     async with rig.sessions() as db:
@@ -342,6 +360,60 @@ async def test_a_second_session_needs_its_announcement(rig: Rig) -> None:
         ("first", None),
         ("second", "first"),
     ]
+
+
+async def test_an_announcement_serves_one_session_and_ends_with_its_block(rig: Rig) -> None:
+    check = rig.check()
+    await check.session("first")
+    with pytest.raises(OSError, match="lost"), check.replacing("first"):
+        raise OSError("lost")
+    with pytest.raises(ContainmentRefused, match="the run has another session"):
+        await check.session("second")
+    with check.replacing("first"):
+        with pytest.raises(RuntimeError, match="already announced"), check.replacing("first"):
+            pass
+        await check.session("second")
+        with pytest.raises(ContainmentRefused, match="the run has another session"):
+            await check.session("third")
+
+
+async def test_an_announcement_is_over_when_its_create_was_already_made(workers: Rig) -> None:
+    """A worker made the run's second session and was lost. Another repeats that create, so the
+    driver registers no session; its next create is not announced."""
+    driver, scope = _driver(workers, lost := workers.check())
+    first = await _create(driver, scope, "k1")
+    with lost.replacing(first.id):
+        second = await _create(driver, scope, "k2")
+    check = workers.check()
+    driver, scope = _driver(workers, check)
+    with check.replacing(first.id):
+        assert (await _create(driver, scope, "k2")).id == second.id
+    with pytest.raises(ContainmentRefused) as refused:
+        await _create(driver, scope, "k3")
+    assert refused.value.reason == "private_job: the run has another session"
+    async with workers.sessions() as db:
+        rows = await contained_sessions.of_run(db, workers.run)
+    assert [(row.session_id, row.replaces) for row in rows] == [
+        (first.id, None),
+        (second.id, first.id),
+    ]
+
+
+async def test_a_grant_is_there_from_its_verification_until_it_is_cleared(rig: Rig) -> None:
+    check = rig.check()
+    check.hold = ContainedHold(rig.run)
+    grant = ContainedGrant(
+        "private_job", frozenset({"now"}), frozenset(), (), (), (), "agent_one", "https://a.invalid"
+    )
+    with pytest.raises(ContainmentRefused) as refused:
+        check.granted()
+    assert refused.value.reason == "private_job: no verified grant"
+    check.verified(grant, "agents/one")
+    assert check.granted() is grant
+    assert check.hold.current().agent == "agents/one"
+    check.hold.clear()
+    with pytest.raises(ContainmentRefused, match="private_job: no verified grant"):
+        check.granted()
 
 
 async def test_another_accounts_run_has_none_of_the_sessions(rig: Rig) -> None:
@@ -354,19 +426,21 @@ async def test_another_accounts_run_has_none_of_the_sessions(rig: Rig) -> None:
     assert await other.owns("first") is False
     with pytest.raises(ContainmentRefused, match="the run has another session"):
         await other.session("first")
-    other.replacing("first")
-    with pytest.raises(ContainmentRefused, match="the run has another session"):
+    with (
+        other.replacing("first"),
+        pytest.raises(ContainmentRefused, match="the run has another session"),
+    ):
         await other.session("second")
     assert await rig.check().owns("first") is True
 
 
-async def test_another_workers_check_reads_the_same_rows(rig: Rig) -> None:
-    await rig.check().session("first")
-    recovered = rig.check()
+async def test_another_workers_check_reads_the_same_rows(workers: Rig) -> None:
+    await workers.check().session("first")
+    recovered = workers.check()
     assert await recovered.owns("first") is True
     assert await recovered.owns("second") is False
     with pytest.raises(ContainmentRefused):
         await recovered.session("second")
     with dispatching(FACTS):
-        await rig.transport(recovered).create_environment(OFFLINE)
-    assert rig.posts == [("environments", OFFLINE)]
+        await workers.transport(recovered).create_environment(OFFLINE)
+    assert workers.posts == [("environments", OFFLINE)]

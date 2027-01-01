@@ -45,7 +45,10 @@ def contained_environment(name: str) -> EnvironmentSpec:
 
 
 class ContainedDispatch:
-    """The provider transport's check for one contained run (`ContainedCheck`)."""
+    """The provider transport's check for one contained run (`ContainedCheck`).
+
+    A watch report is refused, as one whose authority ended: that asks for the chat session the
+    report is delivered in, which this check gets with the watch's own change."""
 
     def __init__(
         self,
@@ -64,8 +67,17 @@ class ContainedDispatch:
     def granted(self) -> ContainedGrant:
         return self.hold.current().grant
 
-    def replacing(self, session_id: str | None) -> None:
+    @contextmanager
+    def replacing(self, session_id: str | None) -> Iterator[None]:
+        """A create that is repeated registers no session, and one may fail before it does: the
+        announcement ends with the block either way."""
+        if self._replaces is not None:
+            raise RuntimeError("a replacement is already announced")
         self._replaces = session_id
+        try:
+            yield
+        finally:
+            self._replaces = None
 
     async def owns(self, session_id: str | None) -> bool:
         if session_id is None:
@@ -74,7 +86,9 @@ class ContainedDispatch:
             return await contained_sessions.get(db, self._run, session_id=session_id) is not None
 
     async def session(self, session_id: str) -> None:
-        """Called inside the driver's own transaction, and the only one of these that is."""
+        """Called inside the driver's own transaction, and the only one of these that opens a
+        connection there. A self-hosted environment is asked there too: it has no session yet,
+        so it is refused before one is opened."""
         replaces, self._replaces = self._replaces, None
         with self._checking(session_id):
             async with self._sessionmaker.begin() as db:

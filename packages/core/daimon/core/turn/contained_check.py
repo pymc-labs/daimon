@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -49,8 +50,9 @@ class ContainedCheck(DispatchCheck, Protocol):
         """The grant the session is made from; refuses while none is verified."""
         ...
 
-    def replacing(self, session_id: str | None) -> None:
-        """Announce that the next session takes over from this one of the same run."""
+    def replacing(self, session_id: str | None) -> AbstractContextManager[None]:
+        """Announce, for one create inside the block, that the session it makes takes over from
+        this one of the same run."""
         ...
 
     async def owns(self, session_id: str | None) -> bool:
