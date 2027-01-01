@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import runpy
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
-from daimon.core._models import WatchFiring
-from daimon.core.stores.domain import WatchRow
+from daimon.core._models import TaskContinuation, Watch, WatchFiring
+from daimon.core.stores.domain import TaskContinuationRow, WatchDelivery, WatchRow
+from daimon.core.stores.watches import (
+    WatchEdit,
+    get_firing,
+    get_watch,
+    pause_watch,
+    set_watch_control,
+    update_watch,
+)
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -248,15 +257,141 @@ async def install_firing_trigger(session: AsyncSession) -> None:
 
 
 def add_firing(
-    session: AsyncSession, wake_key: uuid.UUID, watch: WatchRow, events: list[dict[str, Any]]
+    session: AsyncSession,
+    wake_key: uuid.UUID,
+    watch: WatchRow,
+    events: list[dict[str, Any]],
+    *,
+    generation: int = 1,
 ) -> None:
-    """The firing the ingress port records for wake `wake_key`, without the port."""
+    """The firing the ingress port records for wake `wake_key`, without the port: the
+    `generation` of the key that signed it, 0 for a poll."""
     session.add(
         WatchFiring(
             wake_key=wake_key,
             watch_id=watch.id,
             revision=watch.revision,
-            generation=1,
+            generation=generation,
             events=events,
         )
     )
+
+
+async def add_due_report(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    owner_account_id: uuid.UUID,
+    owner_external_id: str,
+    platform: str,
+    parent_channel_id: str,
+    thread_id: str,
+    agent_id: str,
+    agent_name: str,
+    delivery: WatchDelivery,
+) -> TaskContinuationRow:
+    """A polled watch made in `thread_id`, with one report due."""
+    await install_poll_ports(session)
+    await set_watch_control(session, scope="global", enabled=True)
+    watch = Watch(
+        tenant_id=tenant_id,
+        owner_account_id=owner_account_id,
+        owner_external_id=owner_external_id,
+        platform=platform,
+        parent_channel_id=parent_channel_id,
+        thread_id=thread_id,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        session_id=None,
+        delivery=delivery,
+        instructions="Report changes.",
+        producer=f"poll:{uuid.uuid4()}",
+        page_id=uuid.uuid4(),
+        source="poll",
+        source_state={"tool": "read_thread", "arguments": {"thread_id": "4243"}, "interval": 3600},
+        rule={"projection": ".rows", "kind": "change"},
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+    )
+    session.add(watch)
+    await session.flush()
+    await session.refresh(watch)
+    return await _add_report(session, WatchRow.model_validate(watch))
+
+
+async def add_next_report(session: AsyncSession, row: TaskContinuationRow) -> TaskContinuationRow:
+    """The next report of the watch `row` fired for, as that watch is now."""
+    return await _add_report(session, await _watch_of(session, row))
+
+
+async def _watch_of(session: AsyncSession, row: TaskContinuationRow) -> WatchRow:
+    firing = await get_firing(session, row.idempotency_key)
+    assert firing is not None
+    watch = await get_watch(session, firing.watch_id)
+    assert watch is not None
+    return watch
+
+
+async def _add_report(session: AsyncSession, watch: WatchRow) -> TaskContinuationRow:
+    wake = TaskContinuation(
+        tenant_id=watch.tenant_id,
+        attended=False,
+        platform=watch.platform,
+        parent_channel_id=watch.parent_channel_id,
+        thread_id=watch.thread_id,
+        requester_account_id=watch.owner_account_id,
+        requester_external_user_id=watch.owner_external_id,
+        target_ma_agent_id=watch.agent_id,
+        target_name=watch.agent_name,
+        requested_work=None,
+        reason="watch_report",
+        idempotency_key=uuid.uuid4(),
+        available_at=datetime.now(UTC),
+    )
+    session.add(wake)
+    await session.flush()
+    await session.refresh(wake)
+    add_firing(session, wake.idempotency_key, watch, [], generation=0)
+    await session.flush()
+    return TaskContinuationRow.model_validate(wake)
+
+
+async def owner_acts(
+    session: AsyncSession, row: TaskContinuationRow, act: Literal["pauses", "edits"]
+) -> None:
+    """The owner pauses the watch `row` fired for, or gives it other instructions."""
+    watch = await _watch_of(session, row)
+    if act == "pauses":
+        return await pause_watch(session, watch.id)
+    await update_watch(
+        session,
+        watch.id,
+        tenant_id=watch.tenant_id,
+        owner_account_id=watch.owner_account_id,
+        expected_revision=watch.revision,
+        edit=WatchEdit(instructions="Report deletions."),
+        now=datetime.now(UTC),
+    )
+
+
+async def watch_as_seen(
+    session: AsyncSession, row: TaskContinuationRow
+) -> tuple[str, str | None, str, int]:
+    """The watch `row` fired for: its status, the reason its owner is told, its instructions
+    and its revision."""
+    watch = await _watch_of(session, row)
+    told = watch.source_state.get("reason")
+    return watch.status, None if told is None else str(told), watch.instructions, watch.revision
+
+
+async def make_unreadable(session: AsyncSession, table: str) -> None:
+    """Every read of `table` fails from here on, until `make_readable`."""
+    # A table with no columns in its place: with none, reads would find the `public` one.
+    await session.execute(text(f"ALTER TABLE {table} RENAME TO {table}_away"))
+    await session.execute(text(f"CREATE TABLE {table} ()"))
+
+
+async def make_readable(session: AsyncSession, table: str) -> None:
+    """Undo `make_unreadable`, if it ran."""
+    if await session.scalar(text("SELECT to_regclass(:away)"), {"away": f"{table}_away"}):
+        await session.execute(text(f"DROP TABLE {table}"))
+        await session.execute(text(f"ALTER TABLE {table}_away RENAME TO {table}"))

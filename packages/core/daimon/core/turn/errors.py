@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import sys
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal
 
@@ -149,6 +150,55 @@ class AdmissionDenied(DaimonError):
         self.site: str | None = raise_site() if reason == "backend_unsupported" else None
 
 
+#: What each reason is about. Nothing looks it up while a turn runs: a last check is sorted by
+#: the question it was asking (`turn.output.WITHHOLDS_ANSWER`), and the tests hold each question
+#: to its own kind, so `admission.decide_who_may` refuses for `who_may` reasons only.
+REASON_KINDS: Final[Mapping[AdmissionDenialReason, Literal["who_may", "money", "setup"]]] = {
+    "balance_depleted": "money",
+    "cap_exceeded": "money",
+    "channel_budget_exceeded": "money",
+    "allowance_exhausted": "money",
+    "provider_hold_cap_reached": "money",
+    "provider_daily_cap_reached": "money",
+    "provider_daily_ceiling_reached": "money",
+    "provider_price_unavailable": "money",
+    "backend_unsupported": "setup",
+    "provider_setup_pending": "setup",
+    "invoker_not_allowed": "who_may",
+    # Could not tell who may (`is_decided`).
+    "membership_unavailable": "who_may",
+    "several_agents": "who_may",
+    "not_their_space": "who_may",
+    "no_private_agent": "who_may",
+    "outside_private_place": "who_may",
+    "writers_none": "who_may",
+    "runs_elsewhere": "who_may",
+    "own_agents_only": "who_may",
+    "client_requester": "who_may",
+}
+
+
+def is_decided(refusal: Exception) -> bool:
+    """Whether a check that raised this found the access gone, and did not just fail to tell:
+    a membership lookup or a room's facts that could not be read, or any other fault."""
+    if isinstance(refusal, AdmissionDenied):
+        return refusal.reason != "membership_unavailable"
+    return isinstance(refusal, DmSourceSealedError) and refusal.confirmed
+
+
+class OutputRefused(DaimonError):
+    """A turn ran, and its finished answer may not leave; `refusal` is what its last check
+    raised. Nothing may run the turn again, whatever a retry of the check would say."""
+
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__(f"finished answer withheld: {type(refusal).__name__}")
+        self.refusal = refusal
+
+    @property
+    def decided(self) -> bool:
+        return is_decided(self.refusal)
+
+
 class AudienceUnconfirmed(DaimonError):
     """The output gate could not confirm who can read the room before a progress update.
 
@@ -180,7 +230,12 @@ class DmSourceSealedError(DaimonError):
 
     The DM path catches it and quarantines the conversation (its copied
     context and sessions), exactly as when the seal is found before admission.
+    `confirmed` is False when the room's facts could not be read, so it only counts as shared.
     """
+
+    def __init__(self, message: str, *, confirmed: bool = True) -> None:
+        super().__init__(message)
+        self.confirmed = confirmed
 
 
 class MissingTurnConfigError(DaimonError):

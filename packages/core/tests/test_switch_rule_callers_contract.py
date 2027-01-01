@@ -815,6 +815,15 @@ _ADDED_RULES = {
         dynamic_reasons="membership_unavailable or invoker_not_allowed",
     ),
     (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.require_insider",
+    ): ProviderRule(
+        "unrelated",
+        "raises",
+        "current membership lookup",
+        dynamic_reasons="membership_unavailable or invoker_not_allowed",
+    ),
+    (
         "packages/adapters/teams/daimon/adapters/teams/app.py",
         "TeamsApp._run_turn_observed_guarded",
     ): ProviderRule(
@@ -888,11 +897,14 @@ _ADDED_RULES = {
     (CORE + "turn/admission.py", "_tightened_hold"): ProviderRule(
         "unrelated", "raises", "current DM source hold", dynamic_reasons="client_requester"
     ),
-    (CORE + "turn/admission.py", "_decide_again"): ProviderRule(
-        "runtime",
+    (CORE + "turn/admission.py", "decide_who_may"): ProviderRule(
+        "unrelated",
         "raises",
-        "current policy, membership, and backend revision",
+        "current policy, membership, and source room",
         dynamic_reasons="membership_unavailable or invoker_not_allowed",
+    ),
+    (CORE + "turn/admission.py", "decide_next_input"): ProviderRule(
+        "runtime", "raises", "current backend revision and configured providers"
     ),
     (CORE + "turn/admission.py", "require_current_spend"): ProviderRule(
         "unrelated",
@@ -1113,7 +1125,7 @@ _EXTRA_RULES = {
     ): ProviderRule("runtime", "raises", "current Discord turn or delivery permission"),
     (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
-        "DaimonBot._run_watch_report.run_turn",
+        "DaimonBot._run_watch_report.refuse_dm_report",
     ): ProviderRule("runtime", "raises", "current Discord turn or delivery permission"),
     (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
@@ -1147,10 +1159,6 @@ _EXTRA_RULES = {
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
-        "_refuse_watch_dm_access",
-    ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
-    (
-        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "_watch_of",
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
@@ -1160,6 +1168,10 @@ _EXTRA_RULES = {
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.still_open",
+    ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.still_due",
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
@@ -1204,6 +1216,9 @@ _EXTRA_RULES = {
     ),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): ProviderRule(
         "runtime", "raises", "current watch owner, delivery, or turn state"
+    ),
+    ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): ProviderRule(
+        "runtime", "raises", "current private conversation permission and agent choice"
     ),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): ProviderRule(
         "runtime", "raises", "current private conversation permission and agent choice"
@@ -1324,8 +1339,8 @@ _SITE_COUNTS = {
     ),
     (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
-        "DaimonBot._run_watch_report.run_turn",
-    ): (1, 0),
+        "DaimonBot._run_watch_report.refuse_dm_report",
+    ): (2, 0),
     (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
         "DirectMessageCog._turn",
@@ -1363,10 +1378,6 @@ _SITE_COUNTS = {
         "packages/adapters/discord/daimon/adapters/discord/watch_access.py",
         "require_watch_thread_access",
     ): (1, 0),
-    (
-        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
-        "_refuse_watch_dm_access",
-    ): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "_watch_of"): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "deliver_dm_report"): (
         2,
@@ -1380,6 +1391,14 @@ _SITE_COUNTS = {
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.still_open",
     ): (2, 0),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.require_insider",
+    ): (2, 1),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.still_due",
+    ): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "open_report_thread"): (
         5,
         0,
@@ -1416,6 +1435,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/continuity/watch_turn.py", "pause_for_lost_access"): (1, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): (3, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (2, 0),
+    ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "start_cold_dm"): (1, 0),
     ("packages/core/daimon/core/door_comparison.py", "require_current_permission"): (1, 0),
@@ -1454,7 +1474,8 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/admission.py", "turn_start_hold"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_backend_origin"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_tightened_hold"): (1, 1),
-    ("packages/core/daimon/core/turn/admission.py", "_decide_again"): (4, 1),
+    ("packages/core/daimon/core/turn/admission.py", "decide_who_may"): (3, 1),
+    ("packages/core/daimon/core/turn/admission.py", "decide_next_input"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "require_current_spend"): (2, 1),
     ("packages/core/daimon/core/turn/admission.py", "require_run_agent"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "require_tool_limits_hold"): (1, 0),

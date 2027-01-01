@@ -12,6 +12,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
+import structlog
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import (
@@ -36,6 +37,8 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn_origin import current_execution_origin_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_log = structlog.get_logger(__name__)
 
 
 def watch_delivery_scope(watch: WatchRow) -> Literal["dm", "new_thread", "thread"]:
@@ -220,12 +223,26 @@ LOST_ACCESS = "Watch paused: you can no longer post where it reports."
 
 
 async def pause_for_lost_access(
-    sessions: async_sessionmaker[AsyncSession], row: TaskContinuationRow
+    sessions: async_sessionmaker[AsyncSession],
+    row: TaskContinuationRow,
+    reason: str = LOST_ACCESS,
 ) -> AdmissionDenied:
-    """Pause the watch `row` fired for: its owner proved to lose the reporting place.
-    Returns the refusal that settles the wake; a chat adapter's per-report recheck raises it."""
-    async with sessions.begin() as db:
-        firing = await get_firing(db, row.idempotency_key)
-        if firing is not None:
-            await pause_watch(db, firing.watch_id, reason=LOST_ACCESS)
+    """Pause the watch `row` fired for: its owner proved to lose the reporting place. A watch
+    its owner paused or changed since it fired is left as it is.
+
+    Returns the refusal that settles the wake; a chat adapter's per-report recheck raises it.
+    It stands also when the pause cannot be written: the next report is refused at its start,
+    and pauses the watch then."""
+    try:
+        async with sessions.begin() as db:
+            firing = await get_firing(db, row.idempotency_key)
+            if firing is not None:
+                await pause_watch(db, firing.watch_id, reason=reason, at_revision=firing.revision)
+    except Exception as error:
+        _log.warning(
+            "watch_report.pause_failed",
+            tenant_id=str(row.tenant_id),
+            row_id=str(row.id),
+            error=type(error).__name__,
+        )
     return AdmissionDenied(reason="invoker_not_allowed")

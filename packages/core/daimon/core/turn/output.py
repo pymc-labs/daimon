@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Final, Literal
 
 from daimon.core.access_policy import place_thread_id
 from daimon.core.audience_gate import (
@@ -18,9 +19,67 @@ from daimon.core.audience_gate import (
 )
 from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED, ROOM_ACCESS_CHANGED, audience_refusal
 from daimon.core.channel_audience import AudienceMode, settled_audience
-from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
+from daimon.core.turn.errors import (
+    AdmissionDenied,
+    AudienceUnconfirmed,
+    is_decided,
+)
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+#: The pauses before a last access check that could not tell is asked again.
+FINAL_CHECK_RETRY_S = (1.0, 2.0)
+
+
+async def ask_until_decided[T](
+    check: Callable[[], Awaitable[T]], *, final: tuple[type[Exception], ...] = ()
+) -> T:
+    """`check`'s answer, asked again after each of `FINAL_CHECK_RETRY_S` while it only could not
+    tell (`is_decided`). What it raised last is raised, and one of `final` at once."""
+    for pause in (*FINAL_CHECK_RETRY_S, None):
+        try:
+            return await check()
+        except Exception as error:
+            if pause is None or isinstance(error, final) or is_decided(error):
+                raise
+            await asyncio.sleep(pause)
+    raise AssertionError("unreachable")
+
+
+type Question = Literal["turn", "access", "session", "money"]
+
+#: The questions of a watch's last check, and whether what one raises, a refusal or a fault,
+#: withholds a finished answer.
+WITHHOLDS_ANSWER: Final[Mapping[Question, bool]] = {
+    # Whether this is still that report's own turn.
+    "turn": True,
+    # Who may have the answer (`decide_who_may`).
+    "access": True,
+    # What the session's next input runs under (`decide_next_input`), and whether the session is
+    # still mounted for it. The next input asks again.
+    "session": False,
+    # Asked last: the answer is already paid for.
+    "money": False,
+}
+
+
+@dataclass
+class LastCheck:
+    """What a watch's last check was asking when it raised."""
+
+    asking: Question = "turn"
+
+
+def withholds_answer(*, asking: Question, failed: bool) -> bool:
+    """Whether what a turn's last check raised, while `asking`, keeps its answer from a caller
+    that takes it from the turn's state. Among watches only a report in direct messages does; the
+    others deliver through the lifecycle, which nothing raised here passes
+    (`test_watch_reports_out_of_money`).
+
+    A turn that `failed` has no answer to withhold and ends as its failure; the next one asks
+    who may have it at its start.
+    """
+    return not failed and WITHHOLDS_ANSWER[asking]
 
 
 @dataclass
@@ -30,6 +89,9 @@ class OutputAuthorization:
     #: The refusal that set `failed`. Every later output is refused with its reason and
     #: detail, so the turn's end says why (`close` leaves none: a plain refusal).
     refusal: AdmissionDenied | None = None
+    #: Whether a refusal that only could not tell is asked again at the next output. Set for a
+    #: watch, whose last check is retried; the room gate keeps every refusal (see `check`).
+    asks_again_when_undecided: bool = False
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def check(self) -> None:
@@ -47,8 +109,9 @@ class OutputAuthorization:
                 # confirmed in time (so nothing after it is half-delivered or reordered).
                 # Transport errors, and a skipped progress update (`AudienceUnconfirmed`),
                 # refuse this output and leave later delivery free to check again.
-                self.failed = True
-                self.refusal = refusal
+                if is_decided(refusal) or not self.asks_again_when_undecided:
+                    self.failed = True
+                    self.refusal = refusal
                 raise
 
     def close(self) -> None:

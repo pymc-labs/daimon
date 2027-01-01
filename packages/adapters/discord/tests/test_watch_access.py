@@ -6,11 +6,17 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from daimon.adapters.discord import watch_access
-from daimon.adapters.discord.watch_access import require_watch_thread_access
+from daimon.adapters.discord.watch_access import (
+    require_watch_parent_access,
+    require_watch_thread_access,
+)
 from daimon.core.bot_access import BotAccessUnavailable
 from daimon.core.stores import watches
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.testing.factories import make_tenant
+from daimon.testing.watch_fixtures import add_due_report, owner_acts, watch_as_seen
 
 from .watch_fixtures import WatchDiscordRest, enrolled_page_watch
 
@@ -273,3 +279,49 @@ async def test_the_bots_own_lockout_waits_but_never_hides_an_owner_who_lost_acce
     async with factory() as db:
         current = await watches.get_watch(db, watch.id)
     assert (current.status == "paused") is not waits, "only a wait leaves the watch running"
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize(
+    ("act", "seen"),
+    [
+        ("pauses", ("paused", "owner_paused", "Report changes.", 2)),
+        ("edits", ("active", None, "Report deletions.", 2)),
+    ],
+)
+@pytest.mark.parametrize("asks", [require_watch_thread_access, require_watch_parent_access])
+async def test_the_watch_its_owner_changed_during_the_check_stays_as_they_left_it(
+    db_session_factory, asks, act, seen
+):
+    """The owner acts while Discord is asked, and Discord then says they left the server."""
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db, platform="discord", workspace_id="710000099")
+        owner = await get_or_create_platform_principal(
+            db, tenant_id=tenant.id, platform="discord", external_id="555"
+        )
+        row = await add_due_report(
+            db,
+            tenant_id=tenant.id,
+            owner_account_id=owner.account_id,
+            owner_external_id="555",
+            platform="discord",
+            parent_channel_id="4241",
+            thread_id="4242",
+            agent_id="ag_target",
+            agent_name="target-agent",
+            delivery="new_thread",
+        )
+    client = discord.Client(intents=discord.Intents.none())
+    rest = WatchDiscordRest(client)
+
+    async def left(*_ids):
+        async with db_session_factory.begin() as db:
+            await owner_acts(db, row, act)
+        raise discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10007})
+
+    rest.http.get_member.side_effect = left
+    with pytest.raises(AdmissionDenied) as refused:
+        await asks(db_session_factory, row, client)
+    assert refused.value.reason == "invoker_not_allowed"
+    async with db_session_factory() as db:
+        assert await watch_as_seen(db, row) == seen

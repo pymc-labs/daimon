@@ -51,7 +51,7 @@ COVERED = {
     f"{D}/routine_delivery.py::make_discord_poster._dm_fallback": "_server(",
     f"{D}/routine_delivery.py::make_discord_poster._post": "small_line",
     f"{D}/timer_delivery.py::deliver_dm_timer.owner_dm": "small_line",
-    f"{D}/watch_delivery.py::deliver_dm_report": "small_line",
+    f"{D}/watch_delivery.py::deliver_dm_report.opened": "small_line",
     f"{D}/workflow_cards.py::card_sender.send": "dm_card(",
     f"{D}/workflow_delivery.py::make_discord_workflow_poster.place": "post_words(",
     f"{M}/tools/secret_shares.py::share_secret_with_impl.send": "server=",

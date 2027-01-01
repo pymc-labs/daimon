@@ -35,6 +35,23 @@ class MembershipResolver(Protocol):
         ...
 
 
+class OneLookup:
+    """One fresh lookup of each person, for the questions of a single check: they judge the
+    same answer, and nothing is asked until the first of them needs it."""
+
+    def __init__(self, resolver: MembershipResolver) -> None:
+        self._resolver = resolver
+        self._found: dict[MembershipKey, Membership] = {}
+
+    async def resolve(
+        self, tenant_id: UUID, guild_id: str, user_id: str, *, require_fresh: bool = False
+    ) -> Membership:
+        key = (tenant_id, guild_id, user_id)
+        if key not in self._found:
+            self._found[key] = await self._resolver.resolve(*key, require_fresh=True)
+        return self._found[key]
+
+
 type MembershipKey = tuple[UUID, str, str]
 type MembershipFetch = Callable[[UUID, str, str], Awaitable[Membership]]
 

@@ -141,6 +141,7 @@ daimon.core.turn.admission.admit_impl
 daimon.core.turn.admission.reauthorize
 daimon.core.turn.admission.reauthorize_in_room
 daimon.core.turn.admission.decide_before_send
+daimon.core.turn.admission.decide_who_may
 daimon.core.direct_messages.require_dm_enabled
 daimon.core.direct_messages.admit_cold_dm
 daimon.core.turn.admission.select_skills

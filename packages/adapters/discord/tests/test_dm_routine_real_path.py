@@ -7,14 +7,15 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
+import discord
 import httpx
 import jwt
 import pytest
@@ -30,9 +31,11 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 )
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.routine_delivery import make_discord_routine_poster
+from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.scheduler.main import _build_fire
 from daimon.core import direct_messages
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
 from daimon.core.call_place import of_routine
 from daimon.core.config import DirectMessagePolicy, McpIdentitySettings, Settings
@@ -40,11 +43,13 @@ from daimon.core.connections import declared
 from daimon.core.connections.access import list_shares, spaces_of
 from daimon.core.connections.agent_use import AgentUse, agent_use, owner_turn
 from daimon.core.connections.turn_line import routine_line
+from daimon.core.continuity.watch_reports import dispatch_watch_report
 from daimon.core.direct_messages import (
     admit_cold_dm,
     reply_to_dm_result,
     start_cold_dm,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -67,16 +72,19 @@ from daimon.core.stores.agent_memory_stores import (
 )
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
+    dm_enabled,
     get_conversation,
     set_dm_agent_name,
     set_dm_enabled,
 )
+from daimon.core.stores.dm_access import set_grant
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
     AgentSandboxPin,
     FeatureTarget,
     Role,
     RoutineRow,
+    TaskContinuationRow,
     pin_json,
 )
 from daimon.core.stores.feature_values import set_feature_value
@@ -84,22 +92,45 @@ from daimon.core.stores.identity import find_platform_principal, get_or_create_p
 from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.spaces import put_named_spaces
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenant_ledger import get_channel_spend
 from daimon.core.stores.thread_sessions import get_live_thread_session
+from daimon.core.stores.watches import (
+    WatchEdit,
+    get_firing,
+    get_watch,
+    pause_watch,
+    update_watch,
+)
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import unattended
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.outcomes import current_outcome
 from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.db import build_test_engine
-from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
+from daimon.testing.factories import (
+    make_channel_budget,
+    make_ledger_entry,
+    make_tenant,
+    make_tenant_config,
+    mark_principal_foreign,
+)
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience
 from daimon.testing.shared_connections import FakeServer, share_connection
 from daimon.testing.shared_connections import tool as listed_tool
 from daimon.testing.shared_helpers import door_settings
 from daimon.testing.stored_rows import mark_flow_completed
 from daimon.testing.turn_router import turn_events
+from daimon.testing.watch_fixtures import (
+    add_due_report,
+    add_next_report,
+    make_readable,
+    make_unreadable,
+    owner_acts,
+    watch_as_seen,
+)
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     MARouter,
@@ -109,9 +140,13 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
     sse_response,
 )
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.engine import ExceptionContext
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
+
+from .harness import make_bot
 
 # Routine fires collect generated files; skip the real 6 s settle wait.
 pytestmark = pytest.mark.usefixtures("instant_routine_file_settle")
@@ -403,9 +438,21 @@ class Harness:
         self.tenant = tenant
         self.upstream = upstream
         self.members: dict[str, bool] = {OWNER_A: True, OWNER_B: True}
+        self.roles: dict[str, tuple[str, ...]] = {}
+        self.failing_member_fetches = 0
+        self.forbidden_member_fetches = 0
+        #: What happens while Discord fails to open the owner's DM, one failure each.
+        self.failing_dm_opens: list[Callable[[], Awaitable[None]]] = []
+        #: What happens while Discord opens it, and then does.
+        self.during_dm_opens: list[Callable[[], Awaitable[None]]] = []
+        #: What happens once a part of a report has reached the owner, one part each.
+        self.after_parts: list[Callable[[], Awaitable[None]]] = []
 
         async def membership(_tenant: object, _guild: str, user_id: str) -> Membership:
-            return Membership(is_member=self.members.get(user_id, False))
+            return Membership(
+                is_member=self.members.get(user_id, False),
+                role_ids=self.roles.get(user_id, ()),
+            )
 
         self.resolver = CachedMembershipResolver(membership)
         self.gated: list[str] = []
@@ -2789,3 +2836,727 @@ async def test_a_private_flip_without_revision_stops_delivery(harness: Harness) 
 
     await harness.deliver(fetch_channel=no_channel, open_dm=open_dm, files=False)
     assert not sent
+
+
+WATCHED_ROOM = "4241"
+
+
+async def _due_dm_report(harness: Harness) -> TaskContinuationRow:
+    """A watch made in `WATCHED_ROOM` that reports in its owner's DM, with one report due."""
+    async with harness.factory.begin() as db:
+        return await add_due_report(
+            db,
+            tenant_id=harness.tenant.id,
+            owner_account_id=harness.accounts[OWNER_A],
+            owner_external_id=OWNER_A,
+            platform="discord",
+            parent_channel_id=WATCHED_ROOM,
+            thread_id="4242",
+            agent_id="ag_daimon",
+            agent_name="daimon",
+            delivery="dm",
+        )
+
+
+def _report_bot(harness: Harness, parts: list[str]) -> Any:
+    """The bot on this database; `parts` is what reaches the owner's DM, cards as their text."""
+    runtime = DiscordRuntime(
+        settings=harness.settings,
+        anthropic=harness.upstream.client,
+        sessionmaker=harness.factory,
+        notebook_rate_limiter=cast(Any, None),
+        billing_config=None,
+        deployment_default=DeploymentDefault(),
+        resolver_cache=new_resolver_cache(),
+        turn_deps=harness.deps,
+    )
+    bot: Any = make_bot(runtime)
+    bot.runtime = runtime
+    bot.membership_resolver = harness.resolver
+
+    async def send(content: str = "", *, view: Any = None, **_options: object) -> Any:
+        parts.append(content if view is None else "\n".join(component_text(view.to_components())))
+        if harness.after_parts:
+            await harness.after_parts.pop(0)()
+        return SimpleNamespace(id=len(parts), channel=SimpleNamespace(id=1))
+
+    async def fetch_member(_user: int) -> Any:
+        if harness.failing_member_fetches:
+            harness.failing_member_fetches -= 1
+            raise discord.DiscordServerError(cast(Any, SimpleNamespace(status=503, reason="")), "")
+        if harness.forbidden_member_fetches:
+            harness.forbidden_member_fetches -= 1
+            raise discord.Forbidden(cast(Any, SimpleNamespace(status=403, reason="")), "")
+        return SimpleNamespace(bot=False, create_dm=create_dm)
+
+    async def create_dm() -> Any:
+        if harness.failing_dm_opens:
+            await harness.failing_dm_opens.pop(0)()
+            raise discord.DiscordServerError(cast(Any, SimpleNamespace(status=503, reason="")), "")
+        if harness.during_dm_opens:
+            await harness.during_dm_opens.pop(0)()
+        return SimpleNamespace(send=send)
+
+    bot.get_guild = lambda _guild: SimpleNamespace(
+        get_member=lambda _user: None, fetch_member=fetch_member, name="Acme"
+    )
+    return bot
+
+
+async def _offer_dm_report(harness: Harness, row: TaskContinuationRow) -> list[str]:
+    """One offer through the dispatcher and the bot's own report runner: what the owner got."""
+    parts: list[str] = []
+    bot = _report_bot(harness, parts)
+    await dispatch_watch_report(
+        harness.factory,
+        row,
+        run_report=bot._run_watch_report,
+        dispatch_errors=(discord.HTTPException,),
+    )
+    return parts
+
+
+async def _report_end(
+    harness: Harness, row: TaskContinuationRow
+) -> tuple[str, str | None, str, str | None]:
+    """How its wake ended, and its watch with the reason its owner is told."""
+    async with harness.factory() as db:
+        wake = await get_continuation(db, idempotency_key=row.idempotency_key)
+        firing = await get_firing(db, row.idempotency_key)
+        assert wake is not None and firing is not None
+        watch = await get_watch(db, firing.watch_id)
+    assert watch is not None
+    told = watch.source_state.get("reason")
+    return wake.status, wake.skip_reason, watch.status, None if told is None else str(told)
+
+
+class _Unreachable(dict[str, bool]):
+    """Member lookups that fail: the next `failures` of them, then answer as before."""
+
+    def __init__(self, failures: int = 1000) -> None:
+        super().__init__({OWNER_A: True, OWNER_B: True})
+        self.failures = failures
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if self.failures:
+            self.failures -= 1
+            raise httpx.ConnectError("member lookup is down")
+        return super().get(key, default)
+
+
+def _members_now(harness: Harness, members: dict[str, bool]) -> None:
+    harness.members = members
+    harness.resolver.invalidate_guild(str(GUILD))
+
+
+def _rooms(facts: RoomFacts) -> dict[str, audience_facts.StoredRoom]:
+    """The watched room and the public thread in it where the watch was made."""
+    return {
+        WATCHED_ROOM: audience_facts.StoredRoom(facts),
+        "4242": audience_facts.StoredRoom(facts, parent_id=WATCHED_ROOM, public_thread=True),
+    }
+
+
+async def _know_the_rooms(harness: Harness) -> None:
+    """The server holds its rooms to their audience, and knows who reads the watched one."""
+    now = datetime.now(UTC)
+    harness.roles[OWNER_A] = (*harness.roles.get(OWNER_A, ()), INTERNAL_ROLE)
+    async with harness.factory.begin() as db:
+        await hold_audience(db, harness.tenant.id)
+        await workspace_members.upsert_member(
+            db,
+            tenant_id=harness.tenant.id,
+            platform_user_id=OWNER_A,
+            is_admin=False,
+            now=now,
+            role_ids=[INTERNAL_ROLE],
+        )
+        await audience_facts.publish_facts(
+            db,
+            tenant_id=harness.tenant.id,
+            rooms=_rooms(RoomFacts(contained=False, narrow=False)),
+            now=now,
+            fresh_until=now + timedelta(hours=1),
+        )
+
+
+async def _hold_audience_for(harness: Harness, change: str) -> None:
+    """The workspace as `change` needs it: `audience_hold` on, or in the mode it ends with."""
+    if change == "room_sealed" or not change.startswith(("room", "internal_role", "held")):
+        return
+    await _know_the_rooms(harness)
+    for mode in ("shadow", "off"):
+        if change.endswith(mode):
+            async with harness.factory.begin() as db:
+                await set_feature_value(
+                    db,
+                    tenant_id=harness.tenant.id,
+                    target=FeatureTarget("workspace"),
+                    key="audience_hold",
+                    value=mode,
+                    set_by=None,
+                    surface="chat",
+                )
+
+
+#: The table whose reads fail after each of these changes.
+_UNREADABLE = {
+    "budget_unreadable": "channel_budgets",
+    "tool_rules_unreadable": "agent_tool_rules",
+    "grant_unreadable": "dm_agent_grants",
+}
+
+
+async def _readable_again(harness: Harness, table: str) -> None:
+    async with harness.factory.begin() as db:
+        await make_readable(db, table)
+
+
+async def _while_it_was_written(harness: Harness, change: str) -> None:
+    if change == "one_lookup_failed":
+        return _members_now(harness, _Unreachable(1))
+    if change in ("member_lookup_down", "held_lookup_down"):
+        return _members_now(harness, _Unreachable())
+    if change in ("one_member_fetch_failed", "member_fetch_down"):
+        harness.failing_member_fetches = 1 if change == "one_member_fetch_failed" else 1000
+        return
+    if change in ("one_member_fetch_forbidden", "member_fetch_forbidden"):
+        harness.forbidden_member_fetches = 1 if change == "one_member_fetch_forbidden" else 1000
+        return
+    if change == "internal_role_unknown_shadow":
+        # Only the delivery's own question: the turn's, asked right after, finds them again.
+        return _members_now(harness, _Unreachable(1))
+    if change.startswith("internal_role"):
+        # Nobody tells the membership cache, nor the member mirror.
+        harness.roles[OWNER_A] = ()
+        return
+    now = datetime.now(UTC)
+    async with harness.factory.begin() as db:
+        if table := _UNREADABLE.get(change):
+            await make_unreadable(db, table)
+        if change == "rooms_unknown":
+            # Long enough ago that no turn waits for them to come back.
+            await audience_facts.retire_facts(
+                db, tenant_id=harness.tenant.id, now=now - timedelta(minutes=5)
+            )
+        if change == "room_shared":
+            await audience_facts.publish_facts(
+                db,
+                tenant_id=harness.tenant.id,
+                rooms=_rooms(RoomFacts(contained=True, narrow=True)),
+                now=now,
+                fresh_until=now + timedelta(hours=1),
+            )
+        if change == "room_sealed":
+            policy = TenantAccessPolicy(sealed_channel_ids=(WATCHED_ROOM,))
+            await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
+        elif change == "dms_off":
+            await set_dm_enabled(db, tenant_id=harness.tenant.id, enabled=False)
+        elif change == "owner_is_marked_foreign":
+            await mark_principal_foreign(db, account_id=harness.accounts[OWNER_A])
+        elif change == "agent_kept_to_a_room":
+            policy = TenantAccessPolicy(agent_rules={"daimon": AgentRule(runs_in=(WATCHED_ROOM,))})
+            await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
+        elif change == "memory_read_only":
+            await set_workspace_feature(
+                db,
+                None,
+                tenant_id=harness.tenant.id,
+                platform="discord",
+                key="dm_memory_read_only",
+                value="on",
+                account_id=None,
+                surface="cli",
+            )
+        elif change == "budget_used_up":
+            await make_channel_budget(
+                db,
+                tenant=harness.tenant,
+                platform="discord",
+                channel_id=WATCHED_ROOM,
+                limit_usd=Decimal("1"),
+            )
+            await make_ledger_entry(
+                db, tenant=harness.tenant, delta_usd=Decimal("-1"), channel_id=WATCHED_ROOM
+            )
+
+
+_REPORT = '-# Watch "Report changes." in Acme\n\nsecret rows'
+_ROOM_CLOSED = (
+    "cancelled",
+    "watch_revoked",
+    "paused",
+    "Watch paused: it can no longer report in your DMs.",
+)
+# Nobody could tell, so it is withheld and never written a second time; the watch goes on.
+_NOT_ALLOWED = ("skipped", "admission_denied:invoker_not_allowed", "active", None)
+_COULD_NOT_TELL = ("skipped", "final_check_failed", "active", None)
+
+
+@pytest.mark.parametrize(
+    ("change", "delivered", "end"),
+    [
+        ("none", [_REPORT], ("delivered", None, "active", None)),
+        # Paid for, and its access had just passed.
+        ("budget_used_up", [_REPORT], ("delivered", None, "active", None)),
+        ("budget_unreadable", [_REPORT], ("delivered", None, "active", None)),
+        ("one_lookup_failed", [_REPORT], ("delivered", None, "active", None)),
+        ("member_lookup_down", [], _COULD_NOT_TELL),
+        ("one_member_fetch_failed", [_REPORT], ("delivered", None, "active", None)),
+        ("member_fetch_down", [], _COULD_NOT_TELL),
+        ("one_member_fetch_forbidden", [_REPORT], ("delivered", None, "active", None)),
+        ("member_fetch_forbidden", [], _COULD_NOT_TELL),
+        # The settings a session is prepared with (`require_prepared_settings`). Memory says
+        # nothing of who may read the answer.
+        ("memory_read_only", [_REPORT], ("delivered", None, "active", None)),
+        # Read only to prepare the next input: its failure says nothing of the reader either.
+        ("tool_rules_unreadable", [_REPORT], ("delivered", None, "active", None)),
+        (
+            "agent_kept_to_a_room",
+            [],
+            ("skipped", "admission_denied:runs_elsewhere", "active", None),
+        ),
+        # The mark Slack and Teams give a guest; on Discord the internal role decides.
+        (
+            "owner_is_marked_foreign",
+            [],
+            ("skipped", "admission_denied:client_requester", "active", None),
+        ),
+        ("internal_role_lost", [], _NOT_ALLOWED),
+        ("internal_role_lost_shadow", [_REPORT], ("delivered", None, "active", None)),
+        ("internal_role_lost_off", [_REPORT], ("delivered", None, "active", None)),
+        ("rooms_known", [_REPORT], ("delivered", None, "active", None)),
+        ("rooms_unknown", [], _COULD_NOT_TELL),
+        ("room_shared", [], _ROOM_CLOSED),
+        ("room_sealed", [], _ROOM_CLOSED),
+        (
+            "dms_off",
+            [],
+            ("cancelled", "watch_revoked", "paused", "Watch paused: Daimon DMs are off here."),
+        ),
+    ],
+)
+async def test_a_dm_report_leaves_only_if_its_last_check_passes(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    delivered: list[str],
+    end: tuple[str, str | None, str, str | None],
+) -> None:
+    """Something changes after the provider answered and before the answer leaves."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+    await _hold_audience_for(harness, change)
+    if change == "tool_rules_unreadable":
+        harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
+
+    async def answered(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        async for chunk in answer("secret rows")(upstream, sid):
+            await _while_it_was_written(harness, change)
+            yield chunk
+
+    harness.upstream.scripts = [answered]
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        try:
+            with capture_logs() as logs:
+                parts = await _offer_dm_report(harness, row)
+        finally:
+            if table := _UNREADABLE.get(change):
+                await _readable_again(harness, table)
+    if change in _UNREADABLE:
+        refused = [e["error_type"] for e in logs if e["event"] == "turn.final_output_refused"]
+        assert refused == ["ProgrammingError"], "the last check could not read it"
+    if change == "one_lookup_failed":
+        assert cast(_Unreachable, harness.members).failures == 0, "the lookup failed once"
+    if change == "one_member_fetch_failed":
+        assert harness.failing_member_fetches == 0, "the fetch failed once"
+    assert (parts, await _report_end(harness, row)) == (delivered, end)
+    assert harness.upstream.creates == 1
+
+
+async def test_a_dm_report_whose_session_died_ends_as_a_failed_turn_and_never_runs_again(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chat turn gets a replacement session here; a report gets none. The dead session also
+    fails the last check, which says nothing of the owner."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+    harness.upstream.kill_first_send = True
+    parts = await _offer_dm_report(harness, row)
+    end = await _report_end(harness, row)
+    assert (parts, end) == ([], ("skipped", "dispatch_failed", "active", None))
+    assert harness.upstream.creates == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "later"),
+    [
+        # Refused at its start; the poll's own membership check is what pauses the watch.
+        ("owner_left", ("skipped", "admission_denied:invoker_not_allowed", "active", None)),
+        ("room_sealed", _ROOM_CLOSED),
+    ],
+)
+async def test_a_dm_report_whose_turn_failed_ends_as_that_and_the_next_one_is_refused(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, change: str, later: tuple[str | None, ...]
+) -> None:
+    """A failed turn has no answer to withhold, so access lost meanwhile is for the next one."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+
+    async def failed(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        await upstream.wait(lambda: bool(upstream.events(sid, "user.message")))
+        if change == "owner_left":
+            _members_now(harness, {})
+        else:
+            await _while_it_was_written(harness, change)
+        error = {
+            "type": "session.error",
+            "id": "evt_error",
+            "processed_at": datetime.now(UTC).isoformat(),
+            "error": {
+                "type": "model_rate_limited_error",
+                "message": "rate limited",
+                "retry_status": {"type": "terminal"},
+            },
+        }
+        idle = turn_events(agent_text="", event_id_suffix=f"_{sid}")[-1]
+        assert idle["type"] == "session.status_idle"
+        upstream.state.events.setdefault(sid, []).extend([error, idle])
+        yield sse_response([error, idle]).content
+
+    harness.upstream.scripts = [failed]
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        parts = await _offer_dm_report(harness, row)
+    failed_turn = ("skipped", "dispatch_failed", "active", None)
+    assert (parts, await _report_end(harness, row)) == ([], failed_turn)
+
+    async with harness.factory.begin() as db:
+        again = await add_next_report(db, row)
+    parts = await _offer_dm_report(harness, again)
+    assert (parts, await _report_end(harness, again)) == ([], later)
+    assert harness.upstream.creates == 1, "the next one ran no turn"
+
+
+_DMS_OFF = ("cancelled", "watch_revoked", "paused", "Watch paused: Daimon DMs are off here.")
+_NO_GRANT = (
+    "cancelled",
+    "watch_revoked",
+    "paused",
+    "Watch paused: you can no longer get DMs from Daimon here.",
+)
+_DELIVERED = ("delivered", None, "active", None)
+
+
+@pytest.mark.parametrize(
+    ("when", "change", "end"),
+    [
+        ("opening", "nothing", _DELIVERED),
+        ("opening", "owner_pauses", ("cancelled", "watch_revoked", "paused", "owner_paused")),
+        ("opening", "owner_edits", ("cancelled", "watch_revoked", "active", None)),
+        ("opening", "dms_off", _DMS_OFF),
+        ("opening", "grant_lost", _NO_GRANT),
+        ("opening", "grant_role_lost", _NO_GRANT),
+        ("opening", "allowed_role_lost", _NOT_ALLOWED),
+        ("opening", "room_sealed", _ROOM_CLOSED),
+        ("opening", "room_shared", _ROOM_CLOSED),
+        ("opening", "rooms_unknown", _COULD_NOT_TELL),
+        ("opening", "one_lookup_failed", _DELIVERED),
+        ("opening", "member_lookup_down", _COULD_NOT_TELL),
+        ("opening", "member_fetch_down", _COULD_NOT_TELL),
+        ("opening", "grant_unreadable", _COULD_NOT_TELL),
+        ("opening", "internal_role_lost", _NOT_ALLOWED),
+        ("opening", "held_lookup_down", _COULD_NOT_TELL),
+        ("opened", "nothing", _DELIVERED),
+        ("opened", "owner_pauses", ("cancelled", "watch_revoked", "paused", "owner_paused")),
+        ("opened", "owner_edits", ("cancelled", "watch_revoked", "active", None)),
+        ("opened", "dms_off", _DMS_OFF),
+        ("opened", "grant_lost", _NO_GRANT),
+        ("opened", "room_sealed", _ROOM_CLOSED),
+        ("opened", "internal_role_lost", _NOT_ALLOWED),
+        ("opened", "internal_role_lost_shadow", _DELIVERED),
+        ("opened", "internal_role_lost_off", _DELIVERED),
+        ("opened", "held_lookup_down", _COULD_NOT_TELL),
+        ("opened", "internal_role_unknown_shadow", _DELIVERED),
+        ("opened", "one_member_fetch_forbidden", _DELIVERED),
+        ("opened", "member_fetch_forbidden", _COULD_NOT_TELL),
+        ("between_parts", "nothing", _DELIVERED),
+        ("between_parts", "internal_role_lost", _NOT_ALLOWED),
+        ("between_parts", "grant_role_lost", _NO_GRANT),
+        ("between_parts", "allowed_role_lost", _NOT_ALLOWED),
+        ("between_parts", "room_sealed", _ROOM_CLOSED),
+        ("between_parts", "room_shared", _ROOM_CLOSED),
+    ],
+)
+async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    change: str,
+    end: tuple[str, str | None, str, str | None],
+) -> None:
+    """The owner or an admin acts while Discord fails to open the direct message, while it
+    opens it, or once the first part is there. Nobody tells the membership cache of a role that is gone."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+    harness.roles[OWNER_A] = ("700",)
+    await _hold_audience_for(harness, change)
+    if change == "allowed_role_lost":
+        policy = TenantAccessPolicy(invoker_role_ids=("700",))
+        async with harness.factory.begin() as db:
+            await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
+
+    async def grant(*, out: tuple[str, ...] = ()) -> None:
+        # Naming a role makes every check look the owner's roles up.
+        listed = change == "grant_role_lost"
+        alone = change in ("held_lookup_down", "internal_role_unknown_shadow")
+        async with harness.factory.begin() as db:
+            await set_grant(
+                db,
+                tenant_id=harness.tenant.id,
+                agent_name="daimon",
+                who="listed" if listed else "excluded",
+                user_ids=out,
+                # Where the audience is held, that alone makes every check look them up.
+                group_ids=("700",) if listed else () if alone else ("888",),
+                set_by=None,
+                now=datetime.now(UTC),
+            )
+
+    await grant()
+
+    async def meanwhile() -> None:
+        if change == "grant_lost":
+            return await grant(out=(OWNER_A,))
+        if change.endswith("role_lost"):
+            harness.roles[OWNER_A] = ()
+            return
+        if change not in ("nothing", "owner_pauses", "owner_edits"):
+            return await _while_it_was_written(harness, change)
+        if change != "nothing":
+            async with harness.factory.begin() as db:
+                await owner_acts(db, row, "pauses" if change == "owner_pauses" else "edits")
+
+    if when == "opening":
+        harness.failing_dm_opens = [meanwhile]
+        text, whole = "secret rows", 1
+    elif when == "opened":
+        harness.during_dm_opens = [meanwhile]
+        text, whole = "secret rows", 1
+    else:
+        harness.after_parts = [meanwhile]
+        text, whole = "secret rows " * 200, 2
+    harness.upstream.scripts = [answer(text)]
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        try:
+            parts = await _offer_dm_report(harness, row)
+        finally:
+            if table := _UNREADABLE.get(change):
+                await _readable_again(harness, table)
+    waiting = (harness.failing_dm_opens, harness.during_dm_opens, harness.after_parts)
+    assert waiting == ([], [], []), "it happened"
+    sent = whole if end == _DELIVERED else whole - 1
+    assert (len(parts), await _report_end(harness, row)) == (sent, end)
+    if change == "one_lookup_failed":
+        assert cast(_Unreachable, harness.members).failures == 0, "the second try could not tell"
+    assert harness.upstream.creates == 1
+    told = "Report deletions." if change == "owner_edits" else "Report changes."
+    stopped = end[2] == "paused" or change == "owner_edits"
+    async with harness.factory() as db:
+        seen = await watch_as_seen(db, row)
+    assert seen == (*end[2:], told, 2 if stopped else 1)
+
+
+@pytest.mark.parametrize(
+    ("change", "end", "fetches"),
+    [
+        # Nobody could tell: it waits for its next offer, as after a failed role lookup.
+        ("member_fetch_forbidden", ("pending", None, "active", None), 1),
+        ("held_lookup_down", ("pending", None, "active", None), 0),
+        ("internal_role_lost", _NOT_ALLOWED, 0),
+        ("internal_role_never_held", _NOT_ALLOWED, 0),
+    ],
+)
+async def test_a_report_whose_owner_may_not_be_written_to_runs_no_turn(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    end: tuple[str, str | None, str, str | None],
+    fetches: int,
+) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+    await _hold_audience_for(harness, change)
+    await _while_it_was_written(harness, change)
+    if change == "internal_role_never_held":
+        # The member mirror knows it too.
+        async with harness.factory.begin() as db:
+            await workspace_members.upsert_member(
+                db,
+                tenant_id=harness.tenant.id,
+                platform_user_id=OWNER_A,
+                is_admin=False,
+                now=datetime.now(UTC),
+                role_ids=[],
+            )
+    assert await _offer_dm_report(harness, row) == []
+    assert await _report_end(harness, row) == end
+    assert harness.upstream.creates == 0
+    left = harness.forbidden_member_fetches
+    assert (1000 - left if left else 0) == fetches
+
+
+async def test_a_refusal_stands_when_its_pause_cannot_be_written(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct messages go off while one is opened. The pause fails in the database, and before
+    anything else is asked they are on again."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+    failed: list[str] = []
+
+    async def dms(*, on: bool) -> None:
+        async with harness.factory.begin() as db:
+            await set_dm_enabled(db, tenant_id=harness.tenant.id, enabled=on)
+
+    async def off() -> None:
+        async with harness.factory.begin() as db:
+            await db.execute(
+                text(
+                    "CREATE FUNCTION no_pause() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$ BEGIN RAISE EXCEPTION 'no pause'; END $$"
+                )
+            )
+            await db.execute(
+                text(
+                    "CREATE TRIGGER no_pause BEFORE UPDATE ON watches FOR EACH ROW "
+                    "WHEN (NEW.status = 'paused') EXECUTE FUNCTION no_pause()"
+                )
+            )
+        await dms(on=False)
+
+    def on_again(context: ExceptionContext) -> None:
+        failed.append(type(context.original_exception).__name__)
+        await_only(dms(on=True))
+
+    engine = harness.factory.kw["bind"].sync_engine
+    harness.failing_dm_opens = [off]
+    harness.upstream.scripts = [answer("secret rows")]
+    event.listen(engine, "handle_error", on_again)
+    try:
+        with monkeypatch.context() as quick, capture_logs() as logs:
+            quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+            parts = await _offer_dm_report(harness, row)
+    finally:
+        event.remove(engine, "handle_error", on_again)
+        async with harness.factory.begin() as db:
+            await db.execute(text("DROP TRIGGER IF EXISTS no_pause ON watches"))
+            await db.execute(text("DROP FUNCTION IF EXISTS no_pause()"))
+    assert len(failed) == 1, "the pause failed once"
+    async with harness.factory() as db:
+        assert await dm_enabled(db, tenant_id=harness.tenant.id), "they are on again"
+    assert (parts, await _report_end(harness, row)) == ([], _NOT_ALLOWED)
+    (told,) = [entry for entry in logs if entry["event"] == "watch_report.pause_failed"]
+    assert set(told) == {"event", "log_level", "tenant_id", "row_id", "error"}
+
+
+async def test_a_late_pause_leaves_the_owners_own_pause_as_it_is(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner pauses the watch while its report is written, and direct messages close too."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+
+    async def stopped(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        async for chunk in answer("secret rows")(upstream, sid):
+            async with harness.factory.begin() as db:
+                firing = await get_firing(db, row.idempotency_key)
+                assert firing is not None
+                await pause_watch(db, firing.watch_id)
+                await set_dm_enabled(db, tenant_id=harness.tenant.id, enabled=False)
+            yield chunk
+
+    harness.upstream.scripts = [stopped]
+    told: list[str] = []
+    bot = _report_bot(harness, told)
+    await dispatch_watch_report(
+        harness.factory,
+        row,
+        run_report=bot._run_watch_report,
+        dispatch_errors=(discord.HTTPException,),
+    )
+    await bot._poll_watch_import_notices()
+    end = ("cancelled", "watch_revoked", "paused", "owner_paused")
+    assert (told, await _report_end(harness, row)) == ([], end)
+    async with harness.factory() as db:
+        firing = await get_firing(db, row.idempotency_key)
+        assert firing is not None
+        watch = await get_watch(db, firing.watch_id)
+    assert watch is not None
+    assert (firing.revision, watch.revision) == (1, 2), "moved on once, by its owner"
+
+
+async def test_a_watch_edited_during_its_report_is_paused_by_its_next_one(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The edit's own report judged the old watch, so closing direct messages stops only it."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+
+    async def edited(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        async for chunk in answer("secret rows")(upstream, sid):
+            async with harness.factory.begin() as db:
+                firing = await get_firing(db, row.idempotency_key)
+                assert firing is not None
+                await update_watch(
+                    db,
+                    firing.watch_id,
+                    tenant_id=harness.tenant.id,
+                    owner_account_id=harness.accounts[OWNER_A],
+                    expected_revision=1,
+                    edit=WatchEdit(instructions="Report deletions."),
+                    now=datetime.now(UTC),
+                )
+                await set_dm_enabled(db, tenant_id=harness.tenant.id, enabled=False)
+            yield chunk
+
+    harness.upstream.scripts = [edited]
+    assert await _offer_dm_report(harness, row) == []
+    assert await _report_end(harness, row) == ("cancelled", "watch_revoked", "active", None)
+
+    async with harness.factory.begin() as db:
+        later = await add_next_report(db, row)
+    assert await _offer_dm_report(harness, later) == []
+    closed = ("cancelled", "watch_revoked", "paused", "Watch paused: Daimon DMs are off here.")
+    assert await _report_end(harness, later) == closed
+    assert harness.upstream.creates == 1, "the later report ran no turn"
+
+
+async def test_the_owner_of_a_withheld_report_is_told_that_its_watch_is_paused(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the bot's own notice poller, in the DM that did not get the report."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+
+    async def sealed(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
+        async for chunk in answer("secret rows")(upstream, sid):
+            await _while_it_was_written(harness, "room_sealed")
+            yield chunk
+
+    harness.upstream.scripts = [sealed]
+    told: list[str] = []
+    bot = _report_bot(harness, told)
+    await dispatch_watch_report(
+        harness.factory,
+        row,
+        run_report=bot._run_watch_report,
+        dispatch_errors=(discord.HTTPException,),
+    )
+    for _ in range(2):
+        await bot._poll_watch_import_notices()
+    assert told == [
+        'Your watch "Report changes." in Acme paused: it can no longer report in your DMs.'
+    ]

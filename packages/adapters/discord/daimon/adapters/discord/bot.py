@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -187,6 +187,7 @@ from daimon.core.continuity.scope_timers import DeliveryRetry, RunScopeTimer
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.continuity.watch_notices import poll_watch_notices
 from daimon.core.continuity.watch_reports import run_watch_report_poller
+from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.credential_form_expiry import run_credential_form_expiry_poller
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
@@ -5312,6 +5313,7 @@ class DaimonBot(commands.Bot):
     async def _run_watch_report(self, row: TaskContinuationRow, seed: str) -> None:
         """Run one started watch report into the owner's DM or a new thread."""
         from daimon.adapters.discord.watch_delivery import (
+            FinishedReport,
             deliver_dm_report,
             open_report_thread,
         )
@@ -5321,17 +5323,27 @@ class DaimonBot(commands.Bot):
             dm_watch_source,
             run_dm_watch,
         )
-        from daimon.core.stores.watches import get_firing, get_watch, pause_watch
+        from daimon.core.stores.watches import get_firing, get_watch
         from daimon.core.turn.admission import DmSource
 
         async with self.runtime.sessionmaker() as db:
             firing = await get_firing(db, row.idempotency_key)
             watch = None if firing is None else await get_watch(db, firing.watch_id)
-        if watch is None:
+        if firing is None or watch is None:
             raise AdmissionDenied(reason="runs_elsewhere")
         if watch_delivery_scope(watch) == "dm":
 
-            async def run_turn(current: WatchRow) -> str:
+            async def refuse_dm_report(error: DirectMessageAccessRevoked) -> NoReturn:
+                log.info("watch_report.dm_refused", reason=error.reason)
+                if error.reason in ("dm_disabled", "source_sealed", "dm_gone"):
+                    raise await pause_for_lost_access(
+                        self.runtime.sessionmaker,
+                        row,
+                        "Watch paused: it can no longer report in your DMs.",
+                    ) from None
+                raise AdmissionDenied(reason="invoker_not_allowed") from None
+
+            async def run_turn(current: WatchRow) -> FinishedReport:
                 async with self.runtime.sessionmaker() as session:
                     standing = await requester_standing(
                         session,
@@ -5365,16 +5377,15 @@ class DaimonBot(commands.Bot):
                         open_dm=self._watch_report_dm_opener(current.owner_external_id),
                     )
                 except DirectMessageAccessRevoked as error:
-                    log.info("watch_report.dm_refused", reason=error.reason)
-                    if error.reason in ("dm_disabled", "source_sealed", "dm_gone"):
-                        async with self.runtime.sessionmaker.begin() as db:
-                            await pause_watch(
-                                db,
-                                current.id,
-                                reason="Watch paused: it can no longer report in your DMs.",
-                            )
-                    raise AdmissionDenied(reason="invoker_not_allowed") from None
-                return reply.text
+                    await refuse_dm_report(error)
+
+                async def may_leave() -> None:
+                    try:
+                        await reply.may_leave()
+                    except DirectMessageAccessRevoked as error:
+                        await refuse_dm_report(error)
+
+                return FinishedReport(reply.text, may_leave)
 
             await deliver_dm_report(
                 self.runtime.sessionmaker,

@@ -3,8 +3,11 @@ one thread per fire, and never picked up by the thread wake path."""
 
 from __future__ import annotations
 
+import ast
+import inspect
+import textwrap
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,18 +17,20 @@ import pytest
 from daimon.adapters.discord import watch_access, watch_delivery
 from daimon.adapters.discord.watch_access import require_watch_parent_access
 from daimon.adapters.discord.watch_delivery import (
+    FinishedReport,
     deliver_dm_report,
     open_report_thread,
     report_thread_name,
 )
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.continuity import watch_turn
 from daimon.core.continuity.wakes import list_dispatchable_wakes, list_due_wake_threads
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import watches
 from daimon.core.stores.domain import TaskContinuationRow, WatchDelivery, WatchFiringRow, WatchRow
 from daimon.core.stores.task_continuations import get_continuation, list_due_watch_report_rows
 from daimon.core.stores.thread_sessions import get_live_thread_session, mark_dead
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, OutputRefused
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -118,7 +123,8 @@ def dm_store(monkeypatch):
         created_at=NOW,
     )
 
-    async def pause(db, watch_id, *, reason="owner_paused"):
+    async def pause(db, watch_id, *, reason="owner_paused", at_revision=None):
+        assert (watch_id, at_revision) == (watch.id, 1), "the firing's watch and revision"
         state.paused.append(reason)
 
     monkeypatch.setattr(watch_delivery, "get_firing", AsyncMock(return_value=firing))
@@ -134,7 +140,12 @@ def dm_store(monkeypatch):
     monkeypatch.setattr(
         watch_delivery, "watch_seed", AsyncMock(side_effect=lambda *_a, **_k: state.seed)
     )
-    monkeypatch.setattr(watch_delivery, "pause_watch", pause)
+    monkeypatch.setattr(watch_turn, "get_firing", AsyncMock(return_value=firing))
+    monkeypatch.setattr(watch_turn, "pause_watch", pause)
+    state.audience = "off"
+    monkeypatch.setattr(  # patch-ok: no database here; test_dm_routine_real_path.py reads it
+        watch_delivery, "audience_mode", AsyncMock(side_effect=lambda *_: state.audience)
+    )
     state.granted = True
     state.admits = AsyncMock(side_effect=lambda *_a, **_k: state.granted)
     monkeypatch.setattr(watch_delivery, "sender_admission", state.admits)
@@ -144,7 +155,7 @@ def dm_store(monkeypatch):
 def _ports(*, text="report", present=None, allowed=("555",)):
     dm = SimpleNamespace(send=AsyncMock())
     return dict(
-        run_turn=AsyncMock(return_value=text),
+        run_turn=AsyncMock(return_value=FinishedReport(text, AsyncMock())),
         open_dm=AsyncMock(return_value=dm),
         member_present=AsyncMock(side_effect=present or (lambda *_: True)),
         dm_policy=lambda _tenant: DirectMessagePolicy(
@@ -240,24 +251,194 @@ async def test_agent_grant_leaving_the_owner_out_runs_no_turn_and_pauses_the_wat
 
 
 @pytest.mark.parametrize(
-    ("answers", "reason", "turns", "chunks"),
+    ("answers", "ends", "turns", "chunks"),
     [
-        ([None], "membership_unavailable", 0, 0),
-        ([True, None], "invoker_not_allowed", 1, 0),
-        ([True, True, None], "invoker_not_allowed", 1, 1),
+        ([None], AdmissionDenied, 0, 0),
+        ([True, None, None, None], OutputRefused, 1, 0),
+        ([True, True, None, None, None], OutputRefused, 1, 0),
+        ([True, True, True, None, None, None], OutputRefused, 1, 1),
+        ([True, None, True, None, True, None, None, True], None, 1, 2),
     ],
 )
-async def test_failed_role_lookup_only_retries_before_the_turn(
-    dm_store, answers, reason, turns, chunks
+async def test_a_failed_role_lookup_is_asked_again_once_the_turn_ran(
+    dm_store, monkeypatch, answers, ends, turns, chunks
 ):
+    """Before the turn the report goes back to wait. After it the lookup is asked three times,
+    then the rest is withheld as undecided: never as a refusal of the owner."""
     dm_store.admits.side_effect = answers
-    ports, dm = _ports(text="word " * 1200)
-    with pytest.raises(AdmissionDenied) as refused:
-        await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
-    assert refused.value.reason == reason
+    ports, dm = _ports(text="word " * 700)
+    raised = None
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        try:
+            await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+        except (AdmissionDenied, OutputRefused) as error:
+            raised = error
+    assert (None if raised is None else type(raised)) is ends
+    if isinstance(raised, OutputRefused):
+        assert not raised.decided
+        raised = raised.refusal
+    assert raised is None or raised.reason == "membership_unavailable"
+    assert dm_store.admits.await_count == len(answers)
     assert ports["run_turn"].await_count == turns
     assert dm.send.await_count == chunks
     assert not dm_store.paused
+
+
+_DOWN = discord.DiscordServerError(MagicMock(status=503, reason="down"), "down")
+#: Discord does not let the bot look the member up, which says nothing of the member.
+_NO_LOOK = discord.Forbidden(MagicMock(status=403, reason="denied"), "denied")
+
+
+@pytest.mark.parametrize(
+    ("present", "opens", "reads", "chunks", "fails"),
+    [
+        ([True, _DOWN, True, True, True], [None], 5, 2, None),
+        ([True, _DOWN, _DOWN, _DOWN], [], 4, 0, OutputRefused),
+        ([True, _NO_LOOK, True, True, True], [None], 5, 2, None),
+        ([True, _NO_LOOK, _NO_LOOK, _NO_LOOK], [], 4, 0, OutputRefused),
+        ([True, True, _DOWN, True, True], [None], 5, 2, None),
+        ([True, True, _DOWN, _DOWN, _DOWN], [None], 5, 0, OutputRefused),
+        ([True, True, True, _DOWN, True], [None], 5, 2, None),
+        ([True, True, True, _DOWN, _DOWN, _DOWN], [None], 6, 1, OutputRefused),
+        ([True, True, True, True, True], [_DOWN, None], 5, 2, None),
+        ([True, True, True, True], [_DOWN, _DOWN, _DOWN], 4, 0, discord.DiscordServerError),
+        ([True, True, _DOWN, _DOWN], [_DOWN], 4, 0, OutputRefused),
+    ],
+    ids=[
+        "after_turn",
+        "after_turn_down",
+        "after_turn_forbidden_once",
+        "after_turn_forbidden",
+        "opened",
+        "opened_down",
+        "between",
+        "between_down",
+        "opening",
+        "opening_down",
+        "opening_then_member_down",
+    ],
+)
+async def test_a_failed_member_fetch_is_asked_again_once_the_turn_ran(
+    dm_store, monkeypatch, present, opens, reads, chunks, fails
+):
+    """Three tries in all, whichever of the two failed. The last failure says how it ends: a
+    check that could not tell withholds the report, an opening comes as Discord's own error."""
+    ports, dm = _ports(text="word " * 700)
+    ports["member_present"] = AsyncMock(side_effect=present)
+    ports["open_dm"] = AsyncMock(side_effect=[dm if error is None else error for error in opens])
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        with pytest.raises(fails) if fails else nullcontext():
+            await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert ports["member_present"].await_count == reads
+    assert ports["open_dm"].await_count == len(opens)
+    assert ports["run_turn"].await_count == 1
+    assert dm.send.await_count == chunks
+    assert not dm_store.paused
+
+
+def _before_each_step(source: str) -> list[tuple[str, str]]:
+    """Each place of `deliver_dm_report` that uses what opens the direct message or the direct
+    message itself, with the statement before it."""
+    found: list[tuple[str, str]] = []
+
+    def uses(node: ast.AST) -> list[str]:
+        called = {
+            id(n.func): ast.unparse(n.func) for n in ast.walk(node) if isinstance(n, ast.Call)
+        }
+        sends = [n for n in ast.walk(node) if isinstance(n, ast.Attribute) and id(n) in called]
+        reached = {id(n.value): called[id(n)] for n in sends}
+        return [
+            reached.get(id(n)) or called.get(id(n)) or f"{n.id} handed on"
+            for n in ast.walk(node)
+            if isinstance(n, ast.Name) and n.id in ("dm", "open_dm") and isinstance(n.ctx, ast.Load)
+        ]
+
+    def read(body: list[ast.stmt]) -> None:
+        before = ""
+        for node in body:
+            inner = [getattr(node, name, []) for name in ("body", "orelse", "finalbody")]
+            inner += [handler.body for handler in getattr(node, "handlers", [])]
+            if any(inner):
+                for each in inner:
+                    read(each)
+            else:
+                found.extend((use, before) for use in uses(node))
+            before = ast.unparse(node)
+
+    (function,) = ast.parse(textwrap.dedent(source)).body
+    assert isinstance(function, ast.AsyncFunctionDef)
+    read(function.body)
+    return found
+
+
+def test_the_opening_and_every_part_come_right_after_the_one_check():
+    source = inspect.getsource(deliver_dm_report)
+    assert _before_each_step(source) == [
+        ("open_dm", "guild = await may_send()"),
+        ("dm.send", "await ask_until_decided(may_send)"),
+    ]
+    planted = source.replace(
+        "        for chunk in", "        await dm.send(head)\n        for chunk in"
+    )
+    assert ("dm.send", "head = f'{small_line(label, server_of(str(guild)))}\\n\\n'") in (
+        _before_each_step(planted)
+    )
+
+
+@pytest.mark.parametrize(
+    ("audience", "named", "lookups"), [("off", False, 0), ("off", True, 3), ("on", True, 3)]
+)
+async def test_one_check_looks_the_owner_up_once_at_most(
+    dm_store, monkeypatch, audience, named, lookups
+):
+    """Three checks: before the turn, the opening and the only part. Each asks anew, and the
+    grant's roles and the internal one come from the same answer."""
+    dm_store.audience = audience
+    asked = []
+    judged = []
+
+    async def lookup(_tenant, _guild, user_id):
+        asked.append(user_id)
+        return Membership(is_member=True, role_ids=("staff",))
+
+    async def admits(*_args, groups, **_kwargs):
+        return not named or await groups("555", frozenset({"staff"})) == {"staff"}
+
+    async def outsider(_db, *, tenant_id, user_id, role_ids):
+        judged.append((user_id, role_ids))
+        return False
+
+    dm_store.admits.side_effect = admits
+    monkeypatch.setattr(watch_delivery, "owner_is_outsider", outsider)
+    ports, dm = _ports()
+    ports["membership_resolver"] = CachedMembershipResolver(lookup)
+    await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert dm.send.await_count == 1
+    assert asked == ["555"] * lookups
+    assert judged == ([("555", ("staff",))] * 3 if audience == "on" else [])
+
+
+@pytest.mark.parametrize(
+    ("audience", "ends"), [("off", None), ("shadow", None), ("on", AdmissionDenied)]
+)
+async def test_without_a_member_lookup_only_a_held_audience_refuses(dm_store, audience, ends):
+    dm_store.audience = audience
+    ports, dm = _ports()
+    ports["membership_resolver"] = None
+    with pytest.raises(ends) if ends else nullcontext():
+        await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert dm.send.await_count == (0 if ends else 1)
+    assert not dm_store.paused
+
+
+async def test_a_send_that_failed_is_never_sent_again(dm_store):
+    ports, dm = _ports()
+    dm.send.side_effect = _DOWN
+    with pytest.raises(discord.DiscordServerError):
+        await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert dm.send.await_count == 1
 
 
 async def test_dm_disabled_runs_no_turn_and_pauses_the_watch(dm_store):
@@ -281,7 +462,7 @@ async def test_blocked_recipient_gets_nothing_and_the_watch_pauses(dm_store):
 
 
 async def test_lost_membership_between_chunks_stops_the_rest(dm_store):
-    answers = iter([True, True, False])
+    answers = iter([True, True, True, False])
     ports, dm = _ports(text="word " * 1200, present=lambda *_: next(answers))
     with pytest.raises(AdmissionDenied):
         await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
@@ -404,7 +585,8 @@ async def test_recorded_thread_moved_elsewhere_is_refused(thread_store):
 def parent_rest(monkeypatch):
     paused: list[str] = []
 
-    async def pause(db, watch_id, *, reason="owner_paused"):
+    async def pause(db, watch_id, *, reason="owner_paused", at_revision=None):
+        assert at_revision == 1, "the firing's revision"
         paused.append(reason)
 
     monkeypatch.setattr(
@@ -416,9 +598,11 @@ def parent_rest(monkeypatch):
         watch_access, "protection_state", AsyncMock(return_value=SimpleNamespace(may_post=True))
     )
     monkeypatch.setattr(
-        watch_access, "get_firing", AsyncMock(return_value=SimpleNamespace(watch_id=uuid.uuid4()))
+        watch_turn,
+        "get_firing",
+        AsyncMock(return_value=SimpleNamespace(watch_id=uuid.uuid4(), revision=1)),
     )
-    monkeypatch.setattr(watch_access, "pause_watch", pause)
+    monkeypatch.setattr(watch_turn, "pause_watch", pause)
     client = discord.Client(intents=discord.Intents.none())
     rest = WatchDiscordRest(client)
     rest.permissions = discord.Permissions(

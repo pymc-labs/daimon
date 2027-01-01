@@ -107,12 +107,19 @@ from daimon.core.turn.admission import (
     AdmissionGrant,
     DmSource,
     admit,
+    decide_who_may,
     reauthorize,
 )
 from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, TURN_CEILING_S, turn_deadline
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
+from daimon.core.turn.errors import (
+    AdmissionDenied,
+    DmSourceSealedError,
+    OutputRefused,
+    SessionBusyError,
+    is_decided,
+)
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_binding_enabled
@@ -844,6 +851,8 @@ class _DmTurn:
     session_id: str
     mapping_id: uuid.UUID | None
     outputs: OutputRuntime | None
+    #: The admission that produced it.
+    admission: Admission
     #: The finished turn, its tool calls included.
     state: TurnState | None = None
 
@@ -975,8 +984,13 @@ async def _run_admitted_dm_turn(
             # Decided again during a dead-session recovery.
             await on_sealed()
             raise
-    if isinstance(outcome.state.error, DmSourceSealedError):
+    refusal = None if outcome.refusal is None else OutputRefused(outcome.refusal)
+    if isinstance(outcome.state.error, DmSourceSealedError) or (
+        refusal is not None and refusal.decided and isinstance(refusal.refusal, DmSourceSealedError)
+    ):
         await on_sealed()
+    if refusal is not None:
+        raise refusal
     if outcome.state.error is not None:
         raise outcome.state.error
     if origin == "routine" and outcome.state.termination != TerminationReason.COMPLETED:
@@ -990,7 +1004,12 @@ async def _run_admitted_dm_turn(
     if not answer and not may_end_empty:
         answer = "The reply finished without text."
     return _DmTurn(
-        answer, outcome.ma_session_id, outcome.mapping_id, outcome.outputs, outcome.state
+        answer,
+        outcome.ma_session_id,
+        outcome.mapping_id,
+        outcome.outputs,
+        outcome.admission or prepared.admission,
+        outcome.state,
     )
 
 
@@ -1344,6 +1363,10 @@ async def reply_to_dm_result(
         return reply
 
 
+async def _nothing_may_leave() -> None:
+    raise AdmissionDenied(reason="invoker_not_allowed")
+
+
 @dataclass(frozen=True)
 class DmRoutineReply:
     """A DM routine's final text, the session and the agent that produced it."""
@@ -1357,6 +1380,9 @@ class DmRoutineReply:
     outputs: OutputRuntime | None = None
     #: The finished turn, its tool calls included (`routine_delivery.reported_problem`).
     state: TurnState | None = None
+    #: Asks the turn's own access question again, of the platform too (`decide_who_may`). It
+    #: raises what refuses the answer now, as a refusal during the turn does.
+    may_leave: Callable[[], Awaitable[None]] = _nothing_may_leave
 
 
 #: Recorded on a watch whose agent runs on OpenAI or Gemini.
@@ -1865,6 +1891,15 @@ async def _run_unattended_turn(
                 account_id=account_id,
             )
         raise
+
+    async def may_leave() -> None:
+        try:
+            await decide_who_may(deps, done.admission, fresh=True)
+        except DmSourceSealedError as error:
+            if is_decided(error):
+                await sealed()
+            raise
+
     return DmRoutineReply(
         text=done.text,
         session_id=done.session_id,
@@ -1872,6 +1907,7 @@ async def _run_unattended_turn(
         on_managed_agents=prepared.backend is None,
         outputs=None if prepared.backend is None else done.outputs,
         state=done.state,
+        may_leave=may_leave,
     )
 
 

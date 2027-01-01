@@ -94,7 +94,7 @@ from daimon.core.contained_run import ContainedRun, RunIdentity
 from daimon.core.db import read_only_snapshot, take_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
-from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
+from daimon.core.dm_access import dm_agent_subject, private_turn_hold
 from daimon.core.errors import TurnError
 from daimon.core.features.model_input import (
     CHAT_KEYS,
@@ -3020,7 +3020,7 @@ async def _tightened_hold(
             if grant.dm_no_source
             else admission.budget_channel_id
         )
-        refusal = await private_turn_hold_refusal(
+        refusal = await private_turn_hold(
             session,
             tenant_id=grant.tenant_id,
             platform=grant.platform,
@@ -3028,10 +3028,10 @@ async def _tightened_hold(
             source_channel_id=source,
             now=now,
         )
-        if refusal == "client_requester":
+        if isinstance(refusal, str):
             raise AdmissionDenied(reason=refusal)
         if refusal is not None:
-            raise DmSourceSealedError(refusal)
+            raise DmSourceSealedError("dm_source_shared", confirmed=refusal.known)
         return grant, shared, None
     principal = await find_platform_principal(
         session, tenant_id=grant.tenant_id, platform=grant.platform, external_id=external_id
@@ -3184,6 +3184,20 @@ async def _wait_for_room_facts(deps: TurnDeps, admission: Admission, grant: Admi
         )
 
 
+@dataclass(frozen=True)
+class WhoMay:
+    """What `decide_who_may` found, for `decide_next_input`."""
+
+    admission: Admission
+    #: None for a hand-built admission with no recorded grant (tests only): nothing is decided.
+    policy: TenantAccessPolicy | None = None
+    grant: AdmissionGrant | None = None
+    shared_channel: bool = False
+    audience: ChannelAudience | None = None
+    #: What the caller's `space` answered.
+    room_space: str | None = None
+
+
 async def _decide_again(
     deps: TurnDeps,
     admission: Admission,
@@ -3192,14 +3206,33 @@ async def _decide_again(
     | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> tuple[Admission, str | None]:
-    """The one body of `reauthorize` and `reauthorize_in_room`. The policy, the hold and what
-    `space` answers are decided from one snapshot, taken after the wait for room facts, at one
-    evaluation time, `now` called once after the snapshot is taken. `space` is given the
-    snapshot's session, the held turn, the policy and that time. A membership lookup keeps its
-    resolver's own time."""
+    """The one body of `reauthorize` and `reauthorize_in_room`: its two questions, in order."""
+    who = await decide_who_may(deps, admission, space=space, now=now)
+    return await decide_next_input(deps, who), who.room_space
+
+
+async def decide_who_may(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    space: Callable[[AsyncSession, Admission, TenantAccessPolicy, datetime], Awaitable[str | None]]
+    | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    fresh: bool = False,
+) -> WhoMay:
+    """The first question of `reauthorize`: whether this person may still have this agent's
+    answer here. It decides the person, the agent, the room and a DM's source room, and asks
+    nothing of the provider or the session's settings (`decide_next_input`): a finished answer
+    is withheld for what this raises, and for nothing that raises.
+
+    The policy, the hold and what `space` answers are decided from one snapshot, taken after the
+    wait for room facts, at one evaluation time, `now` called once after the snapshot is taken.
+    `space` is given the snapshot's session, the held turn, the policy and that time. A
+    membership lookup keeps its resolver's own time; with `fresh` the platform is asked, and no
+    remembered answer will do."""
     grant = admission.grant
     if grant is None:
-        return admission, None
+        return WhoMay(admission)
     # Lazy: place_decision is loaded only where a place is decided.
     from daimon.core.place_decision import own_factory
 
@@ -3210,7 +3243,6 @@ async def _decide_again(
         at = now()
         # The transaction's first policy load: a later one in it reuses these room rules.
         policy = stored = await load_access_policy(session, tenant_id=grant.tenant_id, now=at)
-        providers = await configured_providers(session, tenant_id=grant.tenant_id)
         if grant.public_thread:
             policy = with_public_thread_room(
                 policy, channel_id=grant.channel_id, thread_id=grant.thread_id
@@ -3235,15 +3267,6 @@ async def _decide_again(
         if space is not None:
             current = replace(admission, grant=grant, hold=grant.hold)
             room_space = await space(session, current, stored, at)
-    # The room rule again, on the room as it is now (`daimon.core.outside_access`), in the
-    # mode admission read: no second read while preparation holds its lock. The person's
-    # standing is admission's: a role lost since applies from their next turn.
-    rule_mode = admission.github.mode
-    room = None if grant.platform != "discord" or grant.is_dm else (audience or admission.room)
-    github = outside_access(mode=rule_mode, audience=room, standing=admission.person).github
-    log_github_answer(
-        github, tenant_id=grant.tenant_id, channel_id=grant.channel_id, agent=admission.agent.name
-    )
     if grant.subject.platform_user_id is not None and (
         policy.invoker_role_ids
         or agent_invoker_roles(policy, grant.agent.names)
@@ -3260,7 +3283,8 @@ async def _decide_again(
             tenant_id=grant.tenant_id,
             user_id=grant.subject.platform_user_id,
             # The web app gets no gateway events to expire its cache: it always asks.
-            require_fresh=grant.act_for_creator
+            require_fresh=fresh
+            or grant.act_for_creator
             or grant.surface is Surface.WEB
             or bool(agent_invoker_roles(policy, grant.agent.names)),
         )
@@ -3287,7 +3311,27 @@ async def _decide_again(
         raise AdmissionDenied(reason="invoker_not_allowed")
     require_turn_start(policy, grant.subject, grant.turn_place, grant.hold)
     require_run_agent(policy, grant)
+    if grant.dm_source is not None and dm_source_limited(
+        policy,
+        source_channel_id=grant.dm_source.channel_id,
+        source_thread_id=grant.dm_source.thread_id,
+        source_thread_keys=grant.dm_source.thread_keys,
+    ):
+        raise DmSourceSealedError("dm_source_limited")
+    return WhoMay(admission, policy, grant, shared_channel, audience, room_space)
+
+
+async def decide_next_input(deps: TurnDeps, who: WhoMay) -> Admission:
+    """The second question of `reauthorize`: what the session's next input runs under, now that
+    `who` may have it. Its provider must still be available, and the session's settings follow
+    the policy as it is now."""
+    admission, policy, grant = who.admission, who.policy, who.grant
+    if policy is None or grant is None:
+        return admission
+    shared_channel, audience = who.shared_channel, who.audience
     if deps.backend_selection_enabled and admission.backend_revision is not None:
+        async with deps.sessionmaker() as session:
+            providers = await configured_providers(session, tenant_id=grant.tenant_id)
         try:
             check_backend(admission.backend_revision, providers=providers)
         except BackendUnsupported as error:
@@ -3297,13 +3341,15 @@ async def _decide_again(
                 admission.backend_revision_origin,
                 providers,
             ) from error
-    if grant.dm_source is not None and dm_source_limited(
-        policy,
-        source_channel_id=grant.dm_source.channel_id,
-        source_thread_id=grant.dm_source.thread_id,
-        source_thread_keys=grant.dm_source.thread_keys,
-    ):
-        raise DmSourceSealedError("dm_source_limited")
+    # The room rule again, on the room as it is now (`daimon.core.outside_access`), in the
+    # mode admission read: no second read while preparation holds its lock. The person's
+    # standing is admission's: a role lost since applies from their next turn.
+    rule_mode = admission.github.mode
+    room = None if grant.platform != "discord" or grant.is_dm else (audience or admission.room)
+    github = outside_access(mode=rule_mode, audience=room, standing=admission.person).github
+    log_github_answer(
+        github, tenant_id=grant.tenant_id, channel_id=grant.channel_id, agent=admission.agent.name
+    )
     seal_ids = admission.origin_seal_ids | limiting_ids_at(
         policy, channel_id=grant.channel_id, thread_id=grant.thread_id
     )
@@ -3336,8 +3382,8 @@ async def _decide_again(
         and approval_gate == admission.approval_gate
         and rule_tools == admission.daimon_rule_tools
     ):
-        return admission, room_space
-    decided = replace(
+        return admission
+    return replace(
         admission,
         agent=agent,
         grant=grant,
@@ -3353,7 +3399,6 @@ async def _decide_again(
         room=room,
         room_readers=room_readers,
     )
-    return decided, room_space
 
 
 def inherited_memory_read_only(
@@ -3456,24 +3501,33 @@ def decide_before_send(
 
     async def decide() -> None:
         current = await reauthorize(deps, admission)
-        if (
-            current.origin_seal_ids != admission.origin_seal_ids
-            or current.memory_read_only != admission.memory_read_only
-            or current.hold != admission.hold
-            or current.shared_channel != admission.shared_channel
-            or (current.asks_before_publishing and not admission.asks_before_publishing)
-            or (
-                attended
-                and admission.approval_gate is not None
-                and admission.approval_gate.value == "off"
-                and (current.approval_gate is None or current.approval_gate.value != "off")
-            )
-        ):
-            raise SessionBusyError(
-                pending_reasons=("seal",), retry_after=datetime.now(UTC) + timedelta(seconds=1)
-            )
+        require_prepared_settings(admission, current, attended=attended)
 
     return decide
+
+
+def require_prepared_settings(
+    admission: Admission, current: Admission, *, attended: bool = True
+) -> None:
+    """The second question of `decide_before_send`: whether the session `admission` prepared is
+    still mounted for `current`, what `reauthorize` decides now. It guards what is written into
+    the session, and says nothing about who may read what the session already answered."""
+    if (
+        current.origin_seal_ids != admission.origin_seal_ids
+        or current.memory_read_only != admission.memory_read_only
+        or current.hold != admission.hold
+        or current.shared_channel != admission.shared_channel
+        or (current.asks_before_publishing and not admission.asks_before_publishing)
+        or (
+            attended
+            and admission.approval_gate is not None
+            and admission.approval_gate.value == "off"
+            and (current.approval_gate is None or current.approval_gate.value != "off")
+        )
+    ):
+        raise SessionBusyError(
+            pending_reasons=("seal",), retry_after=datetime.now(UTC) + timedelta(seconds=1)
+        )
 
 
 async def _dm_memory_read_only(deps: TurnDeps, grant: AdmissionGrant) -> bool:

@@ -56,7 +56,7 @@ from daimon.core.authz import (
     build_subject,
     holds_agent_roles,
 )
-from daimon.core.channel_audience import requester_standing
+from daimon.core.channel_audience import owner_is_outsider
 from daimon.core.config import Settings
 from daimon.core.cron_words import routine_phrase
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
@@ -103,7 +103,6 @@ from daimon.core.turn.notices import RefusalNouns, model_blocked_copy, render_te
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.state import ToolUseBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.termination import TerminationReason
-from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import ROUTINE_WEB_SENTENCE, words_sentence
 from daimon.core.web_links import TenantLinks, links_at, panel_links
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -1098,25 +1097,21 @@ async def clear_creator(
 async def _owner_is_outsider(
     sessionmaker: async_sessionmaker[AsyncSession], row: RoutineFacts, *, subject: Subject
 ) -> bool:
-    """Whether `audience_hold` is `on` and the owner of a private result holds no internal role.
-
-    The roles are the ones just resolved for the delivery check. A private result is team
-    work, so it does not go to someone outside the team. Mode `shadow` logs and allows.
-    """
+    """`owner_is_outsider` for a private result, on the roles just resolved for its delivery."""
     async with sessionmaker() as session:
-        standing = await requester_standing(
+        outsider = await owner_is_outsider(
             session,
             tenant_id=row.tenant_id,
             user_id=row.created_by_user_id or "",
-            is_dm=True,
-            event_role_ids=subject.role_ids,
+            role_ids=subject.role_ids,
         )
-    if standing is not RequesterOrg.OUTSIDER:
-        return False
-    log.info(
-        "audience.private_delivery_refused", tenant_id=str(row.tenant_id), routine_id=str(row.id)
-    )
-    return True
+    if outsider:
+        log.info(
+            "audience.private_delivery_refused",
+            tenant_id=str(row.tenant_id),
+            routine_id=str(row.id),
+        )
+    return outsider
 
 
 async def private_delivery_refusal(

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -802,6 +804,7 @@ async def test_dm_watch_turn_runs_under_watch_posture_not_routine_posture(
     run = AsyncMock(
         return_value=MagicMock(
             state=MagicMock(error=None, termination=TerminationReason.COMPLETED, content=[]),
+            refusal=None,
             ma_session_id="sess_dm",
         )
     )
@@ -1151,3 +1154,32 @@ async def test_a_thread_report_sends_only_on_the_conversations_live_session(
     else:
         with pytest.raises(AdmissionDenied):
             await send
+
+
+def test_every_pause_of_a_report_names_the_revision_that_fired() -> None:
+    """Each call of `pause_watch` in the product. One that judged a report passes the revision
+    it was for, so a watch its owner paused or changed meanwhile is left alone. The others have
+    no report: the owner asked, or a poll that holds the watch's lease, which a pause ends."""
+    packages = Path(__file__).parents[3]
+    calls: list[tuple[str, str, bool]] = []
+    for path in sorted(packages.rglob("daimon/**/*.py")):
+        if "testing" in path.parts or "pause_watch" not in (source := path.read_text()):
+            continue
+        for function in ast.walk(ast.parse(source)):
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
+            calls += [
+                (path.name, function.name, any(k.arg == "at_revision" for k in call.keywords))
+                for call in ast.walk(function)
+                if isinstance(call, ast.Call)
+                and ast.unparse(call.func).split(".")[-1] == "pause_watch"
+            ]
+    assert sorted(calls) == [
+        ("artifact_watches.py", "change", False),
+        ("watch_turn.py", "pause_for_lost_access", True),
+        ("watches.py", "deliver_rotated_key", False),
+        ("watches.py", "manage_watch_impl", False),
+        ("watches.py", "pause_unlisted", False),
+        ("watches.py", "poll_failed", False),
+        ("watches.py", "poll_failed", False),
+    ]
