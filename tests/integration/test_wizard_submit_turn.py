@@ -23,8 +23,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
+from uuid import UUID, uuid4
 
 import discord
 import httpx
@@ -69,10 +69,12 @@ from daimon.core.wizard.state import WizardState, WizardStatus, build_custom_id
 from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant, make_thread_session, make_wizard_session
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import with_open_workspace_list
+from daimon.testing.turn_router import act_before_answer
 from discord.components import ActionRow
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -194,14 +196,20 @@ def _make_bot(runtime: DiscordRuntime) -> DaimonBot:
     return bot
 
 
+def _sent(message_id: int) -> MagicMock:
+    message = MagicMock()
+    message.id = message_id
+    message.edit = AsyncMock()
+    return message
+
+
 def _make_channel(*, thread_id: int, parent_id: int) -> MagicMock:
     channel = MagicMock(spec=discord.Thread)
     channel.id = thread_id
     channel.parent_id = parent_id
-    message_ref = MagicMock()
-    message_ref.id = 42
-    message_ref.edit = AsyncMock()
-    channel.send = AsyncMock(return_value=message_ref)
+    # Every message has its own id: an answer posted under the card, the first one, has another.
+    later = [DEFAULT, *map(_sent, range(43, 53))]
+    channel.send = AsyncMock(return_value=_sent(42), side_effect=later)
     return channel
 
 
@@ -1330,11 +1338,11 @@ async def _queued_submit(
     row = await _seed_review_row(db_session_factory, tenant=tenant)
     channel = _make_channel(thread_id=thread_id, parent_id=thread_id - 1000)
     if before_card_send is not None:
-        message_ref = channel.send.return_value
+        send = channel.send
 
         async def gated_send(*args: Any, **kwargs: Any) -> MagicMock:
             await before_card_send()
-            return message_ref
+            return await send(*args, **kwargs)
 
         channel.send = AsyncMock(side_effect=gated_send)
     stream_hits: list[str] = []
@@ -2008,3 +2016,125 @@ async def test_a_wizard_turns_admin_cards_read_no_agent_source(
     read_only = service._read_only  # pyright: ignore[reportPrivateUsage]
     assert read_only, "an allowlist or pin card changes no agent"
     assert service._capture_source is None, "and reads no agent source"  # pyright: ignore[reportPrivateUsage]
+
+
+def _creates_session(router: MARouter, session_id: str) -> None:
+    """The provider creates this session for the turn."""
+    session = ma_session(id=session_id, agent_id=_AGENT_ID, model=_MODEL_ID, environment_id=_ENV_ID)
+    router.add(
+        "POST",
+        r"/v1/sessions",
+        lambda request, _m: httpx.Response(
+            200,
+            json=session.model_dump(mode="json")
+            | {"metadata": json.loads(request.content).get("metadata", {})},
+        ),
+    )
+
+
+async def test_a_wizard_turn_the_drain_cuts_once_its_answer_shows_keeps_it_at_the_next_start(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Discord has posted the answer, and its reply never reaches the turn."""
+    tenant = await _seed_funded_tenant(db_session, workspace_id="800003511")
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    channel = _make_channel(thread_id=5051, parent_id=4051)
+    card = _working_card(channel, uuid4())
+    card.content = ""
+    answered = asyncio.Event()
+
+    async def send(*args: Any, **kwargs: Any) -> MagicMock:
+        if _AGENT_TEXT in str((args, kwargs)):
+            answered.set()
+            await asyncio.Event().wait()
+        return card
+
+    channel.send.side_effect = send
+    sent_events: list[dict[str, Any]] = []
+    router = _build_router(str(tenant.id), sent_events=sent_events, stream_hits=[])
+    _creates_session(router, "sess_answered")
+    runtime = _make_runtime(db_session_factory, router)
+    bot = _make_bot(runtime)
+    bot.close = AsyncMock()  # type: ignore[method-assign]
+    await _submit_and_drain(bot, channel, row, answered)
+
+    markers = await list_orphaned_turns(db_session, platform="discord")
+    assert [(m.ma_session_id, m.active_turn_message_id) for m in markers] == [
+        ("sess_answered", "42")
+    ]
+    card.edit.reset_mock()
+    successor = _successor(runtime, channel)
+    await successor._retire_orphaned_turns()  # pyright: ignore[reportPrivateUsage]
+    await _stop_background(successor)
+
+    card.edit.assert_not_awaited()
+    assert [e["type"] for body in sent_events for e in body["events"]] == ["user.message"]
+    assert await list_orphaned_turns(db_session, platform="discord") == []
+
+
+@pytest.mark.parametrize("ending", [False, True], ids=["serving", "ending"])
+async def test_only_a_wizard_turn_cancelled_as_the_process_ends_keeps_its_marker(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    ending: bool,
+) -> None:
+    """The drain has begun and cancelled nothing yet."""
+    tenant = await _seed_funded_tenant(db_session, workspace_id="800003512")
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    channel = _make_channel(thread_id=5052, parent_id=4052)
+    accepted = asyncio.Event()
+    router = _build_router(str(tenant.id), sent_events=[], stream_hits=[])
+    _creates_session(router, "sess_cut")
+    _hold_streams(router, accepted=accepted)
+    bot = _make_bot(_make_runtime(db_session_factory, router))
+    bot.close = AsyncMock()  # type: ignore[method-assign]
+    interaction = _interaction(user_id=_REQUESTER_ID, client=bot, channel=channel, guild_id=123)
+    item = await WizardSubmitButton.from_custom_id(interaction, MagicMock(), _submit_match(row.id))
+    assert await item.interaction_check(interaction) is True
+    await item.callback(interaction)
+    async with hang_limit("the running turn"):
+        await accepted.wait()
+        [turn] = bot.runtime.turn_deps.running_turns.tasks()
+        if ending:
+            stopping = asyncio.create_task(bot._drain_and_close())  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0)
+        turn.cancel()
+        await asyncio.wait({turn})
+        if ending:
+            await stopping
+    markers = await list_orphaned_turns(db_session, platform="discord")
+    assert [m.ma_session_id for m in markers] == (["sess_cut"] if ending else [])
+
+
+async def test_a_finished_wizard_turn_the_drain_cuts_before_it_releases_leaves_no_marker(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The answer is posted; the turn is still settling its usage with the provider."""
+    tenant = await _seed_funded_tenant(db_session, workspace_id="800003513")
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    channel = _make_channel(thread_id=5053, parent_id=4053)
+    card = _working_card(channel, uuid4())
+    sent_events: list[dict[str, Any]] = []
+    router = _build_router(str(tenant.id), sent_events=sent_events, stream_hits=[])
+    _creates_session(router, "sess_settled")
+    router.add("GET", r"/v1/sessions/sess_settled/events", lambda _r, _m: list_response([]))
+    settling = asyncio.Event()
+
+    async def hold() -> None:
+        settling.set()
+        await asyncio.Event().wait()
+
+    act_before_answer(router, "/v1/sessions/sess_settled/events", hold)
+    runtime = _make_runtime(db_session_factory, router)
+    bot = _make_bot(runtime)
+    bot.close = AsyncMock()  # type: ignore[method-assign]
+    await _submit_and_drain(bot, channel, row, settling)
+
+    assert _AGENT_TEXT in str(channel.send.await_args_list)
+    assert await list_orphaned_turns(db_session, platform="discord") == []
+    card.edit.reset_mock()
+    successor = _successor(runtime, channel)
+    await successor._retire_orphaned_turns()  # pyright: ignore[reportPrivateUsage]
+    await _stop_background(successor)
+    card.edit.assert_not_awaited()
+    assert [e["type"] for body in sent_events for e in body["events"]] == ["user.message"]

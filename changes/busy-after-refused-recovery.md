@@ -1,0 +1,1 @@
+- **A thread is not left busy after its turn has ended.** When a turn had moved to a new conversation, or failed before it started, the thread could refuse messages as busy for up to 45 minutes after the turn was over. It is free again when the turn ends.

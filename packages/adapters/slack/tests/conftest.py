@@ -129,7 +129,7 @@ class FakeSlackWebClient:
         return release
 
 
-def _register_slack_defaults(mock: AioResponsesMock) -> None:
+def register_slack_defaults(mock: AioResponsesMock) -> None:
     """Register canned ok=True responses for the Slack API methods.
 
     POST methods are registered with exact URLs; GET / query-param endpoints
@@ -252,7 +252,7 @@ def fake_slack_web_client() -> Iterator[FakeSlackWebClient]:
     that exercises the real SDK request builder and response parser.
     """
     with AioResponsesMock() as mock:
-        _register_slack_defaults(mock)
+        register_slack_defaults(mock)
         yield FakeSlackWebClient(
             client=AsyncWebClient(token="xoxb-test"),
             mock=mock,

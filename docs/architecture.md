@@ -155,12 +155,14 @@ without a terminal event is never reported as completed.
 `turn/notices.py` turns a reason into a short failure notice: a headline, the
 cause, what survived, the next step and a request id that only admins see.
 
-Each turn also writes a best-effort outcome row for `daimon usage turns`. It
-is not an audit log.
+Each turn also writes a best-effort outcome row for `daimon usage turns`, not
+an audit log.
 
-On shutdown the Discord adapter refuses new turns, waits up to 60 seconds,
-then cancels the rest. The next process delivers a finished answer or posts a
-restart notice. A long turn does not survive a deploy.
+On shutdown every chat process marks that it is ending
+(`RunningTurns.begin_shutdown`). Discord refuses new turns, waits up to 60
+seconds, then cancels the rest. A turn cut short keeps its busy marker, so the
+next process delivers its answer or posts a restart notice. Any other end
+releases the marker.
 
 ### Outside text is data
 

@@ -163,7 +163,7 @@ from daimon.core.turn.approvals import (
     unattended_decider,
 )
 from daimon.core.turn.binding import prepared_persistence
-from daimon.core.turn.bookkeeping import release_turn_markers
+from daimon.core.turn.bookkeeping import TurnMarker
 from daimon.core.turn.ceiling import (
     ceiling_error,
     current_turn_deadline,
@@ -1154,7 +1154,7 @@ async def _replace_dead_session(
     thread_id: str,
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
-    active_turn_message_id: str | None = None,
+    marker: TurnMarker | None = None,
     decide_in_room: _DecideInRoom = reauthorize_in_room,
 ) -> _Replacement:
     async def attempt():
@@ -1167,11 +1167,27 @@ async def _replace_dead_session(
                 thread_id=thread_id,
                 dead_session_id=dead_session_id,
                 dead_mapping_id=dead_mapping_id,
-                active_turn_message_id=active_turn_message_id,
+                marker=marker,
                 decide_in_room=decide_in_room,
             )
 
     return await retry_fences(attempt)
+
+
+async def _move_turn_marker(
+    db: AsyncSession, marker: TurnMarker | None, *, from_id: uuid.UUID, to_id: uuid.UUID
+) -> None:
+    """Move the turn's marker onto its replacement record, noted on the marker first.
+
+    A turn can end between the commit and the recovery's return, and its caller releases
+    what the marker notes. Releasing a move that rolled back changes nothing.
+    """
+    if marker is None:
+        return
+    marker.records.add(to_id)
+    await transfer_active_turn(
+        db, from_id=from_id, to_id=to_id, expected_message_id=marker.message_id
+    )
 
 
 async def _replace_dead_session_locked(
@@ -1183,14 +1199,14 @@ async def _replace_dead_session_locked(
     thread_id: str,
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
-    active_turn_message_id: str | None = None,
+    marker: TurnMarker | None = None,
     decide_in_room: _DecideInRoom = reauthorize_in_room,
 ) -> _Replacement:
     """Mark the dead mapping dead and move onto one live replacement.
 
-    `active_turn_message_id` is the turn's own in-flight marker, when its
+    `marker` is the turn's own in-flight marker, when its
     adapter wrote one: it moves onto the replacement in the same locked
-    transaction (`transfer_active_turn`), before the replacement's turn is
+    transaction (`_move_turn_marker`), before the replacement's turn is
     sent, so restart recovery watches the session that is actually running.
 
     Runs under the same per-(tenant, platform, thread, account) advisory lock
@@ -1326,13 +1342,7 @@ async def _replace_dead_session_locked(
                     tenant_id=tenant_id,
                     now=lambda: datetime.now(UTC),
                 )
-                if active_turn_message_id is not None:
-                    await transfer_active_turn(
-                        db,
-                        from_id=dead_mapping_id,
-                        to_id=live.id,
-                        expected_message_id=active_turn_message_id,
-                    )
+                await _move_turn_marker(db, marker, from_id=dead_mapping_id, to_id=live.id)
                 return _Replacement(
                     ma_session_id=live.ma_session_id,
                     mapping_id=live.id,
@@ -1438,13 +1448,7 @@ async def _replace_dead_session_locked(
             # would overwrite -- and gains only the pointer forward.
             await mark_dead(db, id=dead_mapping_id)
             await link_replacement(db, id=dead_mapping_id, replaced_by_id=fresh.mapping_id)
-            if active_turn_message_id is not None:
-                await transfer_active_turn(
-                    db,
-                    from_id=dead_mapping_id,
-                    to_id=fresh.mapping_id,
-                    expected_message_id=active_turn_message_id,
-                )
+            await _move_turn_marker(db, marker, from_id=dead_mapping_id, to_id=fresh.mapping_id)
     except BaseException:
         # The locked transaction rolled back after the upstream session was
         # created (a ceiling, a cancel, a failed insert or commit). No row
@@ -1872,7 +1876,7 @@ async def run_prepared_turn(
     provider_action: ProviderActionHook | None = None,
     attended: bool | None = None,
     operation_key: str | None = None,
-    active_turn_message_id: str | None = None,
+    marker: TurnMarker | None = None,
     before_send: Callable[[], Awaitable[None]] | None = None,
     turn_card_intent_id: uuid.UUID | None = None,
     watch_row: TaskContinuationRow | None = None,
@@ -2114,7 +2118,7 @@ async def run_prepared_turn(
                     provider_action=provider_action,
                     attended=attended,
                     operation_key=operation_key,
-                    active_turn_message_id=active_turn_message_id,
+                    marker=marker,
                     before_send=before_send,
                     turn_card_intent_id=turn_card_intent_id,
                     watch_row=watch_row,
@@ -2348,7 +2352,7 @@ async def run_prepared_turn_impl(
     provider_action: ProviderActionHook | None = None,
     attended: bool | None = None,
     operation_key: str | None = None,
-    active_turn_message_id: str | None = None,
+    marker: TurnMarker | None = None,
     before_send: Callable[[], Awaitable[None]] | None = None,
     turn_card_intent_id: uuid.UUID | None = None,
     watch_row: TaskContinuationRow | None = None,
@@ -2392,10 +2396,10 @@ async def run_prepared_turn_impl(
     Attended writes use the adapter's card hook when the policy requires it;
     a missing hook refuses them with `no_confirmation_surface`.
 
-    `active_turn_message_id` is the in-flight marker the adapter wrote on
-    `prepared.mapping_id` for this turn, if any. A recovery moves it onto the
-    replacement mapping before the re-run is sent, so a restart mid-recovery
-    leaves the marker on the session that is actually running.
+    `marker` is the in-flight marker the adapter wrote on `prepared.mapping_id`
+    for this turn, if any. A recovery notes the replacement mapping on it and
+    moves it there before the re-run is sent, so a restart mid-recovery leaves
+    the marker on the session that is actually running. The adapter releases it.
 
     `request_text` is the person's own words, without the origin block or thread
     history the adapter puts around them. Only a chat turn that passes it can get
@@ -3935,7 +3939,7 @@ async def run_prepared_turn_impl(
                 thread_id=thread_id,
                 dead_session_id=ma_session_id,
                 dead_mapping_id=mapping_id,
-                active_turn_message_id=active_turn_message_id,
+                marker=marker,
             )
             new_session_id = recovery.ma_session_id
             new_mapping_id = recovery.mapping_id
@@ -4226,13 +4230,6 @@ async def run_prepared_turn_impl(
                 first_attempt.discard_held_failure()
                 if (observation := current_outcome.get()) is not None:
                     observation.finish(error=exc)
-                replacement_id = active_mapping_id_cell[0]
-                if recovered_cell[0] and replacement_id is not None and active_turn_message_id:
-                    await release_turn_markers(
-                        deps.sessionmaker,
-                        deps.running_turns,
-                        {replacement_id: active_turn_message_id},
-                    )
                 raise
             if (observation := current_outcome.get()) is not None:
                 observation.finish(error=exc, reason=TerminationReason.RECOVERY_FAILED)

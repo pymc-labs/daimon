@@ -441,6 +441,7 @@ async def build_runtime(
                 await finish_cleanup(
                     *_shared(
                         stop,
+                        ("running_turns", turn_deps.running_turns.close),
                         ("context_providers", turn_deps.context_providers.aclose),
                         ("provider_clients", turn_deps.provider_clients.aclose),
                         ("outcomes", drain_outcomes),

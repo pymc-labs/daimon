@@ -7,10 +7,11 @@ points that accept work before they reach it (a wizard submit or a direct
 message waiting for a turn slot, then preparing its session) also register for
 the whole accepted operation, through its cleanup; entries nest per task.
 
-A shutdown drain reads it to know what is still in progress. When its grace
-runs out it calls `begin_shutdown` and cancels the tasks: cleanup code asks
-`is_drain_cancel` to tell that cancellation from any other and to leave the
-provider session recoverable (`docs/architecture.md`, shutdown drain).
+A process that ends calls `begin_shutdown` before it cancels or waits for
+anything: the drain first of all, and `close` where the runtime is closed, for
+an end with no drain. Cleanup code asks `is_drain_cancel` to tell a cancel
+after that from any other and to leave the provider session recoverable
+(`docs/architecture.md`, shutdown drain).
 
 One instance lives on `TurnDeps`, so it is shared by every turn the adapter
 process runs. No I/O.
@@ -21,6 +22,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Iterable, Iterator
+from typing import Final
+
+#: `close` gives cancelled turns this long to unwind, as the drains do.
+_CLOSE_S: Final = 5.0
 
 
 class RunningTurns:
@@ -55,7 +60,7 @@ class RunningTurns:
         return len(self.tasks())
 
     def begin_shutdown(self) -> None:
-        """Mark the cancellations that follow as a shutdown's. Irreversible."""
+        """Mark the cancellations that follow as the ending process's. Irreversible."""
         self._shutting_down = True
 
     async def cancel_for_shutdown(
@@ -79,12 +84,26 @@ class RunningTurns:
             _, pending = await asyncio.wait(tasks, timeout=timeout)
         return len(tasks), len(pending)
 
+    async def close(self) -> None:
+        """End every turn a drain did not, before the clients it uses are closed.
+
+        For a process that ends without a drain, as on an error or a second Ctrl+C.
+        A turn that is already unwinding is left to it.
+        """
+        self.begin_shutdown()
+        current = asyncio.current_task()
+        running = {t for t in self.tasks() if t is not current and not t.cancelling()}
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.wait(running, timeout=_CLOSE_S)
+
     @property
     def shutting_down(self) -> bool:
-        """Whether a shutdown drain has started cancelling turns in this process."""
+        """Whether this process has begun to end."""
         return self._shutting_down
 
     def is_drain_cancel(self) -> bool:
-        """Whether the current task is unwinding from the shutdown drain's cancel."""
+        """Whether the current task is unwinding from a cancel of the ending process."""
         task = asyncio.current_task()
         return self._shutting_down and task is not None and task.cancelling() > 0

@@ -27,7 +27,6 @@ from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
 import anthropic
-import daimon.core.turn.bookkeeping as turn_bookkeeping
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.teams import workflow_asks, workflow_cards
@@ -130,6 +129,7 @@ from daimon.core.continuity.messages import (
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_turn import pause_for_lost_access
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
 from daimon.core.dm_access import private_chat_over
@@ -159,9 +159,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.teams_installations import list_teams_installations
 from daimon.core.stores.tenants import get_tenant, get_turn_cap
 from daimon.core.stores.thread_sessions import (
-    clear_active_turn,
     get_live_thread_session,
-    mark_turn_active,
     update_watermark,
 )
 from daimon.core.stores.turn_card_intents import (
@@ -180,6 +178,7 @@ from daimon.core.turn.admission import (
     admit,
     backend_facts,
 )
+from daimon.core.turn.bookkeeping import TurnMarker, release_turn_marker, write_turn_marker
 from daimon.core.turn.errors import (
     AdmissionDenialReason,
     SessionAgentMismatch,
@@ -237,6 +236,7 @@ from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import ExecuteAction
 from mux.errors import MuxError, ProviderError, ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
@@ -455,6 +455,13 @@ def _agent_name_prefix(
     ):
         return None
     return name
+
+
+async def _retire_intent(
+    sessionmaker: async_sessionmaker[AsyncSession], intent_id: uuid.UUID, message_id: str | None
+) -> None:
+    async with sessionmaker.begin() as session:
+        await retire_turn_card_intent(session, id=intent_id, expected_message_id=message_id)
 
 
 class TeamsApp:
@@ -991,6 +998,7 @@ class TeamsApp:
         interrupted; a cancelled output sweep leaves its files listed for the
         session's next sweep.
         """
+        self.runtime.turn_deps.running_turns.begin_shutdown()
         self.draining = True
         self._dm_bursts.stop()
         if self._participation is not None:
@@ -2001,10 +2009,12 @@ class TeamsApp:
 
         cancel = asyncio.Event()
         lifecycle = new_lifecycle(cancel, None)
-        markers: set[uuid.UUID] = set()
+        marker: TurnMarker | None = None
         try:
             # Posted before bind: session creation can take minutes.
             await lifecycle.post_initial()
+            if lifecycle.message_id is not None:
+                marker = TurnMarker(lifecycle.message_id)
             try:
                 # A gate: no untracked turn runs behind a visible card.
                 if intent_id is not None:
@@ -2077,7 +2087,7 @@ class TeamsApp:
                         admission,
                         cancel,
                         holder,
-                        markers,
+                        marker,
                         new_lifecycle,
                         watch_row=continuation
                         if continuation and continuation.reason == "watch_fired"
@@ -2116,10 +2126,8 @@ class TeamsApp:
         finally:
             self._cancel_registry.pop(cancel_key, None)
             closed = any(each.card_closed for each in holder)
-            task = asyncio.current_task()
-            # A closed card shows its outcome; the sweep must never overwrite it.
-            if closed or task is None or task.cancelling() == 0:
-                await asyncio.shield(self._settle(intent_id, lifecycle.message_id, closed, markers))
+            turn_finished = any(each.turn_finished for each in holder)
+            await self._settle(intent_id, lifecycle.message_id, closed, turn_finished, marker)
 
     async def _refusal(
         self,
@@ -2168,7 +2176,7 @@ class TeamsApp:
         admission: Admission,
         cancel: asyncio.Event,
         holder: list[TeamsTurnLifecycle],
-        markers: set[uuid.UUID],
+        marker: TurnMarker | None,
         new_lifecycle: LifecycleFactory,
         *,
         role: Role,
@@ -2223,17 +2231,15 @@ class TeamsApp:
             await lifecycle.close_with_notice(_NO_CONTEXT)
             return
 
-        if prepared.mapping_id is not None and lifecycle.message_id is not None:
-            async with self.runtime.sessionmaker.begin() as session:
-                await mark_turn_active(
-                    session,
-                    id=prepared.mapping_id,
-                    active_turn_message_id=lifecycle.message_id,
-                    active_turn_channel_id=inbound.conversation_id,
-                    now=datetime.now(UTC),
-                    deadline=deadline,
-                )
-            markers.add(prepared.mapping_id)
+        if prepared.mapping_id is not None and marker is not None:
+            await write_turn_marker(
+                self.runtime.sessionmaker,
+                marker,
+                prepared.mapping_id,
+                channel_id=inbound.conversation_id,
+                now=datetime.now(UTC),
+                deadline=deadline,
+            )
 
         def recovery_lifecycle(fresh_cancel: asyncio.Event) -> TurnLifecycle:
             # Keep rendering into the card the person is already watching.
@@ -2326,6 +2332,8 @@ class TeamsApp:
                 video_attachments=attachments.videos,
                 workspace_files=attachments.files,
                 deadline=deadline,
+                # A dead-session recovery moves this turn's marker to the replacement.
+                marker=marker,
                 **turn_hooks(
                     self.confirmations,
                     self.provider_actions,
@@ -2336,8 +2344,6 @@ class TeamsApp:
                     tenant_id=tenant_id,
                 ),
             )
-        if outcome.mapping_id is not None:
-            markers.add(outcome.mapping_id)
         final = holder[-1]
         if final.output_authorization is None:
             await self._finish_outputs(inbound, outcome, final)
@@ -2674,22 +2680,33 @@ class TeamsApp:
         intent_id: uuid.UUID | None,
         message_id: str | None,
         closed: bool,
-        markers: set[uuid.UUID],
+        turn_finished: bool,
+        marker: TurnMarker | None,
     ) -> None:
-        """Retire the intent of a closed card and clear the turn markers.
+        """Retire the intent of a closed card and release the turn's marker.
 
-        A card still showing a live turn keeps its intent so the next boot's
-        sweep marks it interrupted. Store failures are logged, never raised:
-        the next boot's sweep is the backstop.
+        Runs in the turn's own task, whose cancel `release_turn_marker` reads. A card
+        still showing a live turn keeps its intent so the next boot's sweep marks it
+        interrupted. Database failures are logged, never raised: the next boot's sweep
+        is the backstop.
         """
         try:
-            async with self.runtime.sessionmaker.begin() as session:
+            try:
                 if closed and intent_id is not None:
-                    await retire_turn_card_intent(
-                        session, id=intent_id, expected_message_id=message_id
+                    # Shielded: a second cancel must not leave a closed card listed.
+                    await asyncio.shield(
+                        _retire_intent(self.runtime.sessionmaker, intent_id, message_id)
                     )
-                await turn_bookkeeping.clear_turn_markers(session, markers, clear=clear_active_turn)
-        except SQLAlchemyError:
+            finally:
+                await release_turn_marker(
+                    self.runtime.sessionmaker,
+                    self.runtime.turn_deps.running_turns,
+                    marker,
+                    turn_finished=turn_finished,
+                )
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
             log.exception("teams.turn.settle_failed", intent_id=str(intent_id))
 
     async def handle_cancel(

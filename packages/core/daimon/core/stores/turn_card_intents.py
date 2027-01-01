@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 from typing import cast
 
@@ -119,6 +120,23 @@ async def retire_turn_card_intent(
     )
     await session.flush()
     return cast(CursorResult[object], result).rowcount == 1
+
+
+async def list_ended_cards(
+    session: AsyncSession, *, platform: str, message_ids: Collection[str]
+) -> set[tuple[uuid.UUID, str | None, str]]:
+    """Which of these messages are cards that showed how their turn ended, each as
+    (tenant, channel, message): the ones a retired intent names."""
+    rows = await session.execute(
+        select(
+            TurnCardIntent.tenant_id, TurnCardIntent.channel_id, TurnCardIntent.message_id
+        ).where(
+            TurnCardIntent.platform == platform,
+            TurnCardIntent.status == "retired",
+            TurnCardIntent.message_id.in_(message_ids),
+        )
+    )
+    return {(tenant, channel, message) for tenant, channel, message in rows if message is not None}
 
 
 async def turn_card_intent_is_active(session: AsyncSession, *, id: uuid.UUID) -> bool:

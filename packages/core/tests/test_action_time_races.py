@@ -41,6 +41,7 @@ from daimon.core.turn.admission import (
     reauthorize,
     reauthorize_in_room,
 )
+from daimon.core.turn.bookkeeping import TurnMarker
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.prepare import bind_session
@@ -513,7 +514,7 @@ async def _raced_turns(
             thread_id="thread-1",
             dead_session_id=first.ma_session_id,
             dead_mapping_id=first.mapping_id,
-            active_turn_message_id="card-1",
+            marker=TurnMarker("card-1", {first.mapping_id}),
             decide_in_room=decide_in_room,
         )
 
@@ -1279,7 +1280,7 @@ async def test_a_turn_refused_adoption_runs_on_that_conversation_once_prepared(
     original, winners = run._replace_dead_session, []
 
     async def lose_the_race(deps, prepared, **kwargs):
-        winner = await original(deps, prepared, **{**kwargs, "active_turn_message_id": None})
+        winner = await original(deps, prepared, **{**kwargs, "marker": None})
         winners.append(winner)
         await give_writable_store(factory, transport, winner, tenant=tenant, account=account)
         return await original(deps, prepared, **kwargs)

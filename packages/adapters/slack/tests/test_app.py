@@ -17,7 +17,7 @@ import json
 import pathlib
 import re
 import uuid
-from collections.abc import Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -36,6 +36,7 @@ from cryptography.fernet import Fernet
 from daimon.adapters.slack import app as app_module
 from daimon.adapters.slack.admin import SlackRequester
 from daimon.adapters.slack.app import SlackApp
+from daimon.adapters.slack.boot_sweep import retire_orphaned_turns
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import allowance_limits
@@ -72,23 +73,42 @@ from daimon.core.turn.posture import Billed, BillingPosture
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.builders import provision_workspace
+from daimon.testing.db_faults import database_refuses
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.shared_helpers import FakeSocketClient as _FakeSocketClient
 from daimon.testing.turn_fakes import deps_for
+from daimon.testing.turn_router import (
+    AGENT_ID,
+    AGENT_TEXT,
+    ENV_ID,
+    act_before_answer,
+    build_turn_router,
+)
 from mux.errors import ProviderError
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    json_body,
+    list_response,
+    make_fake_memory_store_handler,
+    send_events_response,
+)
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session, ma_session_agent
 from pydantic import SecretStr
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
+from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yarl import URL
 
-from .conftest import shown_text
-from .harness import make_orchestrate_app, streaming_that_never_ends
+from .conftest import CHAT_OK_PAYLOAD, register_slack_defaults, shown_text
+from .harness import make_orchestrate_app, register_thread, streaming_that_never_ends
+
+_DRAINED_THREAD = "9000000047.000001"
 
 _tool_use_block = partial(ToolUseBlock, kind="tool_use", type="agent.tool_use", name="bash")
 
@@ -7695,3 +7715,270 @@ async def test_a_turn_still_running_after_the_drain_grace_keeps_its_marker(
 
     orphans = await list_orphaned_turns(db_session, platform="slack")
     assert [o.thread_id for o in orphans] == [thread_ts]
+
+
+async def _answering_app(
+    db_session: AsyncSession,
+    factory: async_sessionmaker[AsyncSession],
+    web: AsyncWebClient,
+    *,
+    team_id: str,
+) -> tuple[SlackApp, MARouter, Callable[[], asyncio.Task[None]]]:
+    """An app whose provider creates a session and answers in it, and one mention to start."""
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    await provision_workspace(factory, team_id, platform="slack", signup_credit=Decimal("10"))
+    await _pings_off(factory, tenant_id)
+    crypto_key = Fernet.generate_key().decode()
+    await upsert_slack_bot_token(
+        db_session,
+        team_id=team_id,
+        encrypted_token=encrypt_token(build_multifernet((crypto_key,)), "xoxb-test"),
+    )
+    await db_session.commit()
+    router = build_turn_router(str(tenant_id))
+    session = ma_session(id="sess-answered", agent_id=AGENT_ID, environment_id=ENV_ID)
+    router.add_session(session)
+    router.add(
+        "POST",
+        r"/v1/sessions",
+        lambda r, _m: httpx.Response(
+            200,
+            json=session.model_dump(mode="json") | {"metadata": json_body(r).get("metadata", {})},
+        ),
+    )
+    router.add("POST", r"/v1/memory_stores", lambda r, _m: make_fake_memory_store_handler()(r))
+    router.add("GET", r"/v1/sessions/sess-answered/events", lambda _r, _m: list_response([]))
+    app, _ = make_orchestrate_app(
+        factory,
+        provider=router.dispatch,
+        crypto_key=crypto_key,
+        deployment_default=DeploymentDefault(agent_name="test-agent", environment_name="test-env"),
+    )
+
+    def mention() -> asyncio.Task[None]:
+        event = {
+            "type": "app_mention",
+            "ts": _DRAINED_THREAD,
+            "event_ts": _DRAINED_THREAD,
+            "channel": "C_TEST",
+            "user": "U_DRAIN",
+            "text": "<@U_BOT> hello",
+        }
+        return asyncio.create_task(
+            app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+                event,
+                team_id=team_id,
+                channel="C_TEST",
+                event_ts=_DRAINED_THREAD,
+                web_client=web,
+                tenant_id=tenant_id,
+            )
+        )
+
+    return app, router, mention
+
+
+@pytest.mark.parametrize("ending", [False, True], ids=["serving", "ending"])
+async def test_only_a_turn_cancelled_as_the_process_ends_keeps_its_marker(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    ending: bool,
+) -> None:
+    """The drain has begun and cancelled nothing yet."""
+    app, router, mention = await _answering_app(
+        db_session, db_session_factory, fake_slack_web_client.client, team_id="T_ENDING"
+    )
+    running, never = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        running.set()
+        await never.wait()
+
+    act_before_answer(router, "/v1/sessions/sess-answered/events/stream", hold)
+    turn = mention()
+    async with hang_limit("the running turn"):
+        await running.wait()
+        if ending:
+            stopping = asyncio.create_task(app.drain_and_close(MagicMock(close=AsyncMock())))
+            await asyncio.sleep(0)
+        turn.cancel()
+        await asyncio.wait({turn})
+        if ending:
+            await stopping
+    marked = await list_orphaned_turns(db_session, platform="slack")
+    assert [row.ma_session_id for row in marked] == (["sess-answered"] if ending else [])
+
+
+async def test_a_turn_the_drain_cuts_once_its_answer_shows_keeps_that_answer_at_the_next_start(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """Slack has put the answer on the card, and its reply never reaches the turn."""
+    app, _, mention = await _answering_app(
+        db_session, db_session_factory, fake_slack_web_client.client, team_id="T_DRAIN_ANSWERED"
+    )
+    answered = asyncio.Event()
+    edits: list[dict[str, Any]] = []
+
+    async def update(_url: URL, **kwargs: Any) -> CallbackResult:
+        edits.append(kwargs["json"])
+        if AGENT_TEXT in json.dumps(edits[-1]["blocks"]):
+            answered.set()
+            await asyncio.Event().wait()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    mock = fake_slack_web_client.mock
+    mock.clear()
+    mock.post("https://slack.com/api/chat.update", callback=update, repeat=True)
+    register_slack_defaults(mock)
+    turn = mention()
+    async with hang_limit("the answer on the card"):
+        await answered.wait()
+        with monkeypatch.context() as patch:
+            patch.setattr(app_module, "_DRAIN_GRACE_S", 0.05)
+            await app.drain_and_close(MagicMock(close=AsyncMock()))
+    assert turn.cancelled()
+    [left] = await list_orphaned_turns(db_session, platform="slack")
+    card_ts = edits[-1]["ts"]
+    assert left.active_turn_message_id == card_ts
+    shown, count = edits[-1]["blocks"], len(edits)
+
+    mock.clear()
+    register_thread(
+        mock,
+        parent={"ts": _DRAINED_THREAD, "text": "hello"},
+        replies=[{"ts": card_ts, "blocks": shown}],
+    )
+    mock.post("https://slack.com/api/chat.update", callback=update, repeat=True)
+    await retire_orphaned_turns(app.runtime, now=datetime.now(UTC))
+
+    assert len(edits) == count, "the answer stays"
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+
+async def test_a_finished_turn_the_drain_cuts_before_it_releases_leaves_no_marker(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """The answer is on the card; the turn is still settling its usage with the provider."""
+    app, router, mention = await _answering_app(
+        db_session, db_session_factory, fake_slack_web_client.client, team_id="T_DRAIN_SETTLED"
+    )
+    settling, never = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        settling.set()
+        await never.wait()
+
+    act_before_answer(router, "/v1/sessions/sess-answered/events", hold)
+    edits: list[str] = []
+
+    async def update(_url: URL, **kwargs: Any) -> CallbackResult:
+        edits.append(json.dumps(kwargs["json"]["blocks"]))
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    mock = fake_slack_web_client.mock
+    mock.clear()
+    mock.post("https://slack.com/api/chat.update", callback=update, repeat=True)
+    register_slack_defaults(mock)
+    turn = mention()
+    async with hang_limit("the turn after its answer"):
+        await settling.wait()
+        with monkeypatch.context() as patch:
+            patch.setattr(app_module, "_DRAIN_GRACE_S", 0.05)
+            await app.drain_and_close(MagicMock(close=AsyncMock()))
+    assert turn.cancelled()
+    assert AGENT_TEXT in edits[-1]
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+
+    shown = len(edits)
+    await retire_orphaned_turns(app.runtime, now=datetime.now(UTC))
+    assert len(edits) == shown, "the answer stays"
+
+
+@pytest.mark.parametrize(
+    ("drained", "retired"),
+    [(True, True), (False, True), (True, False)],
+    ids=["drain", "exit-without-drain", "retire-failed"],
+)
+async def test_the_next_start_stops_the_session_behind_a_time_limit_notice_and_leaves_the_notice(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    drained: bool,
+    retired: bool,
+) -> None:
+    """The card's stored record says that it ended. Where that write failed, nothing does, and
+    the notice is replaced."""
+    app, router, mention = await _answering_app(
+        db_session, db_session_factory, fake_slack_web_client.client, team_id="T_TIME_LIMIT"
+    )
+    monkeypatch.setattr(
+        app_module, "turn_deadline", lambda **_: datetime.now(UTC) + timedelta(seconds=2)
+    )
+    path, never = "/v1/sessions/sess-answered", asyncio.Event()
+
+    async def run_on() -> None:
+        await never.wait()
+
+    act_before_answer(router, f"{path}/events/stream", run_on)
+    edits: list[str] = []
+    told = asyncio.Event()
+
+    async def update(_url: URL, **kwargs: Any) -> CallbackResult:
+        edits.append(json.dumps(kwargs["json"]))
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    async def unreact(_url: URL, **_kwargs: Any) -> CallbackResult:
+        told.set()
+        await never.wait()
+        raise AssertionError
+
+    mock = fake_slack_web_client.mock
+    mock.clear()
+    mock.post("https://slack.com/api/chat.update", callback=update, repeat=True)
+    mock.post(re.compile(r"https://slack\.com/api/reactions\.remove.*"), callback=unreact)
+    register_slack_defaults(mock)
+    turn = mention()
+    async with hang_limit("the time limit's notice"):
+        await told.wait()
+        with contextlib.nullcontext() if retired else database_refuses("UPDATE turn_card_intents"):
+            if drained:
+                with monkeypatch.context() as patch:
+                    patch.setattr(app_module, "_DRAIN_GRACE_S", 0.05)
+                    await app.drain_and_close(MagicMock(close=AsyncMock()))
+            else:
+                await app.runtime.turn_deps.running_turns.close()
+    assert turn.cancelled()
+    [left] = await list_orphaned_turns(db_session, platform="slack")
+    assert left.ma_session_id == "sess-answered"
+
+    running = ma_session(
+        id="sess-answered", agent_id=AGENT_ID, environment_id=ENV_ID, status="running"
+    )
+    sent: list[str] = []
+
+    def take(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        sent.extend(e["type"] for e in json_body(request)["events"])
+        return send_events_response()
+
+    router.routes[:0] = [
+        (
+            "GET",
+            re.compile(path),
+            lambda _r, _m: httpx.Response(200, json=running.model_dump(mode="json")),
+        ),
+        ("POST", re.compile(f"{path}/events"), take),
+    ]
+    shown = len(edits)
+    await retire_orphaned_turns(app.runtime, now=datetime.now(UTC))
+
+    assert sent == ["user.interrupt"]
+    assert ["restarted" in edit for edit in edits[shown:]] == ([] if retired else [True])
+    assert await list_orphaned_turns(db_session, platform="slack") == []

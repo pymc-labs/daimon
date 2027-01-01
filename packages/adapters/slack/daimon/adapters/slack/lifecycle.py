@@ -257,6 +257,7 @@ class SlackTurnLifecycle(OutputGate):
         self._last_flush: float = 0.0
         self._terminal: bool = False
         self._notice_shown = False
+        self._provider_finished = False
         # A repair that could not update the card: it still shows the live card.
         self._unrepaired = False
         # Opt-out answers per mentioned person, so a streamed card asks once per
@@ -779,6 +780,13 @@ class SlackTurnLifecycle(OutputGate):
         return self._notice_shown or self.final_ts is not None
 
     @property
+    def turn_finished(self) -> bool:
+        """Whether the provider finished the turn (an answer, tools only, a confirmed stop)
+        and the person has it. A failure notice, as at the time limit, does not say so; an
+        answer that did not arrive yet is the next start's to deliver."""
+        return self._provider_finished and self.told
+
+    @property
     def _ask_again(self) -> str:
         """The step after a failure: nobody has to mention Daimon in a direct message."""
         if self._channel.startswith("D"):
@@ -843,6 +851,7 @@ class SlackTurnLifecycle(OutputGate):
         # terminal collapse (cost/usage Details, no cancel button) — matches the
         # Discord parity reference. Without this the status would render as still
         # running and the Details metrics would never appear.
+        self._provider_finished = True
         cancelled = state.termination == TerminationReason.INTERRUPTED
         if cancelled:
             # The agent's partial text stays as it was; the card says it stopped.

@@ -1540,7 +1540,7 @@ async def test_recovery_membership_refusal_leaves_the_notice_to_the_caller(
     monkeypatch: pytest.MonkeyPatch,
     checkpoint: str,
 ) -> None:
-    from daimon.core.turn.bookkeeping import release_turn_markers
+    from daimon.core.turn.bookkeeping import TurnMarker, release_turn_marker
     from daimon.core.turn.errors import AdmissionDenied
 
     tenant = await make_tenant(db_session)
@@ -1609,6 +1609,7 @@ async def test_recovery_membership_refusal_leaves_the_notice_to_the_caller(
             session_account_id=account.id,
         )
 
+    marker = TurnMarker(message_id, {row.id})
     with monkeypatch.context() as outage:
         if checkpoint == "before-replacement":
             outage.setattr(run_module, "reauthorize", unavailable)
@@ -1622,15 +1623,14 @@ async def test_recovery_membership_refusal_leaves_the_notice_to_the_caller(
                 thread_id=thread_id,
                 lifecycle=initial,
                 recovery_lifecycle=recovery_lifecycle,
-                active_turn_message_id=message_id,
+                marker=marker,
             )
     assert initial.terminal_failures == replacement.terminal_failures == []
     assert not sent_batches, "the refused recovery never sent a message to the agent"
     assert adopting == (checkpoint == "after-replacement")
 
-    # The caller releases its original marker. An adopted replacement has to be
-    # released by core, since the caller did not get a replacement mapping back.
-    await release_turn_markers(db_session_factory, deps.running_turns, {row.id: message_id})
+    # Recovery noted the replacement on the marker, so the caller's one release frees it.
+    await release_turn_marker(db_session_factory, deps.running_turns, marker, turn_finished=False)
     async with db_session_factory() as session:
         live = await get_live_thread_session(
             session,

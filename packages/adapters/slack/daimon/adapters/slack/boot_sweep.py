@@ -90,6 +90,7 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
 )
 from daimon.core.stores.turn_card_intents import (
+    list_ended_cards,
     list_recoverable_turn_card_intents,
     record_turn_card_message,
     retire_turn_card_intent,
@@ -597,11 +598,23 @@ async def retire_orphaned_turns(
     """
     async with runtime.sessionmaker() as session:
         orphans = await list_orphaned_turns(session, platform="slack")
+        ended = await list_ended_cards(
+            session,
+            platform="slack",
+            message_ids=[
+                row.active_turn_message_id for row in orphans if row.active_turn_message_id
+            ],
+        )
     if not orphans:
         return []
     log.info("slack.turn.orphans_found", count=len(orphans))
     deadline = asyncio.get_running_loop().time() + budget_seconds
     sweep = _Sweep(deadline, sleep)
+    sweep.ended = {
+        row.id
+        for row in orphans
+        if (row.tenant_id, row.active_turn_channel_id, row.active_turn_message_id) in ended
+    }
     try:
         async with asyncio.timeout_at(deadline):
             await _sweep_rows(runtime, orphans, now=now, sweep=sweep)
@@ -736,6 +749,8 @@ class _Sweep:
         self.done: set[uuid.UUID] = set()
         self.turns: dict[uuid.UUID, OrphanTurn] = {}
         self.withheld: set[uuid.UUID] = set()
+        #: Rows whose card already shows how its turn ended, by its stored intent.
+        self.ended: set[uuid.UUID] = set()
 
     def has_time(self) -> bool:
         """Whether new card work may start: the last seconds are left for writes under way."""
@@ -772,6 +787,11 @@ async def _retire_orphan_row(
 ) -> None:
     """Settle one orphaned turn.
 
+    A card whose stored intent is retired already shows how its turn ended, so it is not
+    read or edited, whatever the session does. Limit: with no such record, a notice on the
+    card of a turn that still runs is taken for a working card and replaced. That is so
+    when retiring the intent failed, or its row was pruned after seven days.
+
     The provider's answer (`sweep.turns`) decides about the session: a finished turn is
     never interrupted, whatever Slack says or does. A turn it says has not finished gets the
     cut-off notice, with no read of its card. Any other card (a finished turn, or no answer
@@ -787,7 +807,10 @@ async def _retire_orphan_row(
     if not turn.finished and sweep.has_time():
         # It may have finished since the first question; ask again before cutting it off.
         turn = sweep.turns[row.id] = await read_orphan_turn(runtime.anthropic, row)
-    if client is None or channel_id is None:
+    ended = row.id in sweep.ended
+    if ended:
+        card = CardRead.FINISHED
+    elif client is None or channel_id is None:
         card = CardRead.GONE
     elif turn.known and not turn.finished:
         # Its answer cannot be on the card, so the notice goes there without a read: Slack
@@ -814,7 +837,7 @@ async def _retire_orphan_row(
             decision = await decide_orphan_card(
                 session, row, card_is_working=card is CardRead.WORKING, read=known
             )
-    interrupt = decision.action == "cut_off" and not turn.finished
+    interrupt = (ended or decision.action == "cut_off") and not turn.finished
     writable = card in (CardRead.WORKING, CardRead.FINISHED) and sweep.has_time()
     if writable and client is not None and channel_id is not None and decision.action != "leave":
         try:

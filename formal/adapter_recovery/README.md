@@ -214,8 +214,8 @@ set -eu
 : "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to the path of tla2tools.jar}"
 cd formal/adapter_recovery
 run() { java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 1 -metadir "${TMPDIR:-/tmp}/daimon-adapter-overlap-tlc/$1" -config "$1.cfg" AdapterOverlap.tla; }
-for c in OverlapCASNoStale OverlapGated OrphanSweepInterrupts OrphanInterruptFailedDetached OrphanSendWaits WizardBypassRowsLocked SingleProcessRecovery; do run $c; done
-for c in OverlapPreCAS OverlapCASOnly OrphanedTurnReuse OrphanInterruptFailedUnsafe RollingOverlap WizardBypassMessage WizardBypassRows; do run $c || test $? -eq 12; done
+for c in OverlapCASNoStale OverlapGated OrphanSweepInterrupts OrphanInterruptFailedDetached OrphanSendWaits WizardBypassRowsLocked SingleProcessRecovery SharedRowEarlierEndsFirst; do run $c; done
+for c in OverlapPreCAS OverlapCASOnly OrphanedTurnReuse OrphanInterruptFailedUnsafe RollingOverlap WizardBypassMessage WizardBypassRows SharedRowEarlierEndsFirstBlindClear SharedRowLaterEndsFirst; do run $c || test $? -eq 12; done
 ```
 
 | Model item | Implementation |
@@ -225,10 +225,10 @@ for c in OverlapPreCAS OverlapCASOnly OrphanedTurnReuse OrphanInterruptFailedUns
 | `SweepInterruptSucceeds`, `DetachOnFailedInterrupt` | `core/turn/bookkeeping.py:recover_orphan_marker` (Slack), `discord/bot.py:_retire_orphaned_turns_once`, and `teams/boot_sweep.py:retire_orphaned_turns` mark the mapping dead after an unconfirmed interrupt; `core/stores/thread_sessions.py:mark_dead` excludes it from the next bind. |
 | `Admit` | per-thread `_processing` and the recovery gate; `WizardBypass` is Discord's `wizard_submit` (documented to skip `_processing`) |
 | `Bind` | `prepare_session_for_turn` under `pg_advisory_xact_lock`; a plain reuse reads neither the marker nor MA's session status |
-| `Mark` | the adapter writes the active-turn marker after bind returns |
+| `Mark` | `core/turn/bookkeeping.py:write_turn_marker`, after bind returns: one marker per row, so it replaces another turn's |
 | `Send`, `Observe` | driver opens the stream and sends `user.message`; MA answers 200 to a `user.*` event sent into a running session and ignores it ([`driver.py`](../../packages/core/daimon/core/turn/driver.py), measured 2026-08-26) |
 | `Rec1`–`Rec3` | [`run.py`](../../packages/core/daimon/core/turn/run.py) `mark_dead` → `create_fresh_session` → `link_replacement`; outside the bind lock before #238, and since #238 (`_replace_dead_session`) under it, adopting the thread's live row when another turn already replaced the session (`RecoveryUnderLock`, `RecoveryAdopts`) |
-| `Finish` | unconditional `clear_active_turn` on the turn's own row |
+| `Finish`, `ReleaseMatches` | `core/turn/bookkeeping.py:release_turn_marker`: compare-and-clear by the turn's own message on every row it marked. `FALSE` is the release before it, an unconditional `clear_active_turn` on the turn's own row |
 
 `OrphanInterruptFailedUnsafe` keeps the MA session running after the marker is
 cleared; the next message binds that live mapping and violates
@@ -251,7 +251,38 @@ turn's process is gone), and `NoStaleClear` (the sweep never clears a live
 turn's marker written after the sweep's own snapshot). `NoStaleClear` is the
 narrower property: compare-and-clear alone guarantees it, but not
 `NoStolenClear`, because a live marker written before the snapshot still
-matches.
+matches. `RunningTurnHasMarker` (the row a turn runs on names a marker, its own
+or another turn's) is checked by the three configs of the next section.
+
+### Two turns on one row
+
+A Discord form turn and a mention turn may run on one row. Each writes its marker
+there, and the row keeps the later one.
+
+| Config | Release | Ends first | Verdict |
+| --- | --- | --- | --- |
+| `SharedRowEarlierEndsFirst` | by message | the earlier writer | clean |
+| `SharedRowEarlierEndsFirstBlindClear` | unconditional | the earlier writer | violates `RunningTurnHasMarker` |
+| `SharedRowLaterEndsFirst` | by message | the later writer | expected violation of `RunningTurnHasMarker`: the limit of one marker slot per row |
+
+The two violating traces are 11 states each. Blind clear: the mention marks the
+row and sends → the form marks the same row → the mention ends and clears the
+form's marker. Later writer first: the mention marks the row → the form marks it
+over that → the form ends and releases its own marker, and the mention runs on
+unmarked. A restart then does not find that session. Both orders are replayed on
+real rows by `test_a_running_turns_record_names_a_marker_when_another_turn_there_ends`
+([`test_bookkeeping.py`](../../packages/core/tests/turn/test_bookkeeping.py)),
+which expects the second to fail.
+
+The other configs keep `ReleaseMatches = FALSE`, the release at the commits they
+calibrate. With `TRUE` each has the same verdict; only the state counts of
+`SingleProcessRecovery` and `WizardBypassRowsLocked` change.
+
+`Rec3` writes the recovered turn's marker on the replacement. The code moves it
+(`transfer_active_turn`) and leaves another turn's marker there in place, so the
+same limit applies after a recovery. That case is not modelled;
+[`test_turn_marker_ownership.py`](../../tests/parity/test_turn_marker_ownership.py)
+covers it.
 
 ### Can adapter processes overlap in the hosted deploy?
 
@@ -392,3 +423,7 @@ described above. This historical model makes no fairness or
 progress claim. It bounds the trace to one mapping, one initial card, one
 process death, one restart sweep, and one subsequent card post; it abstracts
 remote edits and database commits as atomic model actions.
+
+The model has no card state. A turn the ending process cuts after the provider finished
+it and the person has the outcome releases its marker (`turn_finished`); `OldDies` keeps
+every marker, as for a turn cut earlier.

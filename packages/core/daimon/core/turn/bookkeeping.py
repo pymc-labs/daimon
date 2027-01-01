@@ -2,29 +2,29 @@
 
 The callers retain their admission gates, snapshots and transport error
 handling. Most store and provider calls are injected so each adapter keeps its
-existing failure policy; `release_turn_markers` calls the marker stores itself.
+existing failure policy. A turn's own marker goes through `write_turn_marker` and
+`release_turn_marker` only.
 """
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
 from functools import partial
 from typing import Protocol
 from uuid import UUID
 
 from anthropic import AsyncAnthropic
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.stores.domain import ThreadSessionRow
 from daimon.core.stores.thread_sessions import (
-    clear_active_turn,
     clear_active_turn_if_message_id,
     mark_dead,
+    mark_turn_active,
 )
 from daimon.core.turn.running import RunningTurns
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-
-class ClearMarker(Protocol):
-    async def __call__(self, session: AsyncSession, *, id: UUID) -> None: ...
 
 
 class CompareClearMarker(Protocol):
@@ -37,37 +37,76 @@ class InterruptSession(Protocol):
     async def __call__(self, *, session_id: str) -> bool: ...
 
 
-async def clear_turn_markers(
-    session: AsyncSession, ids: Iterable[UUID], *, clear: ClearMarker
+@dataclass(frozen=True, slots=True, eq=False)
+class TurnMarker:
+    """One turn's marker: the message its records name, and every record it is or may be on.
+
+    `message_id` is the id that is written. A later card or the answer never replaces it.
+    """
+
+    message_id: str
+    records: set[UUID] = field(default_factory=set[UUID])
+
+
+async def write_turn_marker(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    marker: TurnMarker,
+    mapping_id: UUID,
+    *,
+    now: datetime,
+    deadline: datetime,
+    owner_key: int | None = None,
+    channel_id: str | None = None,
 ) -> None:
-    """Clear touched mappings in the caller's transaction and iteration order."""
-    for mapping_id in ids:
-        await clear(session, id=mapping_id)
+    """Mark the record as running this turn. The caller releases `marker` in a `finally`.
+
+    The record is noted first: the write can commit and still raise. Releasing a write that
+    never committed changes nothing. A record holds one marker, so this write replaces that
+    of another turn still running on it, which then runs unmarked once this one ends.
+    """
+    marker.records.add(mapping_id)
+    async with sessionmaker.begin() as session:
+        await mark_turn_active(
+            session,
+            id=mapping_id,
+            active_turn_message_id=marker.message_id,
+            now=now,
+            owner_key=owner_key,
+            active_turn_channel_id=channel_id,
+            deadline=deadline,
+        )
 
 
-async def release_turn_markers(
+async def release_turn_marker(
     sessionmaker: async_sessionmaker[AsyncSession],
     running_turns: RunningTurns,
-    markers: Mapping[UUID, str | None],
+    marker: TurnMarker | None,
+    *,
+    turn_finished: bool,
 ) -> None:
-    """Clear a finished turn's thread markers, each in its own transaction.
+    """Clear an ended turn's marker wherever it still is, each record in its own transaction.
 
-    A marker with an expected message id is cleared only while it still names
-    that message; one with None is cleared unconditionally. A turn unwinding
-    from the shutdown drain's cancel keeps every marker: its session is still
-    running, and the next process's orphan sweep recovers it through them.
+    The marker says that the provider may still be working on the turn, or hold an answer
+    nobody has. So a turn unwinding from the ending process's cancel keeps it, for the next
+    process's orphan sweep, unless `turn_finished`. What the card shows is another question,
+    which the sweep asks the card's own record. A record that names another turn's message
+    keeps it. Every record is tried before a database failure is raised.
     """
-    if running_turns.is_drain_cancel():
+    if marker is None or (running_turns.is_drain_cancel() and not turn_finished):
         return
-    for mapping_id, expected_message_id in markers.items():
-        async with sessionmaker() as session:
-            if expected_message_id is None:
-                await clear_active_turn(session, id=mapping_id)
-            else:
+    failure: Exception | None = None
+    for mapping_id in tuple(marker.records):
+        try:
+            async with sessionmaker.begin() as session:
                 await clear_active_turn_if_message_id(
-                    session, id=mapping_id, expected_message_id=expected_message_id
+                    session, id=mapping_id, expected_message_id=marker.message_id
                 )
-            await session.commit()
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
+            failure = failure or error
+    if failure is not None:
+        raise failure
 
 
 async def recover_orphan_marker(

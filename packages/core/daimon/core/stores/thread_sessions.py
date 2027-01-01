@@ -697,7 +697,11 @@ async def clear_active_turn(
     *,
     id: _uuid.UUID,
 ) -> None:
-    """Clear the in-flight marker. Call on every terminal path, including failure.
+    """Clear the in-flight marker, whichever turn wrote it.
+
+    Only for a record whose conversation is gone. A turn that ends releases its own marker
+    (`daimon.core.turn.bookkeeping.release_turn_marker`): another turn may have marked the
+    same record since.
 
     All marker columns are cleared together so a cleared row carries no
     dead channel id.
@@ -725,11 +729,8 @@ async def clear_active_turn_if_message_id(
     """Clear the in-flight marker only if it still names the message the caller
     read earlier. Returns whether it cleared.
 
-    For a reader that snapshotted the marker at some point in the past -- the
-    boot sweep -- and must not clobber a marker written since that snapshot.
-    `clear_active_turn` above stays unconditional and is still the right call
-    for callers that OWN the row: a turn's own terminal path wrote the marker
-    itself and is entitled to clear it outright, no comparison needed.
+    For the turn that wrote it, and for the boot sweep, which read it earlier.
+    Neither may clobber a marker another turn has written since.
 
     A `False` return is safe, not merely tolerated: the marker no longer
     matching means a live process wrote a new one after the caller's read, and

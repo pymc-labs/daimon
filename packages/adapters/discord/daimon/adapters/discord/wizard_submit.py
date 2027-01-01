@@ -121,12 +121,11 @@ from daimon.core.platform_words import words_for
 from daimon.core.stores.domain import Role, WizardSessionRow
 from daimon.core.stores.tenants import get_turn_cap
 from daimon.core.stores.thread_sessions import (
-    mark_turn_active,
     update_watermark,
 )
 from daimon.core.stores.wizard_session import try_claim_submit
 from daimon.core.turn.admission import AdmissionDenied, MissingTurnConfigError, admit
-from daimon.core.turn.bookkeeping import release_turn_markers
+from daimon.core.turn.bookkeeping import TurnMarker, release_turn_marker, write_turn_marker
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.outcomes import finish_with_error, observe_turn, record_refusal
@@ -829,21 +828,19 @@ async def run_wizard_submit_turn_observed(
             return new_lifecycle
 
         outcome: RunOutcome | None = None
-        marker_ids: dict[uuid.UUID, str] = {}
+        marker: TurnMarker | None = None
         try:
             if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
-                marker_ids[prepared.mapping_id] = lifecycle.final_message_id
-                async with bot.runtime.sessionmaker() as marker_session:
-                    await mark_turn_active(
-                        marker_session,
-                        id=prepared.mapping_id,
-                        active_turn_message_id=lifecycle.final_message_id,
-                        now=datetime.now(UTC),
-                        # A successor's orphan sweep leaves a live owner's marker alone.
-                        owner_key=bot.runtime.owner_key,
-                        deadline=turn_deadline_at,
-                    )
-                    await marker_session.commit()
+                marker = TurnMarker(lifecycle.final_message_id)
+                await write_turn_marker(
+                    bot.runtime.sessionmaker,
+                    marker,
+                    prepared.mapping_id,
+                    now=datetime.now(UTC),
+                    # A successor's orphan sweep leaves a live owner's marker alone.
+                    owner_key=bot.runtime.owner_key,
+                    deadline=turn_deadline_at,
+                )
 
             _log.info(
                 "wizard_submit.turn_started",
@@ -873,9 +870,7 @@ async def run_wizard_submit_turn_observed(
                     client=bot,
                 ),
                 # A dead-session recovery moves this turn's marker to the replacement.
-                active_turn_message_id=marker_ids.get(prepared.mapping_id)
-                if prepared.mapping_id is not None
-                else None,
+                marker=marker,
                 **provider_action_options(
                     prepared,
                     lambda: discord_provider_action_hook(
@@ -886,12 +881,11 @@ async def run_wizard_submit_turn_observed(
                 ),
             )
         finally:
-            if outcome is not None and outcome.mapping_id is not None:
-                final_message_id = lifecycle_holder[0].final_message_id
-                if final_message_id is not None:
-                    marker_ids[outcome.mapping_id] = final_message_id
-            await release_turn_markers(
-                bot.runtime.sessionmaker, bot.runtime.turn_deps.running_turns, marker_ids
+            await release_turn_marker(
+                bot.runtime.sessionmaker,
+                bot.runtime.turn_deps.running_turns,
+                marker,
+                turn_finished=lifecycle_holder[0].turn_finished,
             )
             if outcome is not None:
                 await retire_terminal_turn_card(

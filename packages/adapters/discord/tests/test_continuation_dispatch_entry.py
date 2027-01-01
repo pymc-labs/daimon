@@ -54,15 +54,18 @@ from daimon.core.stores.task_continuations import (
     list_pending_continuations,
     record_continuation,
 )
+from daimon.core.stores.thread_sessions import list_orphaned_turns, mark_turn_active
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
+from daimon.testing.db_faults import MARK_TURN, database_refuses
 from daimon.testing.discord_builders import discord_runtime
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -389,12 +392,15 @@ async def _run_continuation(
     audience_setup: bool = False,
     audience_mode_value: str = "on",
     stored_roles: tuple[str, ...] | None = ("9001",),
+    recorded: bool = False,
+    marked_by: str | None = None,
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
     `prior_role` pre-stamps the requester's account as a previous turn would
     have, so a test can show the continuation re-derives the role rather than
-    inheriting it.
+    inheriting it. `recorded` binds the turn to a stored session record, which it marks;
+    another turn's message `marked_by` already does.
     """
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session, platform="discord", workspace_id=workspace_id)
@@ -450,6 +456,17 @@ async def _run_continuation(
                 session, tenant_id=tenant.id, platform="discord", external_id="555"
             )
             await set_role(session, principal.account_id, prior_role)
+        record = (
+            await make_thread_session(
+                session, tenant=tenant, account=account, thread_id=str(_THREAD_ID)
+            )
+            if recorded
+            else None
+        )
+        if record is not None and marked_by is not None:
+            await mark_turn_active(
+                session, id=record.id, active_turn_message_id=marked_by, now=datetime.now(UTC)
+            )
 
     bot = make_bot(_make_runtime(db_session_factory))
     thread = _make_thread(guild=guild)
@@ -497,7 +514,9 @@ async def _run_continuation(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_test"
         resolve_env.return_value = "env_test"
-        bind.return_value = _make_prepared_turn(account_id=account.id)
+        bind.return_value = replace(
+            _make_prepared_turn(account_id=account.id), mapping_id=record and record.id
+        )
 
         async def refuse_membership(*_args, send_attempted: bool = False, **_kwargs):
             from daimon.core.turn.errors import AdmissionDenied
@@ -1615,3 +1634,35 @@ async def test_the_confirmed_call_hook_runs_the_threads_calls_once(
     assert runner.executing_agent_id == derive_agent_uuid(
         tenant_id=tenant_id, ma_agent_id="ag_target"
     ), "scoped to the agent the wake runs"
+
+
+async def test_a_continuation_that_fails_before_its_turn_starts_leaves_the_thread_free(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    refuses = database_refuses("INSERT INTO turn_origins", after=MARK_TURN)
+    with refuses as refused, pytest.raises(OperationalError):
+        await _run_continuation(
+            db_session_factory, workspace_id="710000180", reason="task_handoff", recorded=True
+        )
+    assert refused, "the origin is written after the marker"
+    async with db_session_factory() as session:
+        marked = await list_orphaned_turns(session, platform="discord")
+    assert [row.active_turn_message_id for row in marked] == []
+
+
+async def test_a_continuation_that_never_wrote_its_marker_leaves_another_turns(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    refuses = database_refuses(MARK_TURN, after="INSERT INTO turn_card_intents")
+    with refuses as refused, pytest.raises(OperationalError):
+        await _run_continuation(
+            db_session_factory,
+            workspace_id="710000181",
+            reason="task_handoff",
+            recorded=True,
+            marked_by="the-forms-card",
+        )
+    assert refused == [MARK_TURN]
+    async with db_session_factory() as session:
+        marked = await list_orphaned_turns(session, platform="discord")
+    assert [row.active_turn_message_id for row in marked] == ["the-forms-card"]

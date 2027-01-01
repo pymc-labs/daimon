@@ -43,7 +43,7 @@ from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import mock_settings
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, json_body
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -360,3 +360,58 @@ async def test_a_drain_during_mention_recovery_leaves_the_replacement_recoverabl
             assert await list_orphaned_turns(session, platform="discord") == []
     finally:
         await engine.dispose()
+
+
+async def test_a_mention_whose_history_discord_does_not_return_leaves_the_thread_free(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The turn is marked as running, then fails before the agent is asked."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+    await tenant_ledger.insert_entry(
+        db_session,
+        tenant_id=tenant.id,
+        delta_usd=Decimal("100.00"),
+        reason="trial",
+        idempotency_key=f"trial:{tenant.id}",
+    )
+    await db_session.commit()
+    asked: list[str] = []
+    router = build_turn_router(
+        str(tenant.id), agent_id=_AGENT_ID, env_id=_ENV_ID, stream_hits=asked
+    )
+
+    def create(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        session = ma_session(
+            id=_SESSION_ID,
+            agent_id=_AGENT_ID,
+            environment_id=_ENV_ID,
+            metadata=json_body(request)["metadata"],
+        )
+        return httpx.Response(200, json=session.model_dump(mode="json"))
+
+    router.add("POST", r"/v1/sessions", create)
+    bot = _make_bot(_make_runtime(db_session_factory, router))
+    message = _make_thread_message(guild_id=123456)
+    thread = cast(MagicMock, message.channel)
+    marked: list[tuple[str, str | None]] = []
+
+    async def running() -> list[tuple[str, str | None]]:
+        async with db_session_factory() as session:
+            rows = await list_orphaned_turns(session, platform="discord")
+        return [(row.ma_session_id, row.active_turn_message_id) for row in rows]
+
+    async def unavailable(**_kwargs: object) -> AsyncIterator[discord.Message]:
+        marked.extend(await running())
+        raise discord.DiscordServerError(
+            MagicMock(status=503, reason="Service Unavailable"), "upstream unavailable"
+        )
+        yield  # pragma: no cover - makes this an async iterator, as `Thread.history` is
+
+    thread.history = unavailable
+
+    await bot.on_message(message)
+
+    assert marked == [(_SESSION_ID, "42")], "the history was read while the turn was marked"
+    assert asked == [], "the agent was never asked"
+    assert await running() == []

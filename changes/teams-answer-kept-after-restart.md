@@ -1,0 +1,1 @@
+- **A finished Teams reply stays after a restart.** When Daimon restarted before it had recorded that a reply was over, it could replace the reply with a notice that the request did not finish. It now leaves a reply or an error that is already shown.

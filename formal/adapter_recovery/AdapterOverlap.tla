@@ -10,7 +10,7 @@
 (* Turn path (per turn): Admit (in-memory _processing, recovery gate) ->    *)
 (* Bind (per-thread advisory lock; reuse the newest live row or create one) *)
 (* -> Mark (marker written after the lock is released) -> Send (open        *)
-(* stream, send user.message) -> MA runs -> Observe -> Finish (clear the    *)
+(* stream, send user.message) -> MA runs -> Observe -> Finish (release the  *)
 (* marker). Dead-session recovery: mark_dead -> create_fresh_session ->     *)
 (* link_replacement, outside the lock before #238 and, since #238, under    *)
 (* the bind lock, adopting a live replacement when one exists.              *)
@@ -19,7 +19,8 @@
 (* slack/boot_sweep.py (retire_orphaned_turns), discord/bot.py              *)
 (* (_retire_orphaned_turns_once, _orchestrate), discord/wizard_submit.py,   *)
 (* core/session_preparation.py (prepare_session_for_turn),                  *)
-(* core/turn/run.py (run_prepared_turn recovery), core/turn/driver.py.      *)
+(* core/turn/run.py (run_prepared_turn recovery), core/turn/driver.py,      *)
+(* core/turn/bookkeeping.py (write_turn_marker, release_turn_marker).       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -27,6 +28,7 @@ CONSTANTS
     Overlap,               \* the new process may start while the old one is alive
     AdmitBeforeRecovery,   \* turns admitted before this process's orphan sweep finished
     SweepCAS,              \* sweep clears a marker only if unchanged since its snapshot
+    ReleaseMatches,        \* a turn that ends clears only a marker that names its own message
     SweepInterrupts,       \* #232 (merged): the sweep interrupts the orphan's MA session
     SweepInterruptSucceeds, \* the interrupt call confirms delivery
     DetachOnFailedInterrupt, \* a failed interrupt makes the old mapping dead
@@ -95,6 +97,8 @@ StartNew ==
                    replacedBy, pc, tproc, tsrc, trow, deaths, sentIntoRunning, stolenClear, staleClear>>
 
 \* Stop/crash of the old process: its in-memory state is gone; MA keeps running.
+\* A stop marks its end before it cancels a turn (`RunningTurns.begin_shutdown`), so a turn it
+\* cuts keeps its marker, with or without a drain.
 OldDies ==
     /\ OldCanDie /\ alive["old"]
     /\ alive' = [alive EXCEPT !["old"] = FALSE]
@@ -247,12 +251,16 @@ Rec3(t) ==
     /\ UNCHANGED <<alive, started, recovered, processing, sweepPc, sweepSnap, rows, ma,
                    replacedBy, tproc, tsrc, trow, deaths, sentIntoRunning, stolenClear, staleClear>>
 
-\* Finish: clear_active_turn is unconditional on the turn's own row.
+\* Finish: release_turn_marker. With ReleaseMatches it clears the marker on every
+\* record that still names this turn. Without it (the old clear_active_turn) it
+\* clears the turn's own row, whichever turn marked it last.
 Finish(t) ==
-    LET r == trow[t] p == tproc[t] IN
+    LET p == tproc[t]
+        cleared == IF ReleaseMatches THEN {r \in Rows : marker[r] = t} ELSE {trow[t]}
+    IN
     /\ pc[t] = "ending" /\ alive[p]
-    /\ stolenClear' = (stolenClear \/ (marker[r] # t /\ marker[r] # 0 /\ LiveOwner(marker[r])))
-    /\ marker' = [marker EXCEPT ![r] = 0]
+    /\ stolenClear' = (stolenClear \/ \E r \in cleared : marker[r] # t /\ LiveOwner(marker[r]))
+    /\ marker' = [r \in Rows |-> IF r \in cleared THEN 0 ELSE marker[r]]
     /\ processing' = IF tsrc[t] = "mention" THEN [processing EXCEPT ![p] = FALSE] ELSE processing
     /\ pc' = [pc EXCEPT ![t] = "done"]
     /\ UNCHANGED <<alive, started, recovered, sweepPc, sweepSnap, lock, rows, ma, replacedBy,
@@ -290,4 +298,18 @@ NoStolenClear == ~stolenClear
 \* snapshot. Compare-and-clear alone guarantees this; it does not guarantee
 \* NoStolenClear, because a marker written before the snapshot still matches.
 NoStaleClear == ~staleClear
+\* While a turn runs on a row, that row names a marker, so a restart finds it.
+Running(t) == pc[t] \in {"marked", "sent", "ending"} /\ alive[tproc[t]]
+RunningTurnHasMarker == \A t \in Turns : Running(t) => marker[trow[t]] # 0
+
+\* Two turns on one row, one finishing order at a time. The row names its later
+\* writer. A spec each, because TLC checks an invariant even on the states that an
+\* ACTION_CONSTRAINT cuts off.
+EndsBesideAnother(t) ==
+    /\ pc[t] = "ending" /\ pc'[t] = "done"
+    /\ \E u \in Turns \ {t} : Running(u) /\ trow[u] = trow[t]
+EarlierEndsFirst == \A t \in Turns : EndsBesideAnother(t) => marker[trow[t]] # t
+LaterEndsFirst == \A t \in Turns : EndsBesideAnother(t) => marker[trow[t]] = t
+SpecEarlierEndsFirst == Init /\ [][Next /\ EarlierEndsFirst]_vars
+SpecLaterEndsFirst == Init /\ [][Next /\ LaterEndsFirst]_vars
 =============================================================================

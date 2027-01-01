@@ -76,11 +76,20 @@ class WebTurnLifecycle(TurnLifecycle):
         # The requests `cost_usd` sums, which price it again when the reply is read.
         self.usage_refs: list[dict[str, str]] = []
         self.finished = False
+        self._provider_finished = False
+        self._ended_saved = False
         stream.snapshot = lambda: snapshot_events(self._view)
 
     @property
     def elapsed_ms(self) -> int:
         return int((self._clock() - self._started) * 1000)
+
+    @property
+    def turn_finished(self) -> bool:
+        """Whether the provider finished the turn (an answer, tools only, a confirmed stop)
+        and the person has it. A failure notice, as at the time limit, does not say so; an
+        answer that did not arrive yet is the next start's to deliver."""
+        return self._provider_finished and self._ended_saved
 
     def _current(self) -> ReplyView:
         now = self._clock()
@@ -114,6 +123,7 @@ class WebTurnLifecycle(TurnLifecycle):
             await self._save(self.reply_id, self._view, "running", self.raised, None, (), None)
 
     async def on_terminal_success(self, state: TurnState) -> None:
+        self._provider_finished = True
         self._state = state
 
     async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
@@ -181,5 +191,6 @@ class WebTurnLifecycle(TurnLifecycle):
         row = await self._save(
             self.reply_id, view, status, card, self.elapsed_ms, self.files, self.cost_usd
         )
+        self._ended_saved = True
         await self.stream.publish({"type": "done", "message": message_json(row)})
         return row

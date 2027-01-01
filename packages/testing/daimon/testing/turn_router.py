@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import itertools
 import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -225,3 +227,36 @@ def build_turn_router(
     target.add("GET", rf"/v1/sessions/(?P<session_id>{session_re})/events/stream", _stream)
     target.add("GET", rf"/v1/sessions/(?P<session_id>{session_re})/events", _history)
     return target
+
+
+@dataclass
+class _ActsFirst(httpx.AsyncByteStream):
+    act: Callable[[], Awaitable[None]]
+    answer: bytes
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        await self.act()
+        yield self.answer
+
+
+def act_before_answer(router: MARouter, path: str, act: Callable[[], Awaitable[None]]) -> None:
+    """Run `act` when the provider's `path` is first read, before the answer's first byte."""
+    index, (_, pattern, play) = next(
+        (i, route)
+        for i, route in enumerate(router.routes)
+        if route[0] == "GET" and route[1].fullmatch(path)
+    )
+
+    def first(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        match = pattern.fullmatch(path)
+        assert match is not None
+        router.routes.remove(route)
+        response = play(request, match)
+        return httpx.Response(
+            response.status_code,
+            headers={"content-type": response.headers["content-type"]},
+            stream=_ActsFirst(act, response.content),
+        )
+
+    route = ("GET", re.compile(re.escape(path)), first)
+    router.routes.insert(index, route)
