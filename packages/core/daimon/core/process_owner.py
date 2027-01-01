@@ -33,6 +33,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 log = structlog.get_logger()
 
+# How long a task may take to end once its connection is cut. It has nothing left to wait for;
+# one that takes longer is logged and left behind, so that its caller still returns in time.
+CUT_TASK_WAIT_S = 1
+
 
 @dataclass
 class OwnerHeartbeat:
@@ -65,7 +69,7 @@ async def _ended(task: asyncio.Task[Any]) -> None:
     up here would otherwise be left behind.
     """
     now = asyncio.get_running_loop().time
-    until, again = now() + 1, None
+    until, again = now() + CUT_TASK_WAIT_S, None
     while not task.done() and (left := until - now()) > 0:
         try:
             await asyncio.wait({task}, timeout=left)
@@ -107,7 +111,93 @@ async def _within[T](
 
 
 @dataclass
-class _Line:
+class OwnerConnection:
+    """A connection that carries session locks, and that can be cut at any moment.
+
+    `engine` must be its own: another connection opened on it at the same moment could be
+    taken for this one, and cut in its place.
+    """
+
+    engine: AsyncEngine
+    # Held by whoever uses the connection, where several do.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _connection: AsyncConnection | None = None
+    _driver: Any = None
+    _open: bool = False
+
+    @property
+    def usable(self) -> AsyncConnection | None:
+        """The connection, or None from the moment it is cut or broke. SQLAlchemy would quietly
+        open another in its place at the next statement, which holds none of the locks."""
+        connection = self._connection
+        if not self._open or connection is None or connection.invalidated or connection.closed:
+            return None
+        return connection
+
+    async def open(self) -> AsyncConnection:
+        # First in line: before it is handed over, a new connection already asks the server
+        # questions of its own, which can stall like any other.
+        pool = self.engine.sync_engine
+        event.listen(pool, "connect", self._opened, insert=True)
+        try:
+            self._connection = await self.engine.connect()
+        finally:
+            event.remove(pool, "connect", self._opened)
+        self._driver = (await self._connection.get_raw_connection()).driver_connection
+        self._open = True
+        return self._connection
+
+    def _opened(self, connection: AdaptedConnection, _record: object) -> None:
+        self._driver = connection.driver_connection
+
+    def cut(self) -> None:
+        """Drop the connection at once: a statement in flight fails, nothing is waited for."""
+        self._open = False
+        if self._driver is not None:
+            self._driver.terminate()
+
+    async def drop(self) -> None:
+        self.cut()
+        connection, self._connection, self._driver = self._connection, None, None
+        if connection is not None:
+            await _ended(asyncio.create_task(_release(connection), name="owner-key-release"))
+
+    async def close(self) -> None:
+        """Give the connection back to the pool, for good: never `open` this handle again (a
+        pooled reopen pings before `cut` can reach it). Unlock its session locks first: they
+        stay with it. The handle is kept until the close returns, so a stalled close can be cut."""
+        self._open = False
+        if self._connection is not None:
+            await self._connection.close()
+        self._connection = self._driver = None
+
+    async def within[T](self, limit_s: float, work: Coroutine[Any, Any, T], *, name: str) -> T:
+        """The result of `work` on this connection, which is cut at the limit (`_within`)."""
+        return await _within(limit_s, work, self.cut, name=name)
+
+    async def alone[T](
+        self, limit_s: float, work: Callable[[], Coroutine[Any, Any, T]], *, name: str
+    ) -> T:
+        """`within` for one of several users of this connection, the wait for `lock` included.
+
+        One that is still waiting at the limit cuts nothing: the statement is another's.
+        """
+        using = False
+
+        async def turn() -> T:
+            nonlocal using
+            async with self.lock:
+                using = True
+                try:
+                    return await work()
+                finally:
+                    using = False
+
+        return await _within(limit_s, turn(), lambda: self.cut() if using else None, name=name)
+
+
+@dataclass
+class _Line(OwnerConnection):
     """The connection that carries the owner key.
 
     Each statement commits by itself, on the server, when it has run. With a commit of its
@@ -116,31 +206,18 @@ class _Line:
     needs.
     """
 
-    engine: AsyncEngine
-    owner_key: int
-    connection: AsyncConnection | None = None
+    owner_key: int = field(kw_only=True)
     locked: bool = False
-    _driver: Any = None
 
-    async def open(self) -> None:
-        # First in line: before it is handed over, a new connection already asks the server
-        # questions of its own, which can stall like any other.
-        pool = self.engine.sync_engine
-        event.listen(pool, "connect", self._opened, insert=True)
-        try:
-            self.connection = await self.engine.connect()
-        finally:
-            event.remove(pool, "connect", self._opened)
-        self._driver = (await self.connection.get_raw_connection()).driver_connection
-        await self.connection.execution_options(isolation_level="AUTOCOMMIT")
-
-    def _opened(self, connection: AdaptedConnection, _record: object) -> None:
-        self._driver = connection.driver_connection
+    async def open(self) -> AsyncConnection:
+        connection = await super().open()
+        await connection.execution_options(isolation_level="AUTOCOMMIT")
+        return connection
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
-        assert self.connection is not None
-        async with AsyncSession(self.connection) as session, session.begin():
+        assert self._connection is not None
+        async with AsyncSession(self._connection) as session, session.begin():
             yield session
 
     async def _ask(self, sql: str, **params: object) -> object:
@@ -169,16 +246,9 @@ class _Line:
     async def unlock(self) -> None:
         await self._ask("SELECT pg_advisory_unlock(:key)", key=self.owner_key)
 
-    def cut(self) -> None:
-        """Drop the connection at once: a statement in flight fails, nothing is waited for."""
-        if self._driver is not None:
-            self._driver.terminate()
-
     async def drop(self) -> None:
-        self.cut()
-        connection, self.connection, self._driver, self.locked = self.connection, None, None, False
-        if connection is not None:
-            await _ended(asyncio.create_task(_release(connection), name="owner-key-release"))
+        self.locked = False
+        await super().drop()
 
 
 async def _release(connection: AsyncConnection) -> None:
@@ -227,7 +297,7 @@ async def hold_owner_key(
     the exit, a beat still running included, has `stop_s`: past that the connection is cut,
     and unless the stop had reached the server a successor does wait.
     """
-    line = _Line(engine, owner_key)
+    line = _Line(engine, owner_key=owner_key)
 
     async def start() -> None:
         """Take the key, then register, before anything can be claimed under it.
@@ -260,7 +330,7 @@ async def hold_owner_key(
         return heartbeat.fresh(within_s=give_up_s, clock=clock)
 
     async def beat() -> bool:
-        if line.connection is None:
+        if line.usable is None:
             await line.open()
             await line.limit(beat_s)
             if not fresh():  # The new connection took too long to open.
@@ -306,7 +376,7 @@ async def hold_owner_key(
         async with beating:
             watcher.cancel()
         await asyncio.wait({watcher})
-        if line.connection is None:
+        if line.usable is None:
             return
         async with line.session() as session:
             await stop_worker(session, owner_key=owner_key)
