@@ -756,7 +756,7 @@ async def sealed_pick_refusal(
 ) -> str | None:
     """Why `subject` may not clear a pick that `channels` hold, or None when it may.
 
-    Archiving an environment or an agent clears every channel's pick of it. A
+    Archiving an environment or an agent can clear channel picks of it. A
     private channel's settings change only from inside it (`sealed_outside`), so
     the first of `channels` the caller is outside of refuses the archive. The words
     name that channel. Call it before the first write of every archive path.

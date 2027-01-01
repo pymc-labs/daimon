@@ -120,7 +120,8 @@ daimon tenants access-policy rules discord GUILD_ID
 
 Roles are stored as `agent_rules.<agent>.invoker_role_ids`, independent of
 `runs_in`. A rule on any of the agent's names applies, and archiving the agent
-drops it.
+drops it, unless Daimon finds another agent using that name. If Daimon cannot
+read or lock the access settings during cleanup, the rule stays.
 
 Membership is checked live when the agent is chosen, on queued sends and
 before each model call and approval card. A revoked role refuses the next
