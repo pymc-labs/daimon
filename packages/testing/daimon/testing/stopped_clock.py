@@ -8,17 +8,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 from collections.abc import Awaitable, Iterator
 
 import pytest
 
 _HANG_GUARD_S = 10.0
+#: The smallest step of the clock, about a microsecond. A power of two, so that sums are exact.
+_STEP_S = 2.0**-20
+
+
+def _in_steps(seconds: float) -> float:
+    """`seconds`, rounded up to whole steps. Without it, 4.9 and then 0.1 can end a hair
+    before a deadline of 5, and what waits for that deadline waits for good."""
+    return math.ceil(seconds / _STEP_S) * _STEP_S
 
 
 class StoppedClock:
     def __init__(self, now: float) -> None:
-        self._now = now
+        self._now = _in_steps(now)
 
     def now(self) -> float:
         return self._now
@@ -31,7 +40,7 @@ class StoppedClock:
     async def advance(self, seconds: float) -> None:
         """Start what is waiting to start, let `seconds` pass, then fire what is now due."""
         await self.settle()
-        self._now += seconds
+        self._now += _in_steps(seconds)
         await self.settle()
 
     async def finish[T](self, work: Awaitable[T]) -> T:
