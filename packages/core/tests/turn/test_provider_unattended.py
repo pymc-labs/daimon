@@ -193,7 +193,7 @@ async def test_native_owner_gate_refuses_a_role_gated_agent_once_the_owner_lost_
     owner_holds = False
 
     def owner_check(*_args: object, **_kwargs: object):
-        async def check(_policy: object, _ref: object) -> bool:
+        async def check(_policy: object, _read: object, _ref: object) -> bool:
             return owner_holds
 
         return check

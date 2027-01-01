@@ -95,7 +95,6 @@ from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.sessions import create_session
-from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.approvals import daimon_rule_tools_for
@@ -123,6 +122,7 @@ from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn.unattended import (
     owner_principal_check,
+    policy_reader,
     session_gate,
     unattended_posture,
 )
@@ -710,10 +710,12 @@ async def run_turn_impl(
             from daimon.core.authz import build_agent_ref
             from daimon.core.turn.errors import AdmissionDenied
 
-            async with session_factory() as db:
-                access = await policy_store.load_access_policy(db, tenant_id=tenant_id)
+            read = policy_reader(session_factory, tenant_id)
+            access = await read()
             ref = build_agent_ref(agent.name, agent.metadata)
-            if agent_invoker_roles(access, ref.names) and not await principal_check(access, ref):
+            if agent_invoker_roles(access, ref.names) and not await principal_check(
+                access, read, ref
+            ):
                 # Unattended: only a run-as owner freshly verified to hold the roles.
                 raise AdmissionDenied(reason="invoker_not_allowed")
             from daimon.core.connections.move import before_turn
