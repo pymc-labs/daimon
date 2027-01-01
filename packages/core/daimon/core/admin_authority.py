@@ -30,8 +30,8 @@ if TYPE_CHECKING:
     from daimon.core.config import Settings
 
 
-#: What speaks against the person being in the workspace: the platform said that they are not, or
-#: did not answer, which leaves it unknown. None where nothing does, or where nobody asked.
+#: What speaks against the person being in the workspace: the platform said that they are not, or it
+#: gave no answer or could not be asked, which leaves it unknown. None only after an answer.
 type Absence = Literal["not_a_member", "unknown"]
 
 
@@ -61,11 +61,11 @@ type AuthorityKey = tuple[uuid.UUID, str, str]
 class AuthorityCache:
     """Answered platform lookups by (tenant, platform, user), kept `ttl_s` from lookup start.
 
-    A refusal is kept like a grant. A failed lookup raises and is not kept, so
-    the next request asks again. Concurrent requests for one key share a lookup,
-    which is abandoned after `ttl_s`; a caller that receives an answer older than
-    `ttl_s` gets a failure instead. Past `max_in_flight` pending lookups a new
-    key fails without asking the platform.
+    A refusal is kept like a grant. A failed lookup, and one that could not be made
+    (None), is not kept, so the next request asks again. Concurrent requests for one
+    key share a lookup, which is abandoned after `ttl_s`; a caller that receives an
+    answer older than `ttl_s` gets a failure instead. Past `max_in_flight` pending
+    lookups a new key fails without asking the platform.
     """
 
     def __init__(
@@ -80,7 +80,7 @@ class AuthorityCache:
         self._max_entries = max_entries
         self._max_in_flight = max_in_flight
         self._clock = clock
-        self._entries: dict[AuthorityKey, tuple[float, _Attestation | None]] = {}
+        self._entries: dict[AuthorityKey, tuple[float, _Attestation]] = {}
         self._in_flight: dict[AuthorityKey, asyncio.Task[tuple[float, _Attestation | None]]] = {}
 
     async def get(
@@ -109,7 +109,7 @@ class AuthorityCache:
         async with asyncio.timeout(self._ttl_s):
             attestation = await fetch()
         now = self._clock()
-        if now - started >= self._ttl_s:
+        if attestation is None or now - started >= self._ttl_s:
             return started, attestation
         self._entries.pop(key, None)
         self._entries[key] = (started, attestation)
@@ -141,7 +141,7 @@ async def attested_authority(
     async with sessionmaker() as session:
         tenant = await get_tenant(session, tenant_id)
     if tenant is None or tenant.archived_at is not None or not platform_user_id:
-        return AdminAuthority()
+        return AdminAuthority(absence="unknown")
 
     async def attest() -> _Attestation | None:
         return await _attest(sessionmaker, settings, tenant, platform_user_id)
@@ -158,7 +158,7 @@ async def attested_authority(
         return None
     if attestation is None or attestation.not_a_member:
         # No grant left from before outlives the membership.
-        return AdminAuthority(absence=None if attestation is None else "not_a_member")
+        return AdminAuthority(absence="unknown" if attestation is None else "not_a_member")
     async with sessionmaker() as session:
         admin = await is_daimon_admin(
             session,
@@ -200,8 +200,8 @@ async def _attest(
     tenant: TenantRow,
     platform_user_id: str,
 ) -> _Attestation | None:
-    """The platform's answer for this user, None when it refuses otherwise; raises when it
-    can't answer."""
+    """The platform's answer for this user, None when it can't be asked about them; raises when
+    it can't answer."""
     if tenant.platform == "discord" and settings.discord is not None:
         facts = await DiscordRestMembershipResolver(
             settings.discord.bot_token.get_secret_value()

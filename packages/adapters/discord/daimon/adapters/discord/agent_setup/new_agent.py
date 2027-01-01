@@ -216,6 +216,7 @@ class NewAgentModal(SetupModal, title="New agent"):
         except AgentCreationRefused as refused:
             log.info("agent_setup.new.refused")
             await interaction.followup.send(view=notice_card(str(refused)), ephemeral=True)
+            return
         except (DaimonError, anthropic.APIError) as err:
             rid = generate_request_id()
             log.exception(

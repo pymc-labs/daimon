@@ -612,12 +612,14 @@ async def test_core_decides_who_creates_an_agent_even_past_the_door(
     with structlog.testing.capture_logs() as logs:
         await form.on_submit(sent)
 
-    assert here.made() == ([] if answer in (CREATE_REFUSED, NOT_KNOWN) else ["scout"])
+    refused = answer in (CREATE_REFUSED, NOT_KNOWN)
+    assert here.made() == ([] if refused else ["scout"])
     if admin == "daimon":  # their panel lists every agent, so it shows them the new one
         assert _told(sent) == [] and _text(_shown(sent)).splitlines()[0] == answer
     else:
         assert _told(sent) == [answer], "the sentence alone: an expected refusal has no Ref"
     assert {log["log_level"] for log in logs} <= {"debug", "info"}, logs
+    assert "agent_setup.new.created" not in {log["event"] for log in logs if refused}
 
 
 async def test_back_from_github_gives_a_daimon_admin_the_panel_the_command_gives(

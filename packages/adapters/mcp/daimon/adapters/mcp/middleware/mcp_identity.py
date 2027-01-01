@@ -576,6 +576,7 @@ class IdentityMiddleware(Middleware):
             current = await get_account_with_tenant(session, account_id=account_id)
         if current is not None and current.platform in {"discord", "slack", "teams"}:
             platform, external_id = current.platform, current.external_id
+            absence = "unknown"  # until the platform is asked below
             platform_user_id = current.platform_user_id
             is_admin = False
             if (
