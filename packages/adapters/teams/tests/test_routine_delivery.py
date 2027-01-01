@@ -15,13 +15,13 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.owner_notices import OwnerNotice
 from daimon.core.routine_delivery import DeliveryOutcome
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import get_post, list_reply_posts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.teams_installations import record_teams_installation
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -191,7 +191,7 @@ async def test_a_protected_channel_is_never_posted_in(
 ) -> None:
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="teams")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(protected_channel_ids=(CHANNEL,)),
@@ -225,7 +225,7 @@ async def test_an_isolated_channels_result_never_falls_back_to_a_dm(
     is placed by its thread id."""
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="teams")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

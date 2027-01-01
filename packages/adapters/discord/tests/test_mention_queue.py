@@ -36,13 +36,13 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.slots import wait_for_slot
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_ledger_entry, make_tenant_config
@@ -679,7 +679,7 @@ async def test_a_queued_batch_is_admitted_once_as_its_newest_message(
     await make_tenant_config(
         db_session, tenant=tenant, agent_name="room-agent", environment_name="default"
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy.model_validate(

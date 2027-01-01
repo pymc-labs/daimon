@@ -31,10 +31,11 @@ from daimon.core.rule_views import (
     routine_origin,
 )
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -379,7 +380,7 @@ async def test_thread_precheck_ignores_old_room_handoffs(
         )
 
     assert not await refused("t1"), "no channel kept yet"
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=POLICY)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=POLICY)
     await db_session.commit()
     assert (await load_access_policy(db_session, tenant_id=tenant.id)) == POLICY
     assert not await refused("t1"), "an old room handoff no longer changes who answers"

@@ -15,8 +15,8 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -34,7 +34,7 @@ async def test_a_pinned_target_is_refused_before_the_form_is_consumed(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="guild-pin-form")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"acme-config": ("111",)}),
@@ -107,7 +107,7 @@ async def test_an_admin_form_for_a_private_channels_agent_works_only_from_inside
         db_session, tenant=tenant, account=account, platform="discord", external_id="42"
     )
     await set_role(db_session, account.id, Role.ADMIN)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

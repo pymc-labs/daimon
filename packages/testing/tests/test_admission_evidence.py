@@ -21,13 +21,13 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import AdmissionDecision, AdmissionObserver, admit
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, MissingTurnConfigError
 from daimon.core.turn.notices import admission_refusal_text
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.admission_evidence import AdmissionEffects, admission_edge
 from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.discord_surface import OfflineDiscordGateway
@@ -83,7 +83,7 @@ async def setup(
     if gate != "balance_depleted":
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
     if gate == "writers_none":
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy.model_validate({"protected_channel_ids": ("101",)}),

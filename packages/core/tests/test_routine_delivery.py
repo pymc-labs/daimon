@@ -43,7 +43,6 @@ from daimon.core.routine_delivery import (
     split_run_text,
     teams_thread_id,
 )
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import record_post
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -57,6 +56,7 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.web_links import panel_links
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
 from daimon.testing.shared_helpers import settings as make_settings
@@ -986,7 +986,7 @@ async def test_clear_creator_returns_the_policy_or_why_not(
 
     resolver = CachedMembershipResolver(AsyncMock(return_value=Membership(is_member=True)))
     row = await _routine(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(protected_category_ids=("CAT",)),
@@ -1004,7 +1004,7 @@ async def test_clear_creator_returns_the_policy_or_why_not(
     assert isinstance(cleared, TenantAccessPolicy)
     assert {c: r.writers for c, r in cleared.category_rules.items()} == {"CAT": "none"}
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=row.tenant_id, policy=TenantAccessPolicy(invoker_user_ids=("U9",))
     )
     await db_session.commit()
@@ -1053,7 +1053,7 @@ async def test_a_dm_for_a_role_gated_agent_is_sent_only_for_an_owner_holding_the
         source_provenance_known=True,
     )
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=True)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("123",))}),
@@ -1304,7 +1304,7 @@ async def test_a_dm_result_rechecks_the_owners_standing_in_mode_on(
         source_provenance_known=True,
     )
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=True)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("4001",))
     )
     await db_session.commit()

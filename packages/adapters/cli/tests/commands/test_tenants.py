@@ -47,12 +47,9 @@ from daimon.core.stores import (
     spend_allowances,
     tenant_ledger,
 )
-from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    load_access_policy,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.tenants import get_tenant, get_turn_cap, set_provision_status
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
 from daimon.testing.db import limit_retirement_phase_tables
 from daimon.testing.factories import (
@@ -600,7 +597,7 @@ async def _store(
 ) -> None:
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=workspace_id)
     async with sessionmaker.begin() as session:
-        await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
 
 
 @pytest.mark.asyncio

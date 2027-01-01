@@ -11,7 +11,7 @@ from daimon.adapters.teams.here import here_card
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.here_card import assemble_here_card
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.access_policy import seed_access_policy
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -71,7 +71,7 @@ async def test_here_typed_in_a_channel_describes_that_channel(
 ) -> None:
     async with db_session_factory.begin() as session:
         policy = TenantAccessPolicy(channel_rules={CHANNEL_ID: ChannelRule(readers="inside")})
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     activities = [
         make_channel_activity(text="here", activity_id="a-1"),
         make_message_activity(text="here", activity_id="a-2", conversation_id=DIRECT_CHAT_ID),

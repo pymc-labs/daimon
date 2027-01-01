@@ -18,6 +18,7 @@ from daimon.core.channel_backend import AgentBackendService
 from daimon.core.config import DiscordSettings, TurnSettings
 from daimon.core.errors import DaimonError, StoreError
 from daimon.core.stores import access_policy, security_audit
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -110,7 +111,7 @@ async def test_verified_snapshot_apply_revert_preserves_other_policy_and_audits(
     rt, tenant, account, facts, _, path = policy_cli
     original = TenantAccessPolicy(invoker_user_ids=(USER,), invoker_admin_bypass=False)
     async with rt.sessionmaker.begin() as db:
-        await access_policy.set_access_policy(db, tenant_id=tenant.id, policy=original)
+        await seed_access_policy(db, tenant_id=tenant.id, policy=original)
     snapshot = await command(policy_cli, "snapshot")
     assert json.loads(path.read_text()) == snapshot and await audit(policy_cli) == []
     applied = await command(policy_cli, "apply", selfhosted_models="gw/*,a/b")
@@ -179,7 +180,7 @@ async def test_full_policy_edit_makes_saved_policy_revision_stale(policy_cli, dr
     rt, tenant, *_ = policy_cli
     await command(policy_cli, "snapshot")
     async with rt.sessionmaker.begin() as db:
-        await access_policy.set_access_policy(
+        await seed_access_policy(
             db, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_admin_bypass=False)
         )
     with pytest.raises(DaimonError, match="stale revision"):
@@ -195,7 +196,7 @@ async def test_revert_requires_exact_post_apply_revision_and_never_overwrites_a_
     applied = await command(policy_cli, "apply", selfhosted_models="gw/*")
     async with rt.sessionmaker.begin() as db:
         current = await access_policy.load_access_policy(db, tenant_id=tenant.id)
-        await access_policy.set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=tenant.id,
             policy=current.model_copy(update={"invoker_admin_bypass": False}),

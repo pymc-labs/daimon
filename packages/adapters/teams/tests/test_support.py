@@ -22,8 +22,8 @@ from daimon.core._models import SupportEscalation
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import SupportSettings
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.support_escalation import RECORDED_UNDELIVERED
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.settings_mock import mock_settings
 from microsoft_teams.common.http.client import MiddlewareContext
 from sqlalchemy import select
@@ -336,7 +336,7 @@ async def test_a_typed_request_is_refused_when_the_policy_changed_before_send(
         card = await _form(service, teams_api_fake, make_channel_activity(text="support"))
         policy = TenantAccessPolicy(invoker_user_ids=(OTHER_AAD_OBJECT_ID,))
         async with db_session_factory.begin() as session:
-            await set_access_policy(session, tenant_id=TENANT, policy=policy)
+            await seed_access_policy(session, tenant_id=TENANT, policy=policy)
         reply = await _send(service, _token(card), "help")
 
     assert support.NOT_ALLOWED_THERE in reply, "decided again, in the spending transaction"
@@ -368,7 +368,7 @@ async def test_ask_a_human_is_refused_to_someone_who_could_not_ask_there(
 ) -> None:
     policy = TenantAccessPolicy(invoker_user_ids=(OTHER_AAD_OBJECT_ID,))
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake) as service:
         opened = await post_activity(service, _ask("open"))
         sent = await post_activity(service, _ask("send", message="m-7", note="help"))
@@ -381,7 +381,7 @@ async def test_a_protected_support_channel_gets_no_post(
 ) -> None:
     policy = TenantAccessPolicy(protected_channel_ids=(OPS,))
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake) as service:
         card = await _form(service, teams_api_fake, make_message_activity(text="support"))
         await _send(service, _token(card), "help")
@@ -396,7 +396,7 @@ async def test_a_sealed_channel_warns_in_the_form_and_marks_the_post(
 ) -> None:
     policy = TenantAccessPolicy(channel_rules={CHANNEL_ID: ChannelRule(readers="inside")})
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake) as service:
         card = await _form(service, teams_api_fake, make_channel_activity(text="support"))
         await _send(service, _token(card), "help")
@@ -414,7 +414,7 @@ async def test_support_from_a_channel_is_refused_to_someone_who_could_not_ask_th
 ) -> None:
     policy = TenantAccessPolicy(invoker_user_ids=(OTHER_AAD_OBJECT_ID,))
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake) as service:
         reply = await _form(service, teams_api_fake, make_channel_activity(text="support"))
 

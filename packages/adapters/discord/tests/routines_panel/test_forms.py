@@ -22,13 +22,13 @@ from daimon.core.authz import Subject
 from daimon.core.channel_budget import is_over_channel_budget
 from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL
 from daimon.core.routines import derive_glyph
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_budgets import set_channel_budget
 from daimon.core.stores.routines import (
     delete_routine,
     get_routine,
     list_routines_for_tenant,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
 
@@ -155,7 +155,7 @@ async def test_agent_validation_and_save_policy(setup_panel, db_session_factory,
         resolver.return_value = None
     else:
         async with db_session_factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=(
@@ -215,7 +215,7 @@ async def test_role_gated_agent_is_saved_only_by_a_live_role_holder(
     await modal.on_submit(interaction())
     live.assert_not_awaited()
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("123",))}),

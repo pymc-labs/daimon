@@ -13,7 +13,6 @@ from daimon.core.channel_backend import channel_ref
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.selfhosted_setup import DEPLOYMENT_TOKEN, HARNESS_URL, deployment_setup
 from daimon.core.stores import mux_state
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.selfhosted_resources import (
     SelfHostedAgents,
     SelfHostedEnvironments,
@@ -22,6 +21,7 @@ from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.turn.admission import AdmissionDenied, admit
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_environment
 from daimon.testing.turn_fakes import deps_for_pinned_mux
@@ -66,7 +66,7 @@ async def test_admits_without_anthropic_key_or_calls(
         db_session, tenant=tenant, agent_name="daimon", environment_name="default"
     )
     await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -118,7 +118,7 @@ async def test_admits_without_anthropic_key_or_calls(
 
     # The same local projection still passes through policy and archive gates.
     async with db_session_factory.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

@@ -144,7 +144,7 @@ async def test_create_dm_unknown_membership_fails_closed(db_session_factory, pau
 async def test_source_is_verified_and_sealed_before_cli_save(db_session_factory, dry_run, case):
     import httpx
     from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from pydantic import SecretStr
 
     async with db_session_factory.begin() as session:
@@ -152,7 +152,7 @@ async def test_source_is_verified_and_sealed_before_cli_save(db_session_factory,
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
         restriction = {"parent_restricted": "456", "thread_restricted": "789"}.get(case)
         if restriction:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(

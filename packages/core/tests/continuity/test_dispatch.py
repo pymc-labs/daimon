@@ -33,7 +33,6 @@ from daimon.core.direct_messages import (
 from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import ConversationReplaced, DirectMessageRow
 from daimon.core.stores.domain import ContinuationReason, TaskContinuationRow
 from daimon.core.stores.task_continuations import get_continuation
@@ -47,6 +46,7 @@ from daimon.core.turn.errors import (
     TurnNotStarted,
 )
 from daimon.core.turn_origin import build_handoff_notice
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_dm_conversation,
@@ -437,7 +437,7 @@ async def test_notices_reach_only_a_thread_the_agent_may_post_in(
     if target == "protected":
         policy = TenantAccessPolicy(protected_channel_ids=("19:abc@thread.tacv2",))
         async with db_session_factory.begin() as session:
-            await set_access_policy(session, tenant_id=caller[0], policy=policy)
+            await seed_access_policy(session, tenant_id=caller[0], policy=policy)
     if target == "unknown":
 
         async def _policy_read_fails(*_args: object, **_kwargs: object) -> object:

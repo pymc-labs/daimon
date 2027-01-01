@@ -35,10 +35,11 @@ from daimon.core.defaults.rename_agents import (
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.spaces import SpaceSpec, spaces_of
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.who_answers import Answers, Person, Place, Setup, who_answers
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef
@@ -1004,7 +1005,7 @@ async def test_rename_and_archive_take_records_before_the_policy_row(
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     ids = await _record_tenant(db_session, sessions, "a", "b", provider="selfhosted")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=_TENANT,
         policy=TenantAccessPolicy(

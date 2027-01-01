@@ -726,7 +726,7 @@ async def test_an_admin_outside_a_private_channels_own_agent_changes_no_repo(
 ) -> None:
     """The web app proves no channel, so a sealed agent's repos are refused for an admin too."""
     from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     agents, owner, other = await agent_people(db_session)
     await _repos(db_session_factory, owner.tenant_id, owner.account_id)
@@ -749,7 +749,7 @@ async def test_an_admin_outside_a_private_channels_own_agent_changes_no_repo(
     assert await changes() == [200, 200], "an open agent is an admin's to change, as before"
     await _repos(db_session_factory, owner.tenant_id, owner.account_id, {103: "acme/app2"})
     async with db_session_factory.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=owner.tenant_id,
             policy=TenantAccessPolicy(

@@ -50,11 +50,11 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import REPLACED_HEADLINE
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp import FastMCP
@@ -1928,7 +1928,7 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
     """A key becomes part of what a pinned client agent reaches, so a member of another
     client's channel must not add one."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"acme-project": (_ACME_CHANNEL,)}),
@@ -2011,10 +2011,10 @@ async def test_an_admins_dm_turn_posts_a_credential_card_for_a_pinned_agent_into
     from aioresponses import aioresponses
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await make_tenant(db_session, platform="slack", workspace_id=_SLACK_TEAM_ID)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("C_PINNED",)}),

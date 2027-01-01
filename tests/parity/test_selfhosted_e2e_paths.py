@@ -60,7 +60,7 @@ from daimon.core.stores import (
     web_people,
     web_sessions,
 )
-from daimon.core.stores.access_policy import configured_providers, set_access_policy
+from daimon.core.stores.access_policy import configured_providers
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
@@ -69,6 +69,7 @@ from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.runs import start_run
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_platform_principal, mark_principal_foreign
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.watch_fixtures import add_firing
@@ -859,7 +860,7 @@ async def test_a_self_hosted_report_stays_back_only_for_who_may_read_it(
                     await db.execute(text("DELETE FROM selfhosted_setups"))
                 if "room_sealed" in changes:
                     policy = TenantAccessPolicy(sealed_channel_ids=(ROOM,))
-                    await set_access_policy(db, tenant_id=discord_e2e.tenant_id, policy=policy)
+                    await seed_access_policy(db, tenant_id=discord_e2e.tenant_id, policy=policy)
                 if "owner_is_a_guest" in changes:
                     await mark_principal_foreign(db, account_id=discord_e2e.account_id)
         return answer

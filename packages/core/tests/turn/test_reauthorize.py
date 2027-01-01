@@ -23,7 +23,6 @@ from daimon.core.channel_audience import ChannelAudience
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import ResolvedConfig
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.turn import admission as turn_admission
 from daimon.core.turn import outcomes
@@ -41,6 +40,7 @@ from daimon.core.turn.notices import (
     render_termination_notice,
 )
 from daimon.core.turn.termination import termination_reason
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.ma_models import ma_agent, ma_environment
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -83,7 +83,7 @@ async def _admit(db_session_factory, tmp_path: Path, tenant, *, role=Role.USER, 
 
 
 async def _set_policy(db_session: AsyncSession, tenant, policy: TenantAccessPolicy) -> None:  # type: ignore[no-untyped-def]
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
 
 

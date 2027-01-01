@@ -34,7 +34,7 @@ from daimon.adapters.slack.agent_setup.submit import (
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_fake_ma_handler
@@ -357,7 +357,7 @@ async def test_run_new_agent_inside_an_isolated_channel_says_why_it_is_not_shown
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=_TEAM_ID)
     async with db_session_factory.begin() as session:
         await make_tenant(session, platform="slack", workspace_id=_TEAM_ID, id=tenant_id)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(

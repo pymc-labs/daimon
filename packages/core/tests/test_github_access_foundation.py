@@ -211,7 +211,7 @@ async def test_grants_are_live_immediately(
 async def test_live_readers_use_one_statement_across_many_grants(db_session: AsyncSession) -> None:
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
     from daimon.core.github_panel import load_grants_panel, load_request_grants_panel
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant_id, agent_id, asker = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
@@ -280,7 +280,7 @@ async def test_live_readers_use_one_statement_across_many_grants(db_session: Asy
         db_session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
     )
     assert [repo.repo_id for repo in member_panel.repos] == list(range(100, 125))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(agent_rules={"pinned": AgentRule(runs_in=("channel",))}),

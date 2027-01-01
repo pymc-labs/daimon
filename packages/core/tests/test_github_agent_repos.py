@@ -23,12 +23,12 @@ from daimon.core.stores import (
     github_app_installations,
     github_connect,
 )
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.github_connected_repos import agent_repo_summary
 from daimon.core.stores.github_panel_grants import (
     load_grants_panel,
     stage_panel_grant,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -60,7 +60,7 @@ async def _world(db_session: AsyncSession) -> World:
             tenant_id=tenant.id, platform="discord", external_id="u1", account_id=member_id
         )
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

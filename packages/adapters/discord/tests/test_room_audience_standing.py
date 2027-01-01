@@ -24,11 +24,11 @@ from daimon.core.authz import Subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.dm_routing import DmStart
 from daimon.core.membership import Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -52,7 +52,7 @@ async def _tenant(factory: async_sessionmaker[AsyncSession], workspace: str) -> 
     async with factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=workspace)
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=(INTERNAL,))
         )
     return tenant.id

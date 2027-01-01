@@ -57,6 +57,7 @@ from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.slots import SlotResult
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_queue import TurnTicket
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.discord_surface import OfflineDiscordGateway
 from daimon.testing.sim.script import Tool, Turn
 from daimon.testing.turn_fakes import read_running_origin
@@ -1165,7 +1166,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             )
             async with sessions.begin() as db:
                 policy = await access_policy.load_access_policy(db, tenant_id=d.tenant_id)
-                await access_policy.set_access_policy(
+                await seed_access_policy(
                     db,
                     tenant_id=d.tenant_id,
                     policy=policy.model_copy(update={"internal_role_ids": ("4110",)}),

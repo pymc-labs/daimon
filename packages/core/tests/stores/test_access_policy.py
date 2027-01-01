@@ -46,6 +46,7 @@ from daimon.core.stores.access_policy import (
 from daimon.core.stores.agent_rename import rename_policy_keys
 from daimon.core.team_rooms import TeamRoomTarget, set_team_room
 from daimon.core.workspace_settings import set_invokers
+from daimon.testing.access_policy import seed_access_policy, unseed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import select, text
@@ -65,10 +66,10 @@ async def test_set_then_load_round_trips_and_overwrites(db_session: AsyncSession
     first = TenantAccessPolicy(invoker_user_ids=("u1",), sealed_channel_ids=("vault",))
     second = TenantAccessPolicy(protected_channel_ids=("client",))
 
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=first)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=first)
     assert await load_access_policy(db_session, tenant_id=tenant.id) == first
 
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=second)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=second)
     db_session.expire_all()
     assert await load_access_policy(db_session, tenant_id=tenant.id) == second
 
@@ -100,12 +101,12 @@ async def test_clear_removes_the_row_and_reports_whether_one_existed(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("u1",))
     )
 
-    assert await clear_access_policy(db_session, tenant_id=tenant.id) is True
-    assert await clear_access_policy(db_session, tenant_id=tenant.id) is False, "nothing left"
+    assert await unseed_access_policy(db_session, tenant_id=tenant.id) is True
+    assert await unseed_access_policy(db_session, tenant_id=tenant.id) is False, "nothing left"
     assert await load_access_policy(db_session, tenant_id=tenant.id) == OPEN_ACCESS_POLICY
 
 
@@ -150,7 +151,7 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
 ) -> None:
     """A build from before Spaces forbids unknown keys, so a row that sets none stays readable."""
     tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("c1",))
     )
     assert not {"spaces", "excluded_room_ids"} & (await _stored(db_session, tenant.id)).keys()
@@ -165,7 +166,7 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
         }
     )
     expected = ["records"] if attachments == {"records": {}} else attachments
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     db_session.expire_all()
     stored = await _stored(db_session, tenant.id)
     assert json.dumps(stored["spaces"]["team"]["mcp_servers"], sort_keys=True) == json.dumps(
@@ -289,10 +290,10 @@ async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_
         }
     )
     policy = TenantAccessPolicy(spaces={"north": space})
-    assert await set_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 1
+    assert await seed_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 1
     before = await _stored(db_session, tenant.id)
     with pytest.raises(ValueError) as err:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     assert str(err.value) == "space 'north'" + problem
     assert await _stored(db_session, tenant.id) == before
     assert await policy_revision(db_session, tenant_id=tenant.id) == 1
@@ -327,7 +328,7 @@ async def test_each_write_is_a_numbered_revision_and_an_edit_on_an_old_one_is_re
     )
     shown, base = await load_access_policy_and_revision(db_session, tenant_id=tenant.id)
     assert (shown, base.rev) == (first, 1)
-    assert await set_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 2
+    assert await seed_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 2
     with pytest.raises(PolicyMovedOn) as moved:
         await set_access_policy(
             db_session,
@@ -338,7 +339,7 @@ async def test_each_write_is_a_numbered_revision_and_an_edit_on_an_old_one_is_re
     assert (moved.value.base, moved.value.now) == (1, 2)
     _, base = await load_access_policy_and_revision(db_session, tenant_id=tenant.id)
     assert await clear_access_policy(db_session, tenant_id=tenant.id, base=base) is True
-    assert await clear_access_policy(db_session, tenant_id=tenant.id) is False
+    assert await unseed_access_policy(db_session, tenant_id=tenant.id) is False
     rows = (
         await db_session.execute(
             text(
@@ -401,7 +402,7 @@ async def test_an_edit_on_a_row_changed_without_a_revision_is_refused_before_any
     async with sessions.begin() as s:
         tenant_id = (await make_tenant(s)).id
         s.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
-        await set_access_policy(s, tenant_id=tenant_id, policy=initial)
+        await seed_access_policy(s, tenant_id=tenant_id, policy=initial)
     async with sessions() as s:
         _, base = await load_access_policy_and_revision(s, tenant_id=tenant_id)
     async with sessions.begin() as s:
@@ -457,7 +458,7 @@ async def test_erasing_an_account_clears_the_notes_it_typed_and_keeps_others(
     ben = await make_account(db_session, tenant=tenant)
     policy = TenantAccessPolicy(invoker_user_ids=("u1",))
     for who, why in ((ana, "for Ana's pilot"), (ben, "Ana asked")):
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=policy,
@@ -489,7 +490,7 @@ async def test_erasing_an_account_clears_the_notes_it_typed_and_keeps_others(
 async def test_an_empty_pin_map_is_left_out_of_the_stored_row(db_session: AsyncSession) -> None:
     """A process built before pins existed must still read the row."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("c1",))
     )
     stored = (
@@ -526,11 +527,11 @@ async def test_discord_role_policy_roundtrip_and_everyone_rejection(
 ) -> None:
     tenant = await make_tenant(db_session, workspace_id="111")
     policy = TenantAccessPolicy.model_validate({field: ["222"]})
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     db_session.expire_all()
     assert await load_access_policy(db_session, tenant_id=tenant.id) == policy
     with pytest.raises(ValueError, match="@everyone"):
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy.model_validate({field: ["111"]}),
@@ -544,7 +545,7 @@ async def test_other_platforms_reject_role_writes_and_invalid_rows(
 ) -> None:
     tenant = await make_tenant(db_session, platform=platform)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Discord"):
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy.model_validate({field: ["222"]}),
@@ -571,7 +572,7 @@ async def test_admin_bypass_old_row_and_durable_switch(db_session: AsyncSession)
     policy = await load_access_policy(db_session, tenant_id=tenant.id)
     assert policy.invoker_admin_bypass
     updated = policy.model_copy(update={"invoker_admin_bypass": False})
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=updated)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=updated)
     db_session.expire_all()
     assert await load_access_policy(db_session, tenant_id=tenant.id) == updated
 
@@ -581,7 +582,7 @@ async def test_agent_invoker_roles_roundtrip(db_session: AsyncSession) -> None:
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="111")
     policy = TenantAccessPolicy(agent_rules={"restricted": AgentRule(invoker_role_ids=("123",))})
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     assert await load_access_policy(db_session, tenant_id=tenant.id) == policy
 
 
@@ -598,7 +599,7 @@ async def test_agent_invoker_roles_writer_rejects_platform_and_everyone(
     tenant = await make_tenant(db_session, platform=cast(Platform, platform), workspace_id="111")
     policy = TenantAccessPolicy(agent_rules={"restricted": AgentRule(invoker_role_ids=("111",))})
     with pytest.raises(ValueError, match="Discord"):
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
 
 
 async def test_team_roles_roundtrip_are_pruned_when_empty_and_discord_only(
@@ -606,11 +607,11 @@ async def test_team_roles_roundtrip_are_pruned_when_empty_and_discord_only(
 ) -> None:
     tenant = await make_tenant(db_session, workspace_id="111")
     policy = TenantAccessPolicy(internal_role_ids=("222", "333"), team_role_ids=("222",))
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     db_session.expire_all()
     assert await load_access_policy(db_session, tenant_id=tenant.id) == policy
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=policy.model_copy(update={"team_role_ids": ()}),
@@ -624,14 +625,14 @@ async def test_team_roles_roundtrip_are_pruned_when_empty_and_discord_only(
     assert "team_role_ids" not in stored, "an empty list is left out, for older readers"
 
     with pytest.raises(ValueError, match="@everyone"):
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(internal_role_ids=("222", "111"), team_role_ids=("111",)),
         )
     slack = await make_tenant(db_session, platform="slack")
     with pytest.raises(ValueError, match="Discord"):
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=slack.id,
             policy=policy,
@@ -702,7 +703,7 @@ async def test_a_saved_policy_with_old_spaces_settings_reads_and_saves_back_unch
     tenant_id = await _old_row(db_session, OLD_POLICY)
     loaded = await load_access_policy(db_session, tenant_id=tenant_id)
     assert loaded.spaces == OLD_SPACES, "read as stored: the old settings are not refused"
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant_id, policy=loaded.model_copy(update={"invoker_user_ids": ()})
     )
     db_session.expire_all()
@@ -746,7 +747,9 @@ async def _named_helper(sessions: async_sessionmaker[AsyncSession]) -> tuple[uui
     async with sessions.begin() as s:
         tenant_id = (await make_tenant(s)).id
         s.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
-        await set_access_policy(s, tenant_id=tenant_id, policy=_answers_with("helper"), why="start")
+        await seed_access_policy(
+            s, tenant_id=tenant_id, policy=_answers_with("helper"), why="start"
+        )
     async with sessions() as s:
         return tenant_id, (await load_access_policy_and_revision(s, tenant_id=tenant_id))[1]
 
@@ -900,7 +903,7 @@ async def _refused_when(
     drops a team room, which writes the room facts just before the policy, and a trigger there
     runs the statement. The tenant, the row's version as the edit read it and the refusal."""
     tenant_id = (await make_tenant(session)).id
-    await set_access_policy(
+    await seed_access_policy(
         session, tenant_id=tenant_id, policy=_answers_with("helper", team_room_ids=["1001"])
     )
     session.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
@@ -1135,7 +1138,7 @@ async def _with_rules(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
         policy = with_channel_rule(policy, "C1:171.2", ChannelRule(readers="inside"))
         for agent in ("scribe", "daimon"):
             policy = with_agent_rule(policy, agent, AgentRule(runs_in=("C1",)))
-        await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
 
 
 async def _thread_rule(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
@@ -1174,7 +1177,7 @@ async def _agent_rules(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUI
     policy without the agent's rules (`without_agent_rules`)."""
     async with sm.begin() as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        return await set_access_policy(
+        return await seed_access_policy(
             session, tenant_id=tenant_id, policy=without_agent_rules(policy, ("scribe",))
         )
 

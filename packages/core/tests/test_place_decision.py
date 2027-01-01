@@ -60,7 +60,7 @@ from daimon.core.space_access import NoRoom, Place, Spaces, Standing, resolve_pl
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
 from daimon.core.stores import audience_facts
 from daimon.core.stores import discord_raw_facts as raw_facts
-from daimon.core.stores.access_policy import load_access_policy, policy_revision, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy, policy_revision
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import (
@@ -72,6 +72,7 @@ from daimon.core.stores.spaces import (
 )
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import DatabasePreflight, build_test_engine, statements
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -186,7 +187,7 @@ async def _name_spaces(
             "south": {"member_roles": ["710000000000000002"]},
         }
     )
-    await set_access_policy(
+    await seed_access_policy(
         session, tenant_id=tenant_id, policy=TenantAccessPolicy.model_validate(part)
     )
     rooms = {n: tuple(cast("dict[str, Any]", sp)["rooms"]) for n, sp in part["spaces"].items()}
@@ -301,7 +302,7 @@ async def test_the_room_s_space_is_the_one_the_place_decision_finds(
     async with committing_sessionmaker.begin() as s:
         await _switch(s, world.tenant_id, "on")
         await _switch(s, world.tenant_id, hold, "audience_hold")
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy.model_validate(
@@ -1232,7 +1233,7 @@ async def _receiver_place(
         if case == "unreadable":
             s.add(TenantAccessPolicyRecord(tenant_id=world.tenant_id, policy={"spaces": "bad"}))
         else:
-            await set_access_policy(
+            await seed_access_policy(
                 s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
             )
         await put_named_spaces(
@@ -1423,7 +1424,7 @@ async def personal_read(world: World, committing_sessionmaker: Sessions):
                 "agent_rules": {"home": {"runs_in": [GENERAL]}, "channel": {"runs_in": [SMALL]}},
             }
         )
-        await set_access_policy(session, tenant_id=world.tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=world.tenant_id, policy=policy)
     async with committing_sessionmaker() as session:
         caller = of_personal(world.tenant_id, person=world.account)
         calculation = await calculate_place_in(

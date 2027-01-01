@@ -23,7 +23,6 @@ from daimon.core.memory_view import (
     resolve_channel_agent,
 )
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
 from daimon.core.stores.identity import (
     find_platform_principal,
@@ -33,6 +32,7 @@ from daimon.core.stores.identity import (
 from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec as RecordAgentSpec
@@ -383,7 +383,7 @@ async def test_isolated_channel_hides_the_agent_from_forget_mine(
 ) -> None:
     tenant = await make_tenant(db_session, platform="slack")
     client = await _channel_agent_client(tenant.id)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={"C1": ChannelRule(readers="own", writers="own")}),

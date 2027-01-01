@@ -56,7 +56,6 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_tool_rules, session_settle_state
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import (
@@ -68,6 +67,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.io import TurnEvent
 from daimon.testing import ma_agent, ma_environment, with_coordinator, with_hidden_capability
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
@@ -1690,14 +1690,14 @@ async def test_revocation_between_confirmations_leaves_the_second_unanswered(
 ) -> None:
     async with factory.begin() as db:
         await make_tenant(db, id=_TENANT_ID, platform="discord", workspace_id="g1")
-        await set_access_policy(
+        await seed_access_policy(
             db, tenant_id=_TENANT_ID, policy=TenantAccessPolicy(invoker_user_ids=("u1",))
         )
     from daimon.core.access_policy import AgentRule
 
     if revocation == "agent_role":
         async with factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=_TENANT_ID,
                 policy=TenantAccessPolicy(
@@ -1729,7 +1729,7 @@ async def test_revocation_between_confirmations_leaves_the_second_unanswered(
             roles = ()
         else:
             async with factory.begin() as db:
-                await set_access_policy(
+                await seed_access_policy(
                     db,
                     tenant_id=_TENANT_ID,
                     policy=TenantAccessPolicy(invoker_user_ids=("someone-else",)),
@@ -2131,7 +2131,7 @@ async def _role_gated(factory: async_sessionmaker[AsyncSession]) -> None:
 
     async with factory.begin() as db:
         await make_tenant(db, id=_TENANT_ID, platform="discord", workspace_id="g1")
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=_TENANT_ID,
             policy=TenantAccessPolicy(

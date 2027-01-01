@@ -34,7 +34,6 @@ from daimon.core.features.model_input import DmHistoryCap, HistoryDepth
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.native_admins import GroupLookupFailed
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.agent_posts import PostRole, record_post
 from daimon.core.stores.domain import FeatureTarget, Role, TurnCardIntentRow
@@ -53,6 +52,7 @@ from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.slots import holding, wait_for_slot
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.stopped_clock import stopped_clock
 from microsoft_teams.api import AdaptiveCardActionCardResponse, MessageActivity
 from mux.errors import ProviderError
@@ -426,7 +426,7 @@ async def test_an_hourglass_only_for_a_message_admission_would_let_start(
     """⌛ promises an answer, so it waits on the gates the turn itself would meet."""
     monkeypatch.setattr(reactions, "MIN_INTERVAL_S", 0.0)
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     made: list[tuple[str, str, bool]] = []
 
     async def react(target: reactions.ReactionTarget, reaction: str, *, add: bool) -> None:

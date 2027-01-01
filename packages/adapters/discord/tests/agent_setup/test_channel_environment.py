@@ -43,8 +43,8 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_environment
 from daimon.testing.turn_fakes import deps_for
@@ -429,7 +429,7 @@ async def test_a_server_admin_is_sent_to_chat_to_confirm_an_open_network_in_a_se
     """The select has no confirm step, so it writes nothing and points at chat, which asks."""
     tenant_id, account_id = await _seed(db_session_factory)
     async with db_session_factory() as session, session.begin():
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(sealed_channel_ids=(str(CHANNEL_ID),)),

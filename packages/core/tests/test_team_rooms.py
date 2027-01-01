@@ -9,7 +9,7 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
 from daimon.core.permissions import with_channel_rule
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts, read_status
 from daimon.core.stores.channel_changes import list_changes
 from daimon.core.team_rooms import (
@@ -18,6 +18,7 @@ from daimon.core.team_rooms import (
     clear_team_rooms,
     set_team_room,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -56,7 +57,7 @@ async def test_a_mark_is_stored_recorded_and_retires_the_room_facts(
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
     now = datetime.now(UTC)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("222",))
     )
     await publish_facts(
@@ -145,7 +146,7 @@ async def test_only_an_admin_marks_and_a_room_kept_to_itself_is_marked_from_insi
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=with_channel_rule(TenantAccessPolicy(), OTHER, ChannelRule(readers="inside")),
@@ -170,7 +171,7 @@ async def test_a_mark_is_cleared_without_reading_the_room_and_all_at_once(
     """A renamed or deleted room keeps no mark an admin cannot remove, and an operator
     clears every mark before starting a build that cannot read one."""
     tenant = await make_tenant(db_session, platform="discord")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(internal_role_ids=("222",), team_room_ids=(ROOM, OTHER)),

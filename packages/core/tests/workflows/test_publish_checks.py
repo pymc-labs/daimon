@@ -36,7 +36,6 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflows as workflows_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.workflows import (
     chat_cards,
@@ -52,6 +51,7 @@ from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.preflight import GATE_REASONS, Refusal
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import parse_spec, same_steps
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
@@ -216,7 +216,7 @@ async def _codes(
     if case.get("sealed"):
         rules = {"111": ChannelRule(readers="inside")}
         policy = TenantAccessPolicy(channel_rules=rules)
-        await set_access_policy(db_session, tenant_id=world.tenant_id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=world.tenant_id, policy=policy)
     if case.get("linked"):
         tenant = await tenants.get_tenant(db_session, world.tenant_id)
         owner = await accounts.get_account(db_session, world.owner)

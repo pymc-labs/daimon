@@ -200,10 +200,10 @@ async def test_callback_to_bound_discord_mux_turn(db_session_factory, mode, sour
         )
     if mode == "policy_revoked":
         from daimon.core.access_policy import TenantAccessPolicy
-        from daimon.core.stores.access_policy import set_access_policy
+        from daimon.testing.access_policy import seed_access_policy
 
         async with db_session_factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(invoker_user_ids=("someone_else",)),
@@ -224,13 +224,13 @@ async def test_callback_to_bound_discord_mux_turn(db_session_factory, mode, sour
 
     if mode in {"fresh_category", "protected_category"}:
         from daimon.core.access_policy import TenantAccessPolicy
-        from daimon.core.stores.access_policy import set_access_policy
+        from daimon.testing.access_policy import seed_access_policy
 
         rest.category_id = "900"
         thread.parent.category_id = 800  # Gateway cache disagrees with REST.
         protected_id = "900" if mode == "protected_category" else "800"
         async with db_session_factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(category_rules={protected_id: {"writers": "none"}}),

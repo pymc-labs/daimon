@@ -16,8 +16,8 @@ from daimon.adapters.discord.checks import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AllowedWorkspacesSettings
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.tenants import set_provision_status
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
 from daimon.testing.settings_mock import mock_settings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -167,7 +167,7 @@ async def _protected_mention_notices(
 ) -> list[str]:
     tenant_id = await _tenant(sm, _GUILD, archived=archived)
     async with sm() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(protected_channel_ids=("789",)),

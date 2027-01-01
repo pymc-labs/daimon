@@ -26,11 +26,12 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.outsiders import OutsiderVisibility
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.channel_changes import list_changes
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
@@ -249,7 +250,7 @@ async def test_writers_none_closes_the_channel(
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(
@@ -314,7 +315,7 @@ async def test_internal_role_picker_rechecks_admin_and_preserves_other_rules(
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={str(CHANNEL_ID): ChannelRule(writers="none")}),
@@ -372,7 +373,7 @@ async def test_team_role_picker_saves_internal_roles_only_and_follows_the_intern
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(internal_role_ids=("222", "333")),
@@ -429,7 +430,7 @@ async def test_internal_role_picker_saves_no_automatic_rule_and_loses_none(
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={str(CHANNEL_ID): ChannelRule(writers="none")}),
@@ -537,7 +538,7 @@ async def _team_room_setup(
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(internal_role_ids=(str(fake.CORE), str(fake.FRIEND))),

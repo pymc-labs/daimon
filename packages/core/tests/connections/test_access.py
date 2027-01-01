@@ -17,12 +17,12 @@ from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts, connection_approvals, workspace_members
 from daimon.core.stores import connections as store
 from daimon.core.stores import discord_raw_facts as raw_facts
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import Audience, ConnectionRow, ShareRow
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -110,7 +110,7 @@ async def _spaces(sessions: Sessions, world: Workspace, *, on: bool) -> None:
          "south": {"member_roles": [OTHER_ROLE]}}
     )  # fmt: skip
     async with sessions.begin() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(named)
         )
         await put_named_spaces(
@@ -257,7 +257,7 @@ async def _guest(
 
 async def _internal_roles(s: AsyncSession, world: Workspace, listed: str | None) -> None:
     """The server names its internal roles; the mirror lists the team member and `listed`."""
-    await set_access_policy(
+    await seed_access_policy(
         s, tenant_id=world.tenant_id,
         policy=TenantAccessPolicy.model_validate({"internal_role_ids": ["710000000000000001"]}),
     )  # fmt: skip

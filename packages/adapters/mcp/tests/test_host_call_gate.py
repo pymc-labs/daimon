@@ -66,7 +66,6 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import agent_tool_rules, web_people
 from daimon.core.stores import artifact_pages as pages
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.domain import AccountRow, ArtifactRow, Role, TenantRow
 from daimon.core.stores.file_uploads import store_upload_content
@@ -97,6 +96,7 @@ from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.unattended_capabilities import protected_tools
 from daimon.core.turn_origin import ExecutionFlags, current_execution_origin_id, execution_origin
 from daimon.core.web_identity import place_of, principal_of
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
@@ -922,7 +922,7 @@ async def test_ask_refuses_when_the_host_call_gate_is_off(rig: Rig) -> None:
 async def _tie_agent(rig: Rig, name: str = "Researcher", **policy: Any) -> None:
     """The agent answers in its own channel only, so a page open wider asks first."""
     async with rig.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=rig.tenant_id,
             policy=TenantAccessPolicy(
@@ -995,7 +995,7 @@ async def test_a_hosted_page_stays_with_the_team_or_waits_for_a_public_card(rig:
     assert await _saved(rig) == ("workspace", 1), "a public page waits"
     assert (await _card(rig)).tool_name == "artifact_publish"
     async with rig.sessions.begin() as session:
-        await set_access_policy(session, tenant_id=rig.tenant_id, policy=TenantAccessPolicy())
+        await seed_access_policy(session, tenant_id=rig.tenant_id, policy=TenantAccessPolicy())
     await _call(rig, rig.identity(), "artifact_publish", _publish(rig, "public"))
     assert await _saved(rig) == ("public", 1)
     assert len(await _cards(rig)) == 1, "an unrestricted agent needs no page card"

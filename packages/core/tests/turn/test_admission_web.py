@@ -11,7 +11,6 @@ from daimon.core.authz import Surface
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.membership_subject import membership_refusal, resolve_subject
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.thread_agent_bindings import create_binding
@@ -19,6 +18,7 @@ from daimon.core.turn.admission import Admission, AdmissionDenied, reauthorize
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from daimon.core.web_identity import place_of
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_web_person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -244,7 +244,7 @@ async def test_a_web_role_gate_with_a_non_discord_principal_keeps_the_denial(
     tenant = await _seed_admittable_tenant(db_session, policy=None)
     deps = _member_deps(db_session_factory, tmp_path, tenant, [Membership()])
     admitted = await _admit_linked(deps, tenant, principal_platform="slack")
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=_GATED)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=_GATED)
     await db_session.commit()
     with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
         await reauthorize(deps, admitted)

@@ -30,7 +30,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.native_admins import AdminCaller
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import dm_access as dm_store
-from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import SessionPlace, TenantRow, ThreadAgentBindingRow
 from daimon.core.stores.scoped_config_write import set_fields
@@ -48,6 +48,7 @@ from daimon.core.thread_handoff import (
     switch_thread_on_request,
 )
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
@@ -154,7 +155,7 @@ async def _seed(session: AsyncSession, *, policy: TenantAccessPolicy | None = No
     )
     if policy is not None:
         await lock_access_policy(session, tenant_id=tenant.id)
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     await session.commit()
     return tenant
 
@@ -301,7 +302,7 @@ async def test_a_pin_committed_before_the_decision_refuses_the_switch(
 
     async with factory() as editor, editor.begin():
         await lock_access_policy(editor, tenant_id=tenant_id)
-        await set_access_policy(editor, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
+        await seed_access_policy(editor, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
         switching = asyncio.create_task(switch())
         await _until_lock_wait(race_engine, await switcher_pid)
     with pytest.raises(ThreadHandoffRefused) as refused:
@@ -340,7 +341,7 @@ async def test_a_pin_arriving_after_the_decision_waits_for_the_switch(
                 thread_id="T1",
             )
             bound_when_edit_locked.append(bound is not None)
-            await set_access_policy(session, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
+            await seed_access_policy(session, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
 
     switching = asyncio.create_task(switch())
     editing: asyncio.Task[None] | None = None
@@ -689,7 +690,7 @@ async def test_handoff_role_gate_fetches_target_invoker_membership_before_bindin
     from daimon.core.membership import CachedMembershipResolver, Membership
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="111")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

@@ -52,13 +52,13 @@ from daimon.core.config import (
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.domain import Role
 from daimon.core.stores.security_audit import SecurityAuditRow, list_events
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.turn_card_intents import create_turn_card_intent
 from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -132,7 +132,7 @@ class _World:
 
     async def set_policy(self, policy: TenantAccessPolicy) -> None:
         async with self.sessionmaker.begin() as s:
-            await set_access_policy(s, tenant_id=self.tenant_id, policy=policy)
+            await seed_access_policy(s, tenant_id=self.tenant_id, policy=policy)
 
 
 async def _world(
@@ -319,7 +319,7 @@ async def test_protected_and_sealed_channels_refuse_tidying(
         _channel_access(m)
         ts = await _post(world, auth, m, "1700000004.000100")
         async with committing_sessionmaker.begin() as s:
-            await set_access_policy(
+            await seed_access_policy(
                 s,
                 tenant_id=world.tenant_id,
                 policy=TenantAccessPolicy(sealed_channel_ids=(_CHANNEL,)),
@@ -333,7 +333,7 @@ async def test_protected_and_sealed_channels_refuse_tidying(
                 origin_context_id=outside,
             )
         async with committing_sessionmaker.begin() as s:
-            await set_access_policy(
+            await seed_access_policy(
                 s,
                 tenant_id=world.tenant_id,
                 policy=TenantAccessPolicy(protected_channel_ids=(_CHANNEL,)),

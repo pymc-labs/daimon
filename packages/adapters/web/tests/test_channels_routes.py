@@ -17,7 +17,7 @@ from daimon.core import platform_names
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DiscordSettings, Settings, SupportSettings, TurnSettings
 from daimon.core.platform_names import ChannelSighting
-from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
+from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.platform_names import (
@@ -26,6 +26,7 @@ from daimon.core.stores.platform_names import (
     upsert_channel_names,
 )
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -75,7 +76,7 @@ async def _channels(
                 platform="discord",
                 names={"c1": ChannelSighting("general"), "c2": ChannelSighting("board")},
             )
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=tenant_id,
                 policy=TenantAccessPolicy(
@@ -168,7 +169,7 @@ async def test_unnamed_channels_are_asked_of_discord_and_a_deleted_one_leaves_th
             tenant = await get_tenant(db, admin.ws.tenant_id)
             assert tenant is not None
             guild.append(tenant.external_id)
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=admin.ws.tenant_id,
                 policy=TenantAccessPolicy(
