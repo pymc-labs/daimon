@@ -80,6 +80,7 @@ from mux.drivers.selfhosted.wire import (
     THREAD_TOO_LONG,
 )
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
+from mux.state.lease import StaleFence
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 log = structlog.get_logger(__name__)
@@ -1095,10 +1096,25 @@ class SelfHostedTurnIO(HostedTurnIO):
     def _journal_source(self, event: Event) -> str:
         return selfhosted_state.journal_source(event)
 
+    def _validate(self, event: Event) -> None:
+        """Every event the harness sends passes here before anything is awaited for it, live or
+        in a page of its history: one that shows a steered input is noted at once, or a journal
+        write that fails next would hide that the harness has the message."""
+        super()._validate(event)
+        if event.authority != "preview" and (steered := self._steered_by(event)) is not None:
+            reply, key = steered
+            reply.received(key)
+
     async def _record_event(self, event: Event) -> None:
         """A steered input the harness reports delivered is confirmed to its reply right
         after it is journaled, so before anything later in the stream is shown."""
         await super()._record_event(event)
+        if (steered := self._steered_by(event)) is not None:
+            reply, key = steered
+            await reply.confirm(key)
+
+    def _steered_by(self, event: Event) -> tuple[steering.Reply, str] | None:
+        """The reply, and the sender's key, whose steered input this event shows delivered."""
         reply = steering.current.get()
         if (
             reply is None
@@ -1109,17 +1125,17 @@ class SelfHostedTurnIO(HostedTurnIO):
             or event.type != "user.message"
             or event.native.event_type != "user_input"
         ):
-            return
+            return None
         payload = UserMessagePayload.model_validate(event.payload)
         if payload.mode != "steer":
-            return
+            return None
         events = self._backend.events
         key = (
             events.steer_key(self._session, payload.input_id)
             if isinstance(events, SelfHostedEvents)
             else None
         )
-        await reply.confirm(key if key is not None else payload.input_id)
+        return reply, key if key is not None else payload.input_id
 
     def _root_error(self, native_reason: str | None) -> ProviderError | TurnError:
         # Stopped by the harness at the reply's time limit: what a Claude reply shows there.
@@ -1192,13 +1208,28 @@ class SelfHostedTurnIO(HostedTurnIO):
         event = cast(BetaManagedAgentsEventParams, {"type": "user.message", "content": content})
         (read,) = _inputs((event,), self.codec, host_calls=False)
         message = cast(UserMessage, read).model_copy(update={"mode": "steer"})
-        receipt = await self._resent(
-            partial(super()._deliver, (message,), key, self._root),
-        )
+        deliver = partial(super()._deliver, (message,), key, self._root)
+        reply, tried = steering.current.get(), False
+
+        async def attempt() -> SendReceipt:
+            nonlocal tried
+            if reply is not None and not reply.may_attempt(key):
+                if not tried:
+                    raise steering.NotSent
+                # The attempt before this one may have landed.
+                raise ProviderError("upstream", retryable=False, native_code="outcome_unknown")
+            tried = True
+            receipt = await deliver()
+            if reply is not None and receipt.status in ("queued", "processed"):
+                reply.received(key)
+            return receipt
+
+        receipt = await self._resent(attempt)
         if receipt.status in ("queued", "processed") and key not in self._steers_recorded:
-            # Learned only once the reply ended, there is no lease left to journal it under;
-            # the loop still took it, so the next reply must not answer it again.
-            with suppress(ScopeViolation):
+            # Learned only once the reply ended, there is no lease left to journal it under
+            # (dropped by the turn, or already released in the store: a stale fence); the loop
+            # still took it, so the next reply must not answer it again.
+            with suppress(ScopeViolation, StaleFence):
                 await self._record_message(message, "steer:" + key)
             self._steers_recorded.add(key)
         return receipt.status

@@ -78,9 +78,12 @@ async def _run_sweep(
     skills_view: list[SkillListResponse] | None = None,
     channel_skill_ids: set[str] | None = None,
     session: AsyncSession | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     try:
         kwargs: dict[str, object] = {}
+        if kind == "agent":
+            kwargs["records"] = records
         if kind == "skill":
             if channel_skill_ids is None:
                 # Without the channel rules the sweep could delete a skill one
@@ -407,6 +410,15 @@ async def _reconcile_core(
                 name=spec.name,
             )
 
+        # What an archive depends on is read on the lock connection, where one is held: a
+        # second checkout could starve a small pool.
+        held_reads = session_factory
+        if skill_session is not None:
+            # Inline import: agent_ownership imports this package.
+            from daimon.core.agent_ownership import agent_records_in_transaction
+
+            held_reads = await agent_records_in_transaction(skill_session)
+
         # Agent pass — account_id threads the guild ownership axis.
         seeded_agent_ids: set[str] = set()
         for spec in [] if skip_agents else agent_specs:
@@ -422,6 +434,8 @@ async def _reconcile_core(
                     settings=settings,
                     skills_view=skills_view if dry_run else None,
                     sessions=session_factory,
+                    held_reads=held_reads,
+                    on_duplicate_archived=report.add,
                     agents=agents,
                 ),
                 kind="agent",
@@ -453,7 +467,14 @@ async def _reconcile_core(
         }
         if not skip_agents:
             await _run_sweep(
-                report, sweep_removed_agents, "agent", client, present_agents, tenant_id, dry_run
+                report,
+                sweep_removed_agents,
+                "agent",
+                client,
+                present_agents,
+                tenant_id,
+                dry_run,
+                records=held_reads,
             )
         await _run_sweep(
             report,

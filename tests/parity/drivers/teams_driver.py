@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import math
 import os
 import re
 import uuid
@@ -57,6 +58,7 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.native_admins import GroupLookupFailed
 from daimon.core.posted_controls import CardKind
 from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.purge import AccountPurgeResult
 from daimon.core.purge import purge_account as core_purge_account
 from daimon.core.scope import DeploymentDefault
@@ -365,6 +367,7 @@ class TeamsDriver:
             ),
             deployment_default=default,
             team_owners=_admin_team(admins) if admins else None,
+            heartbeat=OwnerHeartbeat(confirmed_at=math.inf),  # alive until the test ends it
         )
 
     async def dispatch_turn(

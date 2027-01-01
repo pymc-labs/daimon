@@ -870,7 +870,7 @@ async def agents_update(
     # account_id: reconcile rebuilds the full metadata dict on every update, so
     # the guild account must be re-stamped here — passing the personal CLI
     # principal would silently flip guild-owned agents to personal ownership.
-    await reconcile_agent(
+    outcome = await reconcile_agent(
         rt.anthropic,
         spec,
         tenant_id=tenant_id,
@@ -882,7 +882,9 @@ async def agents_update(
         references=rt.sessionmaker,
         sessions=rt.sessionmaker,
     )
-    console.print(f"[green]✓ updated agent {spec.name!r}[/green]")
+    console.print(f"✓ updated agent {spec.name!r}", style="green", markup=False)
+    if outcome.error is not None:
+        console.print(outcome.error, style="yellow", markup=False)
     await _apply_model_flag(
         rt=rt,
         console=console,

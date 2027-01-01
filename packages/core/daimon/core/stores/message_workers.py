@@ -8,6 +8,7 @@ message row carries its key.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from daimon.core._models import MessageWorker
@@ -35,26 +36,53 @@ if TYPE_CHECKING:  # `message_endings` imports `writer` from here.
 
 async def register_worker(
     session: AsyncSession, *, owner_key: int, platform: str, mode: Literal["reader", "writer"]
-) -> None:
-    """Record a process as alive. A key that is already registered is left as it is."""
-    await session.execute(
+) -> bool:
+    """Record a starting process as alive. True only when this call registered it.
+
+    False for a key that is already registered, whoever by, alive or not: a key names one
+    process for good, so this one must not start on it. The registration stays as it is.
+    """
+    registered = await session.scalar(
         insert(MessageWorker)
         .values(
             owner_key=owner_key, platform=platform, mode=mode, last_seen_at=func.clock_timestamp()
         )
         .on_conflict_do_nothing(index_elements=[MessageWorker.owner_key])
+        .returning(MessageWorker.owner_key)
+    )
+    return registered is not None
+
+
+async def register_stopped_worker(
+    session: AsyncSession, *, owner_key: int, platform: str, mode: Literal["reader", "writer"]
+) -> None:
+    """Record a process that no longer counts as alive and whose registration was pruned.
+
+    For a message row it still leaves under its key: what finishes a dead process's rows
+    looks at its registration. It starts out stopped, so no beat revives it.
+    """
+    await session.execute(
+        insert(MessageWorker)
+        .values(owner_key=owner_key, platform=platform, mode=mode, last_seen_at=None)
+        .on_conflict_do_nothing(index_elements=[MessageWorker.owner_key])
     )
     await session.flush()
 
 
-async def beat_worker(session: AsyncSession, *, owner_key: int) -> bool:
-    """Refresh a process's heartbeat; False when it has no registration.
+async def beat_worker(session: AsyncSession, *, owner_key: int, silent_for_s: float) -> bool:
+    """Refresh a process's heartbeat; False when it is not registered, has stopped, or was
+    silent for `silent_for_s`. At most the grace, or a process that others already count as
+    dead could come back.
 
-    In a transaction of its own: a prune that holds this row makes it wait.
+    One statement that may commit by itself. In a transaction, commit right after it: until
+    then it keeps the row locked. A prune that holds this row makes it wait.
     """
     result = await session.execute(
         update(MessageWorker)
-        .where(MessageWorker.owner_key == owner_key)
+        .where(
+            MessageWorker.owner_key == owner_key,
+            MessageWorker.last_seen_at > func.clock_timestamp() - timedelta(seconds=silent_for_s),
+        )
         .values(last_seen_at=func.clock_timestamp())
     )
     await session.flush()
@@ -64,7 +92,7 @@ async def beat_worker(session: AsyncSession, *, owner_key: int) -> bool:
 async def stop_worker(session: AsyncSession, *, owner_key: int) -> None:
     """Record a clean stop, so a successor need not wait out the grace. Its mode stays.
 
-    In a transaction of its own, like a heartbeat.
+    One statement, like a heartbeat.
     """
     await session.execute(
         update(MessageWorker).where(MessageWorker.owner_key == owner_key).values(last_seen_at=None)
@@ -82,16 +110,18 @@ def writer(owner: SQLColumnExpression[int] | int) -> ColumnElement[bool]:
     )
 
 
-async def pin_worker(session: AsyncSession, *, owner_key: int) -> None:
+async def pin_worker(session: AsyncSession, *, owner_key: int) -> bool:
     """Keep a process's registration until commit: a prune waits, then sees its new rows.
+    False when it has none: it never registered, or it was pruned while it still ran.
 
     Heartbeats and stops change no key column, so they do not wait.
     """
-    await session.execute(
+    pinned = await session.scalar(
         select(MessageWorker.owner_key)
         .where(MessageWorker.owner_key == owner_key)
         .with_for_update(read=True, key_share=True)
     )
+    return pinned is not None
 
 
 async def prune_workers(session: AsyncSession, *, platform: str, rows: MessageRows) -> int:

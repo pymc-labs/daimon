@@ -72,6 +72,8 @@ class Replay:
         self.obj._finish = self.finish
         self.obj._hold = self.hold
         self.obj._may_start_turn = MethodType(teams.TeamsApp._may_start_turn, self.obj)
+        # Teams asks this before it offers a follow-up: here the process keeps its messages.
+        self.obj._may_offer = lambda: True
         names = {
             "discord": [
                 "_queue_behind_inflight_turn",

@@ -82,6 +82,16 @@ An item has no steps to go to, so `routes`, `binds` and `otherwise` are refused.
 lists its answers in `options`. Approval items may run up to 200 at once, other items
 10.
 
+## Retry a For each
+
+A retried For each keeps the items that visit started with and runs only the ones that did
+not succeed. If its list was never built, the retry builds it.
+
+To build the list again, start a new run from the step that makes it. That is the For each
+itself when `items` reads saved state or the clock, or the earlier step whose output it
+reads. The new run goes through the whole new list, also items that succeeded before, and
+can repeat their writes.
+
 ## Mentions
 
 A mention trigger starts a run when someone tags Daimon in one of its `channels`, or in
@@ -213,23 +223,6 @@ answer, publish warns and each run checks again. Everyone who can open a shared 
 the emails its listing step returns, and publish warns of it. That list is Daimon's own data,
 not outside input. The save step publishes only where `DAIMON_MCP__PUBLIC_URL` and
 `DAIMON_MCP__JWT_SECRET` are set.
-
-## Sealed workflows
-
-A private workflow with `sealed: true` runs only as its owner, and only its owner publishes
-it. A run's inputs, outputs and messages show only to the person it ran as, so a later owner
-sees none of them. Others see each step's status, timings and error class. Only that person
-can rerun or fork a sealed run.
-
-A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
-call it. It may call an unsealed workflow, whose runs follow that workflow's own visibility.
-Its `retention_days` keeps finished runs for fewer days than the deployment does, at least 1.
-A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
-Actions then write the locked page. Such Actions get data back, `{revision, deleted}` from a
-write and `{revision, documents}` from `artifact_db_query`, and it is outside input.
-
-`daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
-as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
 
 ## Contained steps
 

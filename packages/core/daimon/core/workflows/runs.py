@@ -853,7 +853,10 @@ async def _fan_out(
 ) -> None:
     """A ready For each step starts: its items become rows, the first `concurrency` ready.
 
-    Run again (redrive), items that succeeded keep their outputs and only the rest re-run.
+    A visit's items are fixed when it first fans out. Run again (redrive), it keeps its rows:
+    items that succeeded keep their outputs, and the rest re-run with the same `inputs`.
+    `items` may read what moves between tries (`workflow.state`, `now()`), and a row's
+    session, attempts and posts belong to the item it began with.
     """
     parent = await workflow_runs.get_step(session, step_id)
     if parent is None or parent.status != "ready":
@@ -862,39 +865,42 @@ async def _fan_out(
     node = loaded.spec.nodes[parent.node_id]
     assert isinstance(node, ForEachNode)
     key = key_of(parent)
-    context = engine.expression_context(loaded.spec, loaded.views(), parent.node_id, loaded.facts)
-    try:
-        value: JsonValue = render(node.items, context, now=now)
-        problem = items_problem(value, loaded.facts.max_items)
-    except ExpressionError as err:
-        value, problem = None, str(err)
+    fixed = await workflow_runs.list_items(session, run_id=parent.run_id, parent_step_id=parent.id)
+    items: list[JsonValue] = []
+    problem: str | None = None
+    if not fixed:
+        context = engine.expression_context(
+            loaded.spec, loaded.views(), parent.node_id, loaded.facts
+        )
+        try:
+            value: JsonValue = render(node.items, context, now=now)
+            problem = items_problem(value, loaded.facts.max_items)
+            items = value if isinstance(value, list) else []
+        except ExpressionError as err:
+            problem = str(err)
     await workflow_runs.save_steps(
         session,
         tenant_id=parent.tenant_id,
         run_id=parent.run_id,
         steps={(parent.node_id, parent.visit): {"status": "running", "started_at": now}},
     )
-    total = len(value) if isinstance(value, list) else 0
+    total = len(fixed or items)
     attempt = loaded.run.redrive_count + 1
     started = Event("step.started", key, {"attempt": attempt, "total": total})
-    if problem is not None or not isinstance(value, list):
+    if problem is not None:
         transition = engine.resolve(
             loaded.spec,
             loaded.views(),
             parent.node_id,
             parent.visit,
-            engine.Failed("fatal", problem or "The items are not a list"),
+            engine.Failed("fatal", problem),
             loaded.facts,
         )
         await _apply(session, loaded, transition, now=now, before=[started])
         return
-    kept = {
-        i.item_index
-        for i in await workflow_runs.list_items(
-            session, run_id=parent.run_id, parent_step_id=parent.id
-        )
-        if i.status == "succeeded"
-    }
+    indexes = (
+        [i.item_index or 0 for i in fixed if i.status != "succeeded"] if fixed else range(total)
+    )
     again: dict[int, StepWrite] = {
         i: {
             "status": "pending",
@@ -904,14 +910,13 @@ async def _fan_out(
             "ended_at": None,
             "lane": _item_lane(loaded.spec, node, parent, i),
         }
-        for i in range(total)
-        if i not in kept
+        for i in indexes
     }
     await workflow_runs.save_items(
         session,
         parent=parent,
         items=again,
-        inputs={i: {"item": value[i], "index": i} for i in again},
+        inputs=None if fixed else {i: {"item": item, "index": i} for i, item in enumerate(items)},
         bump_generation=True,
     )
     await _advance_items(session, await _reload(session, loaded), parent, now=now, before=[started])

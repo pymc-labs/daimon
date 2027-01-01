@@ -1,0 +1,338 @@
+"""How a chat process holds its owner key, shows that it is alive, and stops when it cannot.
+
+One rule for every platform: the key and the heartbeat share a connection, a process that
+fell silent never comes back, and one that gave up is made to exit.
+
+The exit needs a running event loop. A bound in wall time, for a process that is paused or
+whose loop is blocked, takes a supervisor outside it. A lock ends with its connection as the
+server sees it: cut off by the network, it can outlast the grace, and nobody takes over
+before it is released.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import time
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import structlog
+from daimon.core.stores.message_workers import beat_worker, register_worker, stop_worker
+from daimon.core.stores.worker_ownership import (
+    OWNER_HARD_EXIT_S,
+    OWNER_PROBE_INTERVAL_S,
+    OWNER_PROBE_TIMEOUT_S,
+    OWNER_RETRY_BUDGET_S,
+)
+from sqlalchemy import AdaptedConnection, event, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
+
+log = structlog.get_logger()
+
+
+@dataclass
+class OwnerHeartbeat:
+    """What this process knows about its own liveness (`hold_owner_key`)."""
+
+    # `time.monotonic()` just before the last committed beat was sent: never later than
+    # the database's own time for it. None until the first one.
+    confirmed_at: float | None = None
+    # Set once, for good, when this process must stop: others may soon count it as dead.
+    lost: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def silent_for(self, *, clock: Callable[[], float] = time.monotonic) -> float:
+        """Seconds since the last committed beat; without one, longer than any limit."""
+        return math.inf if self.confirmed_at is None else clock() - self.confirmed_at
+
+    def fresh(
+        self,
+        *,
+        within_s: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> bool:
+        """Whether nobody can count this process as dead yet, as far as it knows."""
+        return not self.lost.is_set() and self.silent_for(clock=clock) < within_s
+
+
+async def _ended(task: asyncio.Task[Any]) -> None:
+    """Wait for a task whose connection is cut: nothing it awaits is left to come.
+
+    A caller cancelled meanwhile, again and again too, first waits to the end: what it cleans
+    up here would otherwise be left behind.
+    """
+    now = asyncio.get_running_loop().time
+    until, again = now() + 1, None
+    while not task.done() and (left := until - now()) > 0:
+        try:
+            await asyncio.wait({task}, timeout=left)
+        except asyncio.CancelledError as cancelled:
+            again = cancelled
+    if not task.done():
+        log.error("process_owner.work_left", task=task.get_name())
+    elif not task.cancelled():
+        task.exception()  # Seen: how it failed no longer matters.
+    if again is not None:
+        raise again
+
+
+async def _within[T](
+    limit_s: float,
+    work: Coroutine[Any, Any, T],
+    cut: Callable[[], None],
+    *,
+    name: str = "owner-key-work",
+) -> T:
+    """The result of `work`, or a TimeoutError once it has run for `limit_s`.
+
+    `cut` drops its connection, and comes before the cancel. A cancelled statement first
+    waits for the server's answer without a limit, for ever when the network drops
+    everything, and neither `asyncio.timeout` nor a second cancel closes its socket. Both are
+    given at once, so a caller cancelled in here leaves nothing running either.
+    """
+    task = asyncio.create_task(work, name=name)
+    try:
+        await asyncio.wait({task}, timeout=limit_s)
+        if task.done():
+            return task.result()
+    finally:
+        if not task.done():
+            cut()
+            task.cancel()
+            await _ended(task)
+    raise TimeoutError
+
+
+@dataclass
+class _Line:
+    """The connection that carries the owner key.
+
+    Each statement commits by itself, on the server, when it has run. With a commit of its
+    own, a beat whose network stopped in between would leave the registration locked, and
+    every later beat waiting behind it. One statement is all a registration, a beat or a stop
+    needs.
+    """
+
+    engine: AsyncEngine
+    owner_key: int
+    connection: AsyncConnection | None = None
+    locked: bool = False
+    _driver: Any = None
+
+    async def open(self) -> None:
+        # First in line: before it is handed over, a new connection already asks the server
+        # questions of its own, which can stall like any other.
+        pool = self.engine.sync_engine
+        event.listen(pool, "connect", self._opened, insert=True)
+        try:
+            self.connection = await self.engine.connect()
+        finally:
+            event.remove(pool, "connect", self._opened)
+        self._driver = (await self.connection.get_raw_connection()).driver_connection
+        await self.connection.execution_options(isolation_level="AUTOCOMMIT")
+
+    def _opened(self, connection: AdaptedConnection, _record: object) -> None:
+        self._driver = connection.driver_connection
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncSession]:
+        assert self.connection is not None
+        async with AsyncSession(self.connection) as session, session.begin():
+            yield session
+
+    async def _ask(self, sql: str, **params: object) -> object:
+        async with self.session() as session:
+            return await session.scalar(text(sql), params)
+
+    async def limit(self, seconds: float) -> None:
+        """Have the server end a statement that waits longer, even with nobody left to hear it.
+
+        A statement commits at the protocol's Sync, which the network can hold back after the
+        rest: its row stays locked, and only a limit on the transaction ends that. Twice as
+        long, or it would come before the statement's own. PostgreSQL 17 and later have it.
+        """
+        await self._ask(
+            """SELECT set_config(name, CASE name WHEN 'statement_timeout' THEN :ms ELSE :twice END,
+                                 false)
+               FROM pg_settings WHERE name IN ('statement_timeout', 'transaction_timeout')""",
+            ms=str(math.ceil(seconds * 1000)),
+            twice=str(math.ceil(seconds * 2000)),
+        )
+
+    async def try_lock(self) -> bool:
+        self.locked = bool(await self._ask("SELECT pg_try_advisory_lock(:key)", key=self.owner_key))
+        return self.locked
+
+    async def unlock(self) -> None:
+        await self._ask("SELECT pg_advisory_unlock(:key)", key=self.owner_key)
+
+    def cut(self) -> None:
+        """Drop the connection at once: a statement in flight fails, nothing is waited for."""
+        if self._driver is not None:
+            self._driver.terminate()
+
+    async def drop(self) -> None:
+        self.cut()
+        connection, self.connection, self._driver, self.locked = self.connection, None, None, False
+        if connection is not None:
+            await _ended(asyncio.create_task(_release(connection), name="owner-key-release"))
+
+
+async def _release(connection: AsyncConnection) -> None:
+    with suppress(Exception):
+        await connection.invalidate()
+        await connection.close()
+
+
+@asynccontextmanager
+async def hold_owner_key(
+    engine: AsyncEngine,
+    owner_key: int,
+    platform: str,
+    mode: Literal["reader", "writer"],
+    *,
+    give_up_s: float,
+    silent_for_s: float,
+    start_s: float = OWNER_RETRY_BUDGET_S,
+    interval_s: float = OWNER_PROBE_INTERVAL_S,
+    beat_s: float = OWNER_PROBE_TIMEOUT_S,
+    stop_s: float = OWNER_PROBE_TIMEOUT_S,
+    hard_exit_s: float = OWNER_HARD_EXIT_S,
+    exit_process: Callable[[int], object] = os._exit,
+    clock: Callable[[], float] = time.monotonic,
+) -> AsyncIterator[OwnerHeartbeat]:
+    """Hold `owner_key` as a session advisory lock and beat on the same connection, for life.
+
+    `engine` must be this key's own: another connection opened on it at the same moment could
+    be taken for this one, and cut in its place.
+
+    Others count this process as alive while it holds the lock or its last beat is
+    inside the grace, so a dropped connection alone costs nothing: the next beat
+    opens another and takes the key again. A process that could not beat for
+    `give_up_s` by its own clock, or that the database refuses because it was silent
+    for `silent_for_s`, sets `lost` and never beats again. Each platform states both;
+    neither may exceed the grace, after which others take its messages.
+
+    A beat that takes longer than `beat_s` is not counted here, though the server may have
+    run it. Others then see this process alive for the grace after it, and leave what it had
+    waiting for that long.
+
+    From the moment of a loss the process has `hard_exit_s` left, whatever it is doing:
+    `exit_process` is set then and never cancelled, because a shutdown can wait on work
+    that has no limit of its own, and must not run on beside its successor. A clean exit
+    marks the process stopped, so that a successor need not wait out the grace. All of
+    the exit, a beat still running included, has `stop_s`: past that the connection is cut,
+    and unless the stop had reached the server a successor does wait.
+    """
+    line = _Line(engine, owner_key)
+
+    async def start() -> None:
+        """Take the key, then register, before anything can be claimed under it.
+
+        Only a key nobody has used: one that is locked or registered is another process's.
+        """
+        await line.open()
+        if not await line.try_lock():
+            raise RuntimeError("owner key is held by another process")
+        async with line.session() as session:
+            registered = await register_worker(
+                session, owner_key=owner_key, platform=platform, mode=mode
+            )
+        if not registered:
+            raise RuntimeError("owner key is already registered")
+        await line.limit(beat_s)
+
+    started = clock()
+    try:
+        # Nothing is owned yet, so a slow start may take longer than a beat.
+        await _within(start_s, start(), line.cut)
+    except BaseException:
+        await line.drop()
+        raise
+    heartbeat = OwnerHeartbeat(confirmed_at=started)
+    # Held while a beat runs: cutting it off would drop the connection and the key.
+    beating = asyncio.Lock()
+
+    def fresh() -> bool:
+        return heartbeat.fresh(within_s=give_up_s, clock=clock)
+
+    async def beat() -> bool:
+        if line.connection is None:
+            await line.open()
+            await line.limit(beat_s)
+            if not fresh():  # The new connection took too long to open.
+                return False
+        async with line.session() as session:
+            return await beat_worker(session, owner_key=owner_key, silent_for_s=silent_for_s)
+
+    def lose(reason: str) -> None:
+        asyncio.get_running_loop().call_later(hard_exit_s, exit_process, 1)
+        log.error(f"{platform}.owner_key.expired", reason=reason)
+        heartbeat.lost.set()
+
+    async def watch() -> None:
+        while True:
+            left = give_up_s - heartbeat.silent_for(clock=clock)
+            await asyncio.sleep(max(0.0, min(interval_s, left)))
+            async with beating:
+                if not fresh():
+                    lose("silent")
+                    return
+                started = clock()
+                limit = min(beat_s, give_up_s - heartbeat.silent_for(clock=clock))
+                try:
+                    accepted = await _within(limit, beat(), line.cut)
+                    # Late by the clock too: a process paused meanwhile gets its answer at once.
+                    if accepted and fresh() and clock() - started <= beat_s:
+                        heartbeat.confirmed_at = started
+                        # Only after a beat that counts, which an expired key never passes.
+                        if not line.locked:
+                            relocked = await _within(beat_s, line.try_lock(), line.cut)
+                            log.info(
+                                f"{platform}.owner_key.{'relocked' if relocked else 'still_held'}"
+                            )
+                except Exception as exc:
+                    log.warning(f"{platform}.owner_key.beat_failed", error_type=type(exc).__name__)
+                    await line.drop()
+                    continue
+                if not accepted or not fresh():
+                    lose("refused" if fresh() else "silent")
+                    return
+
+    async def stop() -> None:
+        async with beating:
+            watcher.cancel()
+        await asyncio.wait({watcher})
+        if line.connection is None:
+            return
+        async with line.session() as session:
+            await stop_worker(session, owner_key=owner_key)
+        await line.unlock()
+
+    watcher = asyncio.create_task(watch(), name=f"{platform}.owner-key-watch")
+    try:
+        yield heartbeat
+    finally:
+        try:
+            await _within(stop_s, stop(), line.cut, name=f"{platform}.owner-key-stop")
+        except TimeoutError:
+            log.warning(f"{platform}.owner_key.stop_abandoned")
+        except Exception as exc:
+            log.warning(f"{platform}.owner_key.stop_failed", error_type=type(exc).__name__)
+        finally:
+            # A beat that hung is ended here too, whatever its own limit.
+            watcher.cancel()
+            line.cut()
+            try:
+                await _ended(watcher)
+            finally:
+                await line.drop()
+
+
+async def stop_on_owner_loss(lost: asyncio.Event, stop: Callable[[], None]) -> None:
+    """Call `stop`, which ends intake and begins the ordinary shutdown, once the key is lost."""
+    await lost.wait()
+    stop()

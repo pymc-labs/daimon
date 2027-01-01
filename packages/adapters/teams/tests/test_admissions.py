@@ -1,6 +1,7 @@
 """Each Teams message runs at most once, and each restart notice is sent at most once.
 
-A process's owner key holds no lock here, so a second app sees the first as exited.
+Each app here is a process of its own: it registers on its first claim (`teams_claims`) and
+counts as alive until `_exit`. Only then may a second app take what it left.
 """
 
 from __future__ import annotations
@@ -23,9 +24,13 @@ from daimon.adapters.teams.identity import DENIED, TeamsInbound
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.tenants import set_provision_status
+from daimon.core.turn import steering
 from daimon.core.turn.protection import ProtectionState
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.eventually import eventually
+from daimon.testing.teams_claims import end_process
 from microsoft_teams.api import MessageActivity
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -88,6 +93,11 @@ async def _left_by_exited_process(
     gate = TeamsAdmissions(db_factory, TENANT, owner_key=uuid.uuid4().int >> 66)
     for inbound in inbounds:
         assert await gate.claim(inbound, now=datetime.now(UTC)), "admitted, never handled"
+    await end_process(db_factory, gate.owner_key)
+
+
+async def _exit(teams: TeamsApp) -> None:
+    await end_process(teams.runtime.sessionmaker, teams.runtime.owner_key)
 
 
 async def _settle(teams: TeamsApp) -> None:
@@ -177,6 +187,7 @@ async def test_a_turn_ending_during_the_drain_starts_no_queued_turn(
         release.set()
         await drain
         assert ran == ["one"], "nothing queued starts once the drain began"
+        await _exit(teams)
         await _boot(_app(db_session_factory, FakeSender()))
 
     assert ran == ["one", "two"], "the next process runs the held message"
@@ -192,6 +203,7 @@ async def test_a_message_arriving_during_the_drain_is_held_unless_unaddressed(
     await teams.handle_message(_message(make_message_activity(text="later", activity_id="a-2")))
     chatter = make_channel_activity(mention_bot=False, conversation_id=THREAD_ID, activity_id="a-3")
     await teams.handle_message(_message(chatter))
+    await _exit(teams)
     ran: list[str] = []
 
     async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
@@ -241,6 +253,7 @@ async def test_an_arrival_during_the_drain_with_an_unread_policy_is_kept_untold(
 
     with patch.object(app_module, "protection_state", _policy_unread_once()):
         await teams.handle_message(_message(make_message_activity(activity_id="a-2")))
+    await _exit(teams)
     with patch.object(TeamsApp, "_run_turn", AsyncMock()) as turn:
         await _boot(_app(db_session_factory, FakeSender()))
 
@@ -291,6 +304,7 @@ async def test_a_message_arriving_during_a_slow_boot_sweep_survives_a_drain(
         await teams.handle_message(_message(make_message_activity(text="hi", activity_id="a-1")))
         await claimed.wait()
         await teams.drain(timeout=0.0)
+    await _exit(teams)
     ran: list[str] = []
 
     async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
@@ -326,9 +340,29 @@ async def test_boot_replays_unhandled_messages_once_in_order(
         assert ran == ["one"], "the second message queues behind the first"
         release.set()
         await _settle(teams)
+        await _exit(teams)
         await _boot(_app(db_session_factory, FakeSender()))
 
     assert ran == ["one", "two"], "each message runs once, oldest first, across boots"
+
+
+async def test_a_stopping_process_takes_nothing_over(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """It stops within seconds: what it took would only wait for the next one again."""
+    await _left_by_exited_process(db_session_factory, _sent("one", 1))
+    stopping, ran = _app(db_session_factory, FakeSender()), list[str]()
+    stopping.draining = True
+
+    async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
+        ran.append(inbound.text)
+
+    with patch.object(TeamsApp, "_run_turn", _turn):
+        await _boot(stopping)
+        assert ran == []
+        await _boot(_app(db_session_factory, FakeSender()))
+
+    assert ran == ["one"], "a running one takes it, with the stopping one still alive"
 
 
 @pytest.mark.parametrize("same_process", [True, False])
@@ -384,7 +418,9 @@ async def test_a_stale_message_is_not_replayed_and_the_chat_is_told_once(
         patch.object(TeamsApp, "_run_turn", AsyncMock()) as turn,
     ):
         for sender in senders:
-            await _boot(_app(db_session_factory, sender))
+            teams = _app(db_session_factory, sender)
+            await _boot(teams)
+            await _exit(teams)
 
     turn.assert_not_awaited()
     assert [_texts(s) for s in senders] == [[NOT_HELD], []], "asked to resend, once"
@@ -478,6 +514,7 @@ async def test_a_process_that_lost_its_message_to_a_reclaim_neither_runs_nor_ans
     old = _app(db_session_factory, old_sender)
     inbound = make_inbound("hi")
     assert await old._admissions.claim(inbound, now=datetime.now(UTC))
+    await _exit(old)
     ran: list[str] = []
 
     async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
@@ -489,6 +526,133 @@ async def test_a_process_that_lost_its_message_to_a_reclaim_neither_runs_nor_ans
 
     assert ran == [inbound.activity_id], "only the reclaiming process runs it"
     assert _texts(old_sender) == [], "and the old one says nothing"
+
+
+async def test_a_turn_about_to_start_when_the_process_is_lost_runs_once_in_the_next(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Its fence waits for a row lock; a forced exit right after would leave no answer."""
+    first_sender = FakeSender()
+    first = _app(db_session_factory, first_sender)
+    inbound = make_inbound("hi")
+    assert await first._admissions.claim(inbound, now=datetime.now(UTC))
+    ran: list[tuple[TeamsApp, str]] = []
+
+    async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
+        ran.append((self, inbound.text))
+
+    with patch.object(TeamsApp, "_run_turn", _turn):
+        async with db_session_factory() as holder:
+            await holder.execute(text("SELECT 1 FROM teams_message_admissions FOR UPDATE"))
+            pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+
+            async def fence_waits() -> bool:
+                async with db_session_factory() as session:
+                    waiting = text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
+                    )
+                    return bool(await session.scalar(waiting, {"pid": pid}))
+
+            first.spawn(first._intake(inbound), name="teams.turn")
+            assert await eventually(fence_waits)
+            first.runtime.heartbeat.lost.set()
+            await holder.rollback()
+        await _settle(first)
+        assert ran == [] and _texts(first_sender) == []
+
+        await _exit(first)
+        second = _app(db_session_factory, FakeSender())
+        await _boot(second)
+
+    assert ran == [(second, "hi")], "one answer, by the next process"
+
+
+async def test_a_follow_up_the_running_reply_took_is_closed_though_the_process_is_lost(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The reply answers it too: left waiting, the next process would answer it again."""
+    teams = _app(db_session_factory, FakeSender())
+    one, two = make_inbound("one"), make_inbound("two")
+    for inbound in (one, two):
+        assert await teams._admissions.claim(inbound, now=datetime.now(UTC))
+    ran: list[str] = []
+
+    async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
+        ran.append(inbound.text)
+        if self is teams:
+            teams._pending[one.conversation_id] = [two]
+            steering._taken[two.activity_id] = None  # pyright: ignore[reportPrivateUsage]
+            teams.runtime.heartbeat.lost.set()
+
+    with patch.object(TeamsApp, "_run_turn", _turn):
+        await teams._run_turns(one.conversation_id, TENANT, [one])
+        await _exit(teams)
+        await _boot(_app(db_session_factory, FakeSender()))
+
+    assert ran == ["one"]
+
+
+async def test_an_arrival_during_a_shutdown_leaves_a_dead_process_its_message(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Taken over, it would wait for this process to be gone too."""
+    left = dataclasses.replace(make_inbound("hi"), activity_id="a-1")
+    await _left_by_exited_process(db_session_factory, left)
+    sender = FakeSender()
+    stopping = _app(db_session_factory, sender)
+    stopping.draining = True
+    payload = make_message_activity(activity_id="a-1", conversation_id=CONVERSATION_ID)
+    await stopping.handle_message(_message(payload))
+
+    ran: list[str] = []
+
+    async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
+        ran.append(inbound.activity_id)
+
+    with patch.object(TeamsApp, "_run_turn", _turn):
+        await _boot(_app(db_session_factory, FakeSender()))
+
+    assert _texts(sender) == []
+    assert ran == ["a-1"], "a running process takes it at once, with the stopping one still there"
+
+
+async def test_a_refusal_during_a_shutdown_takes_no_message_over(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    left = make_inbound("hi")
+    await _left_by_exited_process(db_session_factory, left)
+    stopping = _app(db_session_factory, FakeSender())
+    stopping.draining = True
+    receipt = stopping._admissions.claim_receipt
+    now = datetime.now(UTC)
+    assert not await receipt(left.conversation_id, left.activity_id, now=now), "not to be answered"
+    assert await receipt(left.conversation_id, "a-new", now=now), "a new one may be"
+
+    with patch.object(TeamsApp, "_run_turn", AsyncMock()) as turn:
+        await _boot(_app(db_session_factory, FakeSender()))
+    turn.assert_awaited_once()
+
+
+async def test_an_unreadable_message_is_left_when_the_process_is_lost(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The next process may be a version that can read it."""
+    await _left_by_exited_process(db_session_factory, make_inbound("hi"))
+    async with db_session_factory.begin() as session:
+        await session.execute(text("UPDATE teams_message_admissions SET message = '{}'"))
+    teams = _app(db_session_factory, FakeSender())
+    decode = TeamsAdmissions._decode
+
+    def lost_meanwhile(self: TeamsAdmissions, row: Any) -> TeamsInbound | None:
+        teams.runtime.heartbeat.lost.set()
+        return decode(self, row)
+
+    with patch.object(TeamsAdmissions, "_decode", lost_meanwhile):
+        taken = await teams._admissions.reclaim(now=datetime.now(UTC))
+    assert (taken.replay, taken.stale) == ([], [])
+    async with db_session_factory() as session:
+        rows = await session.execute(text("SELECT handled FROM teams_message_admissions"))
+        assert rows.scalars().all() == [False]
 
 
 async def test_a_failed_turn_start_answers_once(
@@ -526,6 +690,7 @@ async def test_an_error_notice_that_cannot_be_fenced_is_not_sent_and_the_message
         patch.object(TeamsAdmissions, "finish", AsyncMock(side_effect=down)),
     ):
         await teams._admit(inbound)
+    await _exit(teams)
     with patch.object(TeamsApp, "_run_turn", AsyncMock()) as turn:
         await _boot(_app(db_session_factory, FakeSender()))
 
@@ -577,10 +742,12 @@ async def test_a_batch_whose_fence_fails_stays_silent_and_runs_on_the_retry(
     two, three = _sent("two", 2), _sent("three", 3)
     finish = TeamsAdmissions.finish
 
-    async def _finish(self: TeamsAdmissions, items: list[TeamsInbound]) -> list[TeamsInbound]:
+    async def _finish(
+        self: TeamsAdmissions, items: list[TeamsInbound], **how: Any
+    ) -> list[TeamsInbound]:
         if two in items:
             raise OperationalError("UPDATE", {}, Exception("database is down"))
-        return await finish(self, items)
+        return await finish(self, items, **how)
 
     async def _turn(self: TeamsApp, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
         ran.append(inbound.text)
@@ -674,6 +841,7 @@ async def test_a_message_reaching_its_turn_during_the_drain_is_held_not_started(
     with patch.object(TeamsApp, "_run_turn", _turn):
         await teams._intake(inbound)
         assert ran == [], "no turn starts once the drain began"
+        await _exit(teams)
         await _boot(_app(db_session_factory, FakeSender()))
 
     assert ran == ["hi"], "the next process runs it"

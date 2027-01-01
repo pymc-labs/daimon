@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import datetime
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -22,13 +24,28 @@ from daimon.core.defaults.metadata import (
     tenant_scoped_display_title,
 )
 from daimon.core.defaults.owned import AgentNameTaken
+from daimon.core.defaults.provisioning import reconcile_tenant_defaults, verify_tenant_defaults
 from daimon.core.defaults.reconcile_agents import reconcile_agent
-from daimon.core.defaults.report import Action
+from daimon.core.defaults.report import (
+    Action,
+    ApplyReport,
+    ResourceOutcome,
+    classify_verification,
+)
+from daimon.core.errors import DefaultsError
 from daimon.core.specs import AgentSpec, SkillRef, SpecError
 from daimon.testing.builders import skill_listed
+from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.room_spaces import record_steps, save_space_agents, save_unreadable_policy
 from daimon.testing.shared_helpers import door_settings
-from mux.testing.drivers.anthropic.ma import MARouter, list_response
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    MARouter,
+    list_response,
+    make_archive_agent_handler,
+    make_fake_ma_handler,
+)
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -464,7 +481,9 @@ async def test_reconcile_agent_does_not_duplicate_mcp_toolset_when_already_in_sp
     )
 
 
-async def test_reconcile_agent_archives_duplicates_keeps_canonical() -> None:
+async def test_reconcile_agent_archives_duplicates_keeps_canonical(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """R5 dedup: when MA returns multiple agents with the same daimon_name,
     the canonical match (max created_at) is updated and the duplicates are
     archived inline. Without this, the duplicates accumulate forever — the
@@ -512,7 +531,7 @@ async def test_reconcile_agent_archives_duplicates_keeps_canonical() -> None:
     router.add("POST", r"/v1/agents/ag_dup/archive", on_dup_archive)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await _reconcile_agent(client, spec)
+    outcome = await _reconcile_agent(client, spec, sessions=db_session_factory)
     assert outcome.action is Action.UPDATED, (
         "canonical (max created_at) is updated, not the duplicate"
     )
@@ -523,7 +542,9 @@ async def test_reconcile_agent_archives_duplicates_keeps_canonical() -> None:
     )
 
 
-async def test_reconcile_agent_dry_run_does_not_archive_duplicates() -> None:
+async def test_reconcile_agent_dry_run_does_not_archive_duplicates(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """Dedup respects dry_run — no MA writes happen on a dry-run apply."""
     spec = _agent_spec()
     archived: list[str] = []
@@ -548,9 +569,31 @@ async def test_reconcile_agent_dry_run_does_not_archive_duplicates() -> None:
     router.add("POST", r"/v1/agents/ag_dup/archive", fail_if_called)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await _reconcile_agent(client, spec, dry_run=True)
+    outcome = await _reconcile_agent(client, spec, dry_run=True, sessions=db_session_factory)
     assert outcome.action is Action.UPDATED
     assert archived == [], "dry_run must not archive duplicates"
+
+
+async def test_reconcile_agent_without_a_database_stops_before_it_clears_a_duplicate() -> None:
+    """Whether a duplicate answers for a Space can't be asked then, so nothing is sent."""
+    agents = [
+        _tagged_agent(id_=id_, name="daimon", tenant_id=TENANT_ID, created_at=created_at)
+        for id_, created_at in (
+            ("ag_canonical", "2026-05-20T17:58:05Z"),
+            ("ag_dup", "2026-05-17T22:39:01Z"),
+        )
+    ]
+    sent: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        return list_response(agents)
+
+    with pytest.raises(DefaultsError) as stopped:
+        await _reconcile_agent(build_fake_anthropic_http(respond), _agent_spec())
+
+    assert str(stopped.value) == "duplicate agents need a database to be cleaned up"
+    assert sent == [("GET", "/v1/agents")], "no archive and no update"
 
 
 async def test_reconcile_agent_returns_skipped_when_spec_hash_matches() -> None:
@@ -871,7 +914,187 @@ async def test_a_new_agent_gets_guidance_without_memory_when_workspace_memory_is
     assert "/mnt/memory" not in system and "/mnt/session/uploads" in system
 
 
-async def test_reconcile_agent_dedup_skips_archive_when_duplicate_account_differs() -> None:
+@pytest.mark.parametrize("dry_run", [False, True], ids=["apply", "dry run"])
+@pytest.mark.parametrize(
+    ("readable", "archived", "error"),
+    [
+        (
+            True,
+            ["ag_middle"],
+            "Kept a second agent named daimon: the Space 'Acme' uses it. Change the Space's "
+            "agent, then restart Daimon.",
+        ),
+        (
+            False,
+            [],
+            "Kept a second agent named daimon: the access settings could not be read, so a Space "
+            "may use it. Fix them, then restart Daimon.",
+        ),
+    ],
+    ids=["a Space reaches the oldest", "unreadable settings"],
+)
+async def test_reconcile_agent_keeps_a_duplicate_a_space_may_reach(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    dry_run: bool,
+    readable: bool,
+    archived: list[str],
+    error: str,
+) -> None:
+    """The Space names `default`, which the marked `daimon` answers, not the two newer ones a
+    team made. A dry run reports what the apply does and archives nothing."""
+    tenant = await make_tenant(db_session)
+    if readable:
+        await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "default"})
+    else:
+        await save_unreadable_policy(db_session, tenant_id=tenant.id)
+    await db_session.commit()
+    state, sent = FakeMAState(), list[str]()
+    for id_, year, metadata in (
+        ("ag_newest", 2026, {}),
+        ("ag_middle", 2025, {}),
+        ("ag_oldest", 2024, {MA_METADATA_KEY_MANAGED: "true"}),
+    ):
+        state.agents[id_] = ma_agent(
+            id=id_,
+            name="daimon",
+            tenant_id=tenant.id,
+            metadata=metadata,
+            created_at=datetime(year, 1, 1, tzinfo=UTC),
+        ).model_dump(mode="json")
+    crud = make_fake_ma_handler(state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/archive"):
+            id_ = request.url.path.split("/")[3]
+            sent.append(id_)
+            del state.agents[id_]
+            return make_archive_agent_handler()(request)
+        return crud(request)
+
+    cleared: list[ResourceOutcome] = []
+    outcome = await reconcile_agent(
+        build_fake_anthropic_http(respond),
+        AgentSpec(name="daimon", model="claude-sonnet-4-6"),
+        tenant_id=tenant.id,
+        dry_run=dry_run,
+        on_duplicate_archived=cleared.append,
+        sessions=db_session_factory,
+        settings=None,
+    )
+
+    assert (outcome.action, outcome.error) == (Action.UPDATED, error)
+    assert cleared == [
+        ResourceOutcome(kind="agent", name="daimon", action=Action.ARCHIVED, anthropic_id=id_)
+        for id_ in archived
+    ]
+    assert sent == ([] if dry_run else archived)
+
+
+async def test_verification_reports_the_duplicate_an_apply_would_archive(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """The kept agent matches its file and is skipped; only the duplicate is out of step. The
+    other archives here are an apply's own model check."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "agents" / "helper.yaml").write_text(
+        "name: helper\nmodel: claude-sonnet-4-6\nsystem: hello\n"
+    )
+    state, sent = FakeMAState(), list[str]()
+    crud = make_fake_ma_handler(state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/archive"):
+            sent.append(request.url.path)
+            del state.agents[request.url.path.split("/")[3]]
+            return make_archive_agent_handler()(request)
+        return list_response([]) if request.url.path == "/v1/environments" else crud(request)
+
+    client = build_fake_anthropic_http(respond)
+
+    async def run(
+        reconcile: Callable[..., Awaitable[ApplyReport]],
+    ) -> tuple[list[tuple[str, str | None]], str]:
+        report = await reconcile(
+            client, db_session_factory, tmp_path, tenant_id=tenant.id, settings=None
+        )
+        return (
+            [(o.action.value, o.anthropic_id) for o in report.agents],
+            classify_verification(report).status,
+        )
+
+    await run(reconcile_tenant_defaults)
+    [kept] = state.agents
+    assert await run(verify_tenant_defaults) == ([("skipped", kept)], "in_sync")
+    state.agents["ag_dup"] = {
+        **state.agents[kept],
+        "id": "ag_dup",
+        "created_at": "2020-01-01T00:00:00Z",
+    }
+
+    both = [("archived", "ag_dup"), ("skipped", kept)]
+    assert await run(verify_tenant_defaults) == (both, "diverged")
+    assert "/v1/agents/ag_dup/archive" not in sent, "a dry run archives nothing"
+    assert await run(reconcile_tenant_defaults) == (both, "diverged")
+    assert sent.count("/v1/agents/ag_dup/archive") == 1
+    assert await run(verify_tenant_defaults) == ([("skipped", kept)], "in_sync")
+
+
+async def test_reconcile_agent_asks_about_each_duplicate_right_before_its_archive(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Someone archives the newest `helper` after the first duplicate went: the last one left
+    answers the Space now, so it stays."""
+    tenant = await make_tenant(db_session)
+    await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "helper"})
+    await db_session.commit()
+    newest, older, oldest = (
+        ma_agent(
+            id=id_, name="helper", tenant_id=tenant.id, created_at=datetime(year, 1, 1, tzinfo=UTC)
+        ).model_dump(mode="json")
+        for id_, year in (("ag_newest", 2026), ("ag_older", 2025), ("ag_oldest", 2024))
+    )
+    steps: list[str] = []
+    router = MARouter()
+
+    def listed(_request: httpx.Request, _m: object) -> httpx.Response:
+        steps.append("list")
+        return list_response([oldest] if "archive ag_older" in steps else [newest, older, oldest])
+
+    def archive(request: httpx.Request, m: re.Match[str]) -> httpx.Response:
+        steps.append(f"archive {m.group(1)}")
+        return make_archive_agent_handler()(request)
+
+    router.add("GET", r"/v1/agents", listed)
+    router.add("GET", r"/v1/agents/ag_newest", lambda _r, _m: httpx.Response(200, json=newest))
+    router.add("POST", r"/v1/agents/ag_newest", lambda _r, _m: httpx.Response(200, json=newest))
+    router.add("POST", r"/v1/agents/([^/]+)/archive", archive)
+
+    with record_steps(db_session_factory, steps):
+        outcome = await reconcile_agent(
+            build_fake_anthropic_http(router.dispatch),
+            AgentSpec(name="helper", model="claude-sonnet-4-6"),
+            tenant_id=tenant.id,
+            dry_run=False,
+            sessions=db_session_factory,
+            settings=None,
+        )
+
+    asked = ["policy read", "record read", "list"]
+    assert steps[:8] == ["list", *asked, "archive ag_older", *asked]
+    assert steps.count("list") == 3
+    assert not [step for step in steps[8:] if step.startswith("archive")]
+    assert outcome.error == (
+        "Kept a second agent named helper: the Space 'Acme' uses it. Change the Space's agent, "
+        "then restart Daimon."
+    )
+
+
+async def test_reconcile_agent_dedup_skips_archive_when_duplicate_account_differs(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """Defense in depth: when canonical and duplicate carry different daimon_account
     values, the duplicate must NOT be archived — only a warning is emitted. Cross-account
     archive would be cross-owner data loss.
@@ -918,7 +1141,7 @@ async def test_reconcile_agent_dedup_skips_archive_when_duplicate_account_differ
     router.add("POST", r"/v1/agents/ag_dup_b/archive", on_dup_archive)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await _reconcile_agent(client, spec)
+    outcome = await _reconcile_agent(client, spec, sessions=db_session_factory)
     assert outcome.action is Action.UPDATED, (
         "reconcile must complete normally (canonical is updated)"
     )
@@ -928,7 +1151,9 @@ async def test_reconcile_agent_dedup_skips_archive_when_duplicate_account_differ
     )
 
 
-async def test_reconcile_agent_dedup_archives_duplicate_when_account_matches() -> None:
+async def test_reconcile_agent_dedup_archives_duplicate_when_account_matches(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """Same-account dedup: when both canonical and duplicate carry the same daimon_account,
     the duplicate IS archived (existing R5 behaviour must remain unbroken).
     """
@@ -973,7 +1198,7 @@ async def test_reconcile_agent_dedup_archives_duplicate_when_account_matches() -
     router.add("POST", r"/v1/agents/ag_dup_same/archive", on_dup_archive)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await _reconcile_agent(client, spec)
+    outcome = await _reconcile_agent(client, spec, sessions=db_session_factory)
     assert outcome.action is Action.UPDATED, (
         "canonical (max created_at) is updated, not the duplicate"
     )

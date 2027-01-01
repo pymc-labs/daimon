@@ -62,6 +62,9 @@ refuses the offer."""
 type OnTaken = Callable[[str], Awaitable[None]]
 """Record that the reply's backend took the message keyed so."""
 
+type MaySend = Callable[[], bool]
+"""Whether its caller may still hand the message over; asked right before each attempt."""
+
 SETTLE_S = 10.0
 _ASKS = 20
 _ASK_GAP_S = 0.25
@@ -75,6 +78,11 @@ _taken: dict[str, None] = {}
 _unsettled: dict[str, Reply] = {}
 
 current: ContextVar[Reply | None] = ContextVar("steering_reply", default=None)
+
+
+class NotSent(Exception):
+    """This call handed nothing to the backend: the offer's caller no longer may. Raised here
+    and by a `Steer`, never read from a backend's answer."""
 
 
 class Reply:
@@ -91,6 +99,8 @@ class Reply:
         self._ended = False
         self._offers: dict[str, asyncio.Task[str | None]] = {}
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
+        self._may_send: dict[str, MaySend] = {}
+        self._received: set[str] = set()
         self.reserve: Reserve | None = None
         self.on_taken: OnTaken | None = None
         # Its caller records each offer's outcome itself and reads it with `resolve`:
@@ -115,15 +125,40 @@ class Reply:
                 return await asyncio.create_task(call(), context=turn.copy())
 
             async def in_turn(text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
-                return await run_in_turn(lambda: steer(text, key, media))
+                async def attempt() -> str:
+                    if not self.may_attempt(key):
+                        raise NotSent
+                    status = await steer(text, key, media)
+                    if status in ("queued", "processed"):
+                        self.received(key)
+                    return status
+
+                return await run_in_turn(attempt)
 
             async def end_in_turn() -> None:
                 await run_in_turn(end)
 
             self._steer, self._end = in_turn, end_in_turn
 
+    def may_attempt(self, key: str) -> bool:
+        """Asked right before each attempt that can deliver an offer, a transport's own retry
+        included. What the backend has already is only asked about, which delivers nothing."""
+        may_send = self._may_send.get(key)
+        return may_send is None or key in self._received or key in self._confirmed or may_send()
+
+    def received(self, key: str) -> None:
+        """The backend showed, by an answer or an event, that it has this offer. Told before
+        anything else is awaited: a local write that fails next must not hide it."""
+        if key in self._may_send:  # nobody else's offers are ever held back
+            self._received.add(key)
+
     def offer(
-        self, person: str, text: str, key: str, load: Load | None = None
+        self,
+        person: str,
+        text: str,
+        key: str,
+        load: Load | None = None,
+        may_send: MaySend | None = None,
     ) -> asyncio.Task[str | None] | None:
         if (
             self._closed
@@ -133,8 +168,11 @@ class Reply:
             or is_affirmative(text)  # answers an approval question; never folded in
             or key in self._offers
             or (load is not None and self.profile is None)
+            or (may_send is not None and not may_send())
         ):
             return None
+        if may_send is not None:
+            self._may_send[key] = may_send
         task = asyncio.get_running_loop().create_task(self._post(self._steer, text, key, load))
         self._offers[key] = task
         return task
@@ -167,7 +205,10 @@ class Reply:
             if self._closed:  # the reply ended while its files were read
                 return None
         self._posts[key] = text, media
-        return await _status(steer, key, text, media)
+        try:
+            return await _status(steer, key, text, media)
+        except NotSent:
+            return None
 
     async def settle(self) -> None:
         """Close, then record each offer the backend delivered; one still waiting ends the
@@ -217,11 +258,14 @@ class Reply:
                     await self._end()
                 except Exception:
                     log.warning("steering.end_failed", exc_info=True)
-            else:
+            elif self.may_attempt(key):
                 await asyncio.sleep(_ASK_GAP_S)
             if recorded():
                 break
-            state = await _status(self._steer, key, *post)
+            try:
+                state = await _status(self._steer, key, *post)
+            except NotSent:
+                break  # what an earlier attempt did stays as it was known
         return state
 
     async def confirm(self, key: str) -> None:
@@ -291,9 +335,12 @@ def _hold[V](held: dict[str, V], key: str, value: V) -> None:
 async def _status(
     steer: Steer, key: str, text: str, media: Sequence[MediaBlockParam]
 ) -> str | None:
-    """The offer's state; None when it was surely refused, "unknown" when it may have landed."""
+    """The offer's state; None when it was surely refused, "unknown" when it may have landed.
+    `NotSent` passes: what it means depends on the attempts before."""
     try:
         return await steer(text, key, media)
+    except NotSent:
+        raise
     except UnsupportedCapability:
         return None
     except ProviderError as error:
@@ -330,11 +377,16 @@ def bind(
 
 
 async def offer(
-    reply: Reply | None, person: str, text: str, key: str, load: Load | None = None
+    reply: Reply | None,
+    person: str,
+    text: str,
+    key: str,
+    load: Load | None = None,
+    may_send: MaySend | None = None,
 ) -> bool:
     """Whether the running reply took or holds the message (keyed `key`) for now; `load`
-    reads the files it carries."""
-    task = reply.offer(person, text, key, load) if reply is not None else None
+    reads the files it carries, and a no from `may_send` ends its attempts."""
+    task = reply.offer(person, text, key, load, may_send) if reply is not None else None
     if task is None:
         return False
     try:
@@ -357,6 +409,7 @@ async def offer_for_answer(
     text: str,
     key: str,
     load: Load | None = None,
+    may_send: MaySend | None = None,
 ) -> bool:
     """Offer only to the reply captured before looking up the current answer.
 
@@ -369,7 +422,7 @@ async def offer_for_answer(
     name = await answer()
     if not current() or not matches(name):
         return False
-    return await offer(reply, person, text, key, load)
+    return await offer(reply, person, text, key, load, may_send)
 
 
 async def settle(reply: Reply | None) -> None:

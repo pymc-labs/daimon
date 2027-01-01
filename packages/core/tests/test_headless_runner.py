@@ -101,6 +101,7 @@ from daimon.core.workflows.spec import AgentNode
 from daimon.core.workflows.step_session_terms import for_step
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.workflows import make_settings
@@ -2652,6 +2653,72 @@ async def test_headless_role_gated_target_refuses_an_owner_without_the_role(
         await client.close()
     assert created == []
     assert sent == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [("123", "456"), ("456", "123")], ids=["tightened", "loosened"]
+)
+async def test_headless_run_is_refused_when_its_rule_changes_during_the_owner_lookup(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    run_turn: RunTurn,
+    before: str,
+    after: str,
+) -> None:
+    """Another connection commits the change while the platform's answer is awaited. The owner
+    holds 123, so one of the two rules refuses in each direction."""
+    from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.turn.errors import AdmissionDenied
+
+    def needs(role: str) -> TenantAccessPolicy:
+        return TenantAccessPolicy(agent_rules={"test-agent": AgentRule(invoker_role_ids=(role,))})
+
+    async with committing_sessionmaker.begin() as db:
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+        await set_access_policy(db, tenant_id=tenant.id, policy=needs(before))
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    async def fetch(*_args: object) -> Membership:
+        asked.set()
+        await answer.wait()
+        return Membership(is_member=True, role_ids=("123",))
+
+    created: list[dict[str, Any]] = []
+    sent: list[dict[str, Any]] = []
+    client = _build_client([], session_create_capture=created, send_capture=sent)
+    running = asyncio.create_task(
+        run_turn(
+            anthropic=client,
+            agent_id="agent_x",
+            environment_id="env_x",
+            trigger_message="work",
+            tenant_id=tenant.id,
+            account_id=account.id,
+            session_factory=committing_sessionmaker,
+            runs_as_user="u1",
+            membership_resolver=CachedMembershipResolver(fetch),
+        )
+    )
+    waiting = asyncio.create_task(asked.wait())
+    try:
+        async with hang_limit("the owner lookup, its answer and the refusal"):
+            await asyncio.wait({running, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            if not asked.is_set():
+                pytest.fail(f"the run ended before the owner lookup: {await running!r}")
+            async with committing_sessionmaker.begin() as db:
+                await set_access_policy(db, tenant_id=tenant.id, policy=needs(after))
+            answer.set()
+            with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+                await running
+    finally:
+        answer.set()
+        running.cancel()
+        waiting.cancel()
+        await asyncio.gather(running, waiting, return_exceptions=True)
+        await client.close()
+    assert (len(created), len(sent)) == (0, 0)
 
 
 async def test_routine_receives_shared_repo_memory_only(

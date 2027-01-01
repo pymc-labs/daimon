@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 import pytest
-from daimon.core._models import WorkflowWait
+from daimon.core._models import Workflow, WorkflowWait
 from daimon.core.config import Settings
 from daimon.core.stores import tenants, workflow_run_events, workflow_runs, workflow_waits
 from daimon.core.workflows import chat_cards, engine, inbox, preflight, run_views, runs, waits
@@ -163,6 +163,225 @@ async def test_redrive_keeps_items_that_succeeded(db_session: AsyncSession) -> N
     assert (await world.get(run.id)).status == "failed"
     await runs.redrive(world.sm, world.settings, run_id=run.id, account_id=world.owner, now=NOW)
     assert await statuses(world, run.id) == ["succeeded", "ready", "ready"], "the rest rerun"
+
+
+def each_of_state() -> dict[str, Any]:
+    """A For each, one item at a time, whose list the workflow's saved state holds."""
+    nodes = each(concurrency=1)
+    nodes["each"]["items"] = "${{ workflow.state.names }}"
+    return nodes
+
+
+async def set_state(world: World, **state: Any) -> None:
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(Workflow).where(Workflow.id == world.workflow_id).values(state=state)
+        )
+
+
+async def work_items(world: World, run_id: uuid.UUID, *failing: str) -> list[Any]:
+    """Run every item as it becomes ready; the items in the order they ran."""
+    ran: list[Any] = []
+    while ready := [k for k, i in (await world.items(run_id)).items() if i.status == "ready"]:
+        claimed = await world.claim(run_id, ready[0])
+        assert claimed.step.inputs is not None
+        item = claimed.step.inputs["item"]
+        ran.append(item)
+        outcome = (
+            engine.Failed("agent", "no") if item in failing else engine.Succeeded({"name": item})
+        )
+        await world.execute(claimed, outcome)
+    return ran
+
+
+async def retry(world: World, run_id: uuid.UUID) -> None:
+    redriven = await runs.redrive(
+        world.sm, world.settings, run_id=run_id, account_id=world.owner, now=NOW
+    )
+    assert not isinstance(redriven, Refusal), f"{redriven}"
+
+
+async def item_values(world: World, run_id: uuid.UUID) -> dict[str, Any]:
+    return {k: i.inputs and i.inputs["item"] for k, i in (await world.items(run_id)).items()}
+
+
+async def starts(world: World, run_id: uuid.UUID, key: str = "each") -> list[dict[str, Any]]:
+    """The data of each start of the For each."""
+    async with world.sm() as s:
+        events = await workflow_run_events.list_events(s, run_id, types=["step.started"])
+    return [dict(e.data) for e in events if e.step_key == key]
+
+
+async def test_redrive_keeps_the_items_when_the_list_shifted(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, each_of_state(), "each")
+    await set_state(world, names=["A", "B", "C"])
+    run = await world.run()
+    assert await work_items(world, run.id, "B") == ["A", "B"], "B's failure stops the rest"
+    await set_state(world, names=["B", "C", "D"])
+    await retry(world, run.id)
+    assert await work_items(world, run.id) == ["B", "C"], "what had not succeeded, and not D"
+    steps = await world.steps(run.id)
+    assert steps["f"].output == [{"name": n} for n in "ABC"], "each item once, in item order"
+    await world.verified(run.id)
+
+
+async def test_redrive_runs_no_item_added_since(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, each_of_state(), "each")
+    await set_state(world, names=["A", "B"])
+    run = await world.run()
+    await work_items(world, run.id, "A")
+    await set_state(world, names=["A", "B", "C"])
+    await retry(world, run.id)
+    assert await work_items(world, run.id) == ["A", "B"], "C is for the next run"
+    assert [s["total"] for s in await starts(world, run.id)] == [2, 2], "progress keeps its total"
+    assert (await world.get(run.id)).status == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "state",
+    [{"names": ["A"]}, {"names": []}, {}, {"names": 7}],
+    ids=["shorter", "empty", "source gone", "not a list"],
+)
+async def test_redrive_finishes_its_items_whatever_the_list_became(
+    db_session: AsyncSession, state: dict[str, Any]
+) -> None:
+    world = await make_world(db_session, each_of_state(), "each")
+    await set_state(world, names=["A", "B", "C"])
+    run = await world.run()
+    await work_items(world, run.id, "B")
+    await set_state(world, **state)
+    await retry(world, run.id)
+    assert await work_items(world, run.id) == ["B", "C"], "what had not succeeded runs"
+    assert [s["total"] for s in await starts(world, run.id)] == [3, 3], "of the same three"
+    assert (await world.get(run.id)).status == "succeeded"
+
+
+async def test_redrive_keeps_the_items_a_failed_sibling_cancelled(
+    db_session: AsyncSession,
+) -> None:
+    nodes = each_of_state() | {
+        "fan": {"kind": "transform", "set": {"x": 1}, "next": ["each", "p"]},
+        "p": {"kind": "agent", "instructions": "Check", "next": "f"},
+    }
+    world = await make_world(db_session, nodes, "fan")
+    await set_state(world, names=["A", "B", "C"])
+    run = await world.run()
+    await world.execute(await world.claim(run.id, "each[0]"), engine.Succeeded({"name": "A"}))
+    await world.claim(run.id, "each[1]")
+    await world.execute(await world.claim(run.id, "p"), engine.Failed("agent", "no"))
+    assert (await world.steps(run.id))["each"].status == "cancelled"
+    assert await statuses(world, run.id) == ["succeeded", "cancelled", "cancelled"]
+    await set_state(world, names=["B", "C", "D"])
+    await retry(world, run.id)
+    await world.execute(await world.claim(run.id, "p"), engine.Succeeded())
+    assert await work_items(world, run.id) == ["B", "C"]
+    assert (await world.steps(run.id))["f"].output == [{"name": n} for n in "ABC"]
+
+
+async def test_redrive_keeps_the_items_of_a_for_each_at_a_join(db_session: AsyncSession) -> None:
+    nodes = each_of_state() | {
+        "fan": {"kind": "transform", "set": {"x": 1}, "next": ["p", "q"]},
+        "p": {"kind": "agent", "instructions": "Check", "next": "each"},
+        "q": {"kind": "agent", "instructions": "Check", "next": "each"},
+    }
+    world = await make_world(db_session, nodes, "fan")
+    await set_state(world, names=["A", "B", "C"])
+    run = await world.run()
+    for key in ("p", "q"):
+        await world.execute(await world.claim(run.id, key), engine.Succeeded())
+    assert await work_items(world, run.id, "B") == ["A", "B"]
+    await set_state(world, names=["B", "C", "D"])
+    await retry(world, run.id)
+    assert await work_items(world, run.id) == ["B", "C"]
+    steps = await world.steps(run.id)
+    assert "each#2" not in steps, "the same visit goes on"
+    assert steps["f"].output == [{"name": n} for n in "ABC"]
+
+
+async def test_redrive_runs_items_over_a_limit_lowered_since(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, each_of_state(), "each")
+    await set_state(world, names=["A", "B", "C"])
+    run = await world.run()
+    await work_items(world, run.id, "B")
+    lowered = world.settings.workflows.model_copy(update={"max_items": 1})
+    world.settings = world.settings.model_copy(update={"workflows": lowered})
+    await retry(world, run.id)
+    assert await work_items(world, run.id) == ["B", "C"]
+    assert (await world.get(run.id)).status == "succeeded"
+
+
+async def test_redrive_runs_items_read_from_a_step_it_reopens_too(
+    db_session: AsyncSession,
+) -> None:
+    """`p` failed into the For each, so a retry runs both, and `p` has no result meanwhile."""
+    nodes = each_of_state() | {
+        "p": {"kind": "agent", "instructions": "Check", "next": "f", "on_error": "each"}
+    }
+    nodes["each"]["items"] = "${{ steps.p.status == 'failed' ? ['A', 'B'] : [] }}"
+    world = await make_world(db_session, nodes, "p")
+    run = await world.run()
+    await world.execute(await world.claim(run.id, "p"), engine.Failed("agent", "no"))
+    assert await work_items(world, run.id, "B") == ["A", "B"]
+    await retry(world, run.id)
+    assert (await world.steps(run.id))["p"].status == "ready", "the retry reopens p"
+    assert await work_items(world, run.id) == ["B"]
+    assert (await world.steps(run.id))["each"].output == [{"name": "A"}, {"name": "B"}]
+
+
+@pytest.mark.parametrize("state", [{}, {"names": "Acme"}], ids=["no list", "not a list"])
+async def test_redrive_builds_a_list_that_never_was(
+    db_session: AsyncSession, state: dict[str, Any]
+) -> None:
+    world = await make_world(db_session, each_of_state(), "each")
+    await set_state(world, **state)
+    run = await world.run()
+    assert (await world.get(run.id)).status == "failed"
+    assert await world.items(run.id) == {}, "nothing fanned out"
+    await set_state(world, names=["A", "B"])
+    await retry(world, run.id)
+    assert await work_items(world, run.id) == ["A", "B"], "the corrected list runs"
+    assert (await starts(world, run.id))[-1] == {"attempt": 2, "total": 2}
+    assert (await world.get(run.id)).status == "succeeded"
+
+
+async def test_each_visit_of_a_loop_fixes_its_own_items(db_session: AsyncSession) -> None:
+    nodes = each_of_state()
+    nodes["each"] |= {"next": "again", "max_visits": 3}
+    nodes["again"] = {
+        "kind": "branch",
+        "cases": [{"when": "${{ workflow.state.again }}", "to": "each"}],
+        "else": "f",
+    }
+    world = await make_world(db_session, nodes, "each")
+    await set_state(world, names=["A"], again=True)
+    run = await world.run()
+    await set_state(world, names=["B", "C"], again=True)
+    await world.execute(await world.claim(run.id, "each[0]"), engine.Succeeded({"name": "A"}))
+    values = {"each[0]": "A", "each#2[0]": "B", "each#2[1]": "C"}
+    assert await item_values(world, run.id) == values, "the second visit builds the list again"
+    items = await world.items(run.id)
+    assert len({i.lane for i in items.values()}) == 3, "every item has a lane of its own"
+    await set_state(world, names=["X", "Y"], again=False)
+    await work_items(world, run.id, "B")
+    await retry(world, run.id)
+    assert await item_values(world, run.id) == values, "a retry keeps its own visit's items"
+    assert await work_items(world, run.id) == ["B", "C"]
+    assert (await world.get(run.id)).status == "succeeded"
+
+
+async def test_a_fork_builds_the_list_again_and_a_redrive_does_not(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, each_of_state(), "each")
+    await set_state(world, names=["A", "B"])
+    run = await world.run()
+    await work_items(world, run.id, "B")
+    await set_state(world, names=["A", "C"])
+    await retry(world, run.id)
+    assert await work_items(world, run.id, "B") == ["B"], "the retry runs its own item again"
+    fork = await world.run(fork_of=(run.id, "each"))
+    assert await work_items(world, fork.id) == ["A", "C"], "the new list, A included"
+    assert (await world.steps(fork.id))["f"].output == [{"name": "A"}, {"name": "C"}]
 
 
 async def test_cancelling_the_run_cancels_its_items(db_session: AsyncSession) -> None:

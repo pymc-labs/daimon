@@ -46,7 +46,6 @@ from daimon.core.stores.message_endings import (
     uncertain,
 )
 from daimon.core.stores.message_workers import (
-    beat_worker,
     prune_workers,
     register_worker,
     stop_worker,
@@ -1632,8 +1631,14 @@ async def test_an_owner_that_beats_during_the_wait_keeps_its_row(
         await _put(session, A, row, SHARED)
 
     async def beat(_holder: AsyncSession) -> None:
+        # Sent just inside the grace, committed after it.
         async with sessions.begin() as session:
-            assert await beat_worker(session, owner_key=DEAD_WRITER)
+            await session.execute(
+                text(
+                    "UPDATE message_workers SET last_seen_at = clock_timestamp() WHERE owner_key = :key"
+                ),
+                {"key": DEAD_WRITER},
+            )
 
     taken = await run_behind(
         sessions,

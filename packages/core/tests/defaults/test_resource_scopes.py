@@ -131,7 +131,9 @@ async def test_tenant_index_uses_tenant_scope_and_preserves_pagination(
 
 @pytest.mark.parametrize("existing", [False, True])
 async def test_tenant_reconcile_scopes_create_update_retry_and_duplicate_archive(
-    existing: bool, observed_scopes: list[Scope]
+    existing: bool,
+    observed_scopes: list[Scope],
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     def agent(native_id: str, tenant: uuid.UUID = TENANT, day: int = 2):
         return ma_agent(
@@ -165,6 +167,7 @@ async def test_tenant_reconcile_scopes_create_update_retry_and_duplicate_archive
             tenant_id=TENANT,
             dry_run=False,
             references=None,
+            sessions=db_session_factory,
             settings=None,
         )
     transport.assert_consumed()
@@ -329,7 +332,10 @@ async def test_tenant_skill_reconcile_scopes_create_publish_and_duplicate_delete
 
 @pytest.mark.parametrize("resource", ["agents", "environments", "skills"])
 async def test_tenant_sweeps_use_tenant_scope_for_mutation(
-    resource: str, observed_scopes: list[Scope], db_session: AsyncSession
+    resource: str,
+    observed_scopes: list[Scope],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     router = MARouter()
     if resource == "skills":
@@ -366,7 +372,11 @@ async def test_tenant_sweeps_use_tenant_scope_for_mutation(
     async with transport.client() as client:
         if resource == "agents":
             result = await sweep_removed_agents(
-                client, present_names=set(), tenant_id=TENANT, dry_run=False
+                client,
+                present_names=set(),
+                tenant_id=TENANT,
+                dry_run=False,
+                records=db_session_factory,
             )
         elif resource == "environments":
             result = await sweep_removed_environments(

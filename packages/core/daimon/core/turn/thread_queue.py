@@ -93,6 +93,7 @@ class HeldThreads[Key: Hashable](set[Key]):
         *,
         answer: Callable[[], Awaitable[str | None]],
         load: steering.Load | None = None,
+        may_send: steering.MaySend | None = None,
     ) -> bool:
         """Fence an awaited answer lookup to the reply that was running at queue time."""
         generation = self.generation(key)
@@ -108,6 +109,7 @@ class HeldThreads[Key: Hashable](set[Key]):
             text=text,
             key=message_key,
             load=load,
+            may_send=may_send,
         )
 
     def generation(self, key: Key) -> object | None:
