@@ -199,22 +199,29 @@ def _cancel(w: World, request: AccessRequest) -> Button:
 
 
 @both
-@pytest.mark.parametrize("first", ["approves", "declines", "cancels", "expires"])
+@pytest.mark.parametrize(
+    "first", ["approves", "approves unlinked", "declines", "cancels", "expires", "is late"]
+)
 async def test_an_old_decline_changes_nothing_once_the_request_is_over(
     world: World, first: str
 ) -> None:
     request = await _saved(world)
     await _second_admin(world)
-    await _maya_signs_in(world)
+    if first != "approves unlinked":
+        await _maya_signs_in(world)
     sams = await review(world, request, by=SAM)
     adas = await review(world, request)
+    # An approval waits as `open` for a requester who has not signed in to GitHub, and a request
+    # past its deadline keeps its status until the expiry poller runs: both are over all the same.
     over = {
         "approves": "ready",
+        "approves unlinked": "open",
         "declines": "declined",
         "cancels": "cancelled",
         "expires": "expired",
+        "is late": "open",
     }[first]
-    if first == "approves":
+    if first.startswith("approves"):
         done = await press(world, request, adas.button("Approve"))
         assert done == Screen(["✓ Added. Researcher is continuing."])
     elif first == "declines":
@@ -223,14 +230,16 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
         done = await press(world, request, _cancel(world, request), by=MAYA)
         assert done == Screen(["Request cancelled."])
     else:
+        status = "'expired'" if first == "expires" else "status"
         await _sql(
             world,
-            "UPDATE github_access_requests SET status = 'expired', "
+            f"UPDATE github_access_requests SET status = {status}, "
             "created_at = created_at - interval '8 days', "
             "expires_at = expires_at - interval '8 days'",
         )
     before = await _row(world)
     assert before["status"] == over
+    assert (before["approved_by_account_id"] is not None) == first.startswith("approves")
 
     assert await press(world, request, sams.button("Decline"), by=SAM) == Screen([GONE])
     assert await _row(world) == before
@@ -239,4 +248,5 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
             await session.scalar(text(f"SELECT count(*) FROM {table}"))
             for table in ("agent_github_grants", "task_continuations")
         ]
-    assert counts == ([1, 1] if first == "approves" else [0, 0]), "the grant and its queued work"
+    granted = [1, 1] if first.startswith("approves") else [0, 0]
+    assert counts == granted, "the grant and its queued work"
