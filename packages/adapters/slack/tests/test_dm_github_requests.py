@@ -774,6 +774,32 @@ async def test_the_connect_link_is_sent_once_when_the_card_before_it_cannot_be_s
     assert saved is not None and saved.status == "waiting_github"
 
 
+async def test_a_card_that_is_written_twice_asks_for_the_workspaces_name_once(scene: Scene) -> None:
+    """Maya cancels while the card says that it waits."""
+    chat = await _Private.of(scene)
+    _can_connect(chat)
+    request = await ask(chat, "admin")
+    scene.slack.answer("auth.test", {"ok": True, "team": "Acme", "user_id": "UBOT"})
+    looked = _name_lookups(scene)
+    url = scene.slack._forget("chat.postEphemeral")  # pyright: ignore[reportPrivateUsage]
+
+    async def posted(_url: object, **_sent: Any) -> CallbackResult:
+        async with scene.runtime.sessionmaker.begin() as session:
+            await session.execute(text("UPDATE github_access_requests SET status = 'cancelled'"))
+        return CallbackResult(payload={"ok": True, "message_ts": "9.9"})
+
+    answers: Any = scene.slack.mock
+    answers.post(url, callback=posted, repeat=True)
+    action = {"action_id": "github_request__decision", "value": f"{request.id}:connect"}
+    await handle_action(scene.runtime, scene.click(ADMIN, action, channel="D_ADMIN"))
+    facts = f"Server: Acme\nRepo: {SITE}"
+    assert [shown_text(post).strip() for post in private_posts(scene)[:2]] == [
+        f"Waiting for GitHub confirmation.\n{facts}",
+        f"Request cancelled.\n{facts}",
+    ]
+    assert _name_lookups(scene) == looked + 1
+
+
 @pytest.mark.parametrize("named", [True, False], ids=["server and repo", "repo only"])
 async def test_the_connect_link_and_its_confirmation_say_what_they_are_for(
     scene: Scene, named: bool

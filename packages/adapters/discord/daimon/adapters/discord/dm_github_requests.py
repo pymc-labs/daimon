@@ -34,6 +34,7 @@ from daimon.core.github_request_cards import (
     requester_card,
 )
 from daimon.core.github_request_decisions import (
+    EXPIRED_TEXT,
     ConnectOrigin,
     added_text,
     approve_connected,
@@ -59,7 +60,7 @@ import discord
 
 __all__ = ["press_in_dm", "show_connected", "show_expired", "show_ready"]
 
-EXPIRED: Final = "Stopped waiting for GitHub access. Ask again any time."
+EXPIRED: Final = EXPIRED_TEXT
 _OVER: Final = "This request is over. Ask again any time."
 _LINK: Final = "Open GitHub to link your account.\nThe link works for 10 minutes."
 _NONE: Final = discord.AllowedMentions.none()

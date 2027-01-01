@@ -28,6 +28,10 @@ from daimon.core._models import (
     SecurityAuditEvent,
     TaskContinuation,
 )
+from daimon.core.github_request_decisions import (
+    RequesterUpdate,
+    requester_update,
+)
 from daimon.core.stores import (
     github_access,
     github_access_requests,
@@ -568,6 +572,49 @@ async def test_of_two_admins_who_decide_at_once_the_first_is_the_approver(
     async with made.sessions() as session:
         saved = await session.scalar(select(GitHubAccessRequest.approved_by_account_id))
     assert saved == made.second_admin_id != made.admin_id
+
+
+# ---- the requester's card --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "said", "can_cancel"),
+    [
+        ({"status": "waiting_github"}, "Waiting for GitHub confirmation.", True),
+        ({"status": "declined"}, "An admin declined GitHub access for this request.", True),
+        (
+            {"status": "ready", "approved_by_account_id": uuid.uuid4()},
+            "\u2713 Added. Helper is continuing.",
+            False,
+        ),
+        ({"status": "ready"}, "\u2713 Helper is continuing.", False),
+        ({"status": "cancelled"}, "Request cancelled.", False),
+        ({"status": "expired"}, "Stopped waiting for GitHub access. Ask again any time.", False),
+        ({"late": True}, "Stopped waiting for GitHub access. Ask again any time.", False),
+    ],
+    ids=["waiting", "declined", "ready", "signed in", "cancelled", "expired", "late"],
+)
+async def test_the_requesters_card_says_how_the_request_stands(
+    committing_sessionmaker: Sessions,
+    clock: Clock,
+    change: dict[str, object],
+    said: str,
+    can_cancel: bool,
+) -> None:
+    made = await scene(committing_sessionmaker, clock)
+    now = made.request.expires_at + timedelta(seconds=1 if "late" in change else -1)
+    update = requester_update(made.request.model_copy(update=change), now=now)
+    assert update == RequesterUpdate(said, can_cancel)
+
+
+async def test_an_open_request_has_nothing_to_say_on_its_card(
+    committing_sessionmaker: Sessions, clock: Clock
+) -> None:
+    request = (await scene(committing_sessionmaker, clock)).request
+    asked = request.model_copy(update={"admin_notified_at": datetime(2027, 1, 1, tzinfo=UTC)})
+    now = request.expires_at - timedelta(seconds=1)
+    for row in (request, asked):
+        assert requester_update(row, now=now) == RequesterUpdate("", True, is_open=True)
 
 
 # ---- a direct message whose repo an admin added ---------------------------

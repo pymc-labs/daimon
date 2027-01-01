@@ -8,6 +8,7 @@ refusal text, the absence of buttons in the answer and every saved request colum
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -38,6 +39,10 @@ UNREADABLE = (
 )
 
 both = pytest.mark.parametrize("world", ["discord", "slack"], indirect=True)
+
+
+#: Something that happens before Discord answers.
+Step = Callable[..., Awaitable[None]] | None
 
 
 class Button(NamedTuple):
@@ -126,16 +131,24 @@ async def review(w: World, request: AccessRequest, *, by: str = ADMIN) -> Screen
     return await press(w, request, shown, by=by)
 
 
-async def press(w: World, request: AccessRequest, pressed: Button, *, by: str = ADMIN) -> Screen:
-    """Press a button of the shared card, of the private screen it opened, or of Maya's own card."""
+async def press(
+    w: World, request: AccessRequest, pressed: Button, *, by: str = ADMIN, own: bool = False,
+    while_answered: Step = None, while_sent: Step = None,
+) -> Screen:  # fmt: skip
+    """Press a button of the shared card, of the private screen it opened, or of the asker's
+    `own` card.
+
+    `while_answered` happens while the pressed screen changes, and `while_sent` while the presser
+    gets the link to GitHub: on Discord in a message of its own, on Slack in that screen."""
     if w.platform == "discord":
-        return await _press_discord(w, pressed, by)
+        return await _press_discord(w, pressed, by, own, while_answered, while_sent)
+    w.while_shown += [step for step in (while_answered or while_sent,) if step]
     window = {"request_id": str(request.id), "channel_id": ROOM, "message_id": CARD}
     where: dict[str, Any] = (
         {"channel": {"id": ROOM}, "message": {"ts": CARD}, "trigger_id": "t"}
         if pressed.label == "Review"
         else {"channel": {"id": ROOM}, "container": {"message_ts": OWN_CARD}}
-        if by == MAYA
+        if own
         else {"view": {"id": "V1", "private_metadata": json.dumps(window)}}
     )
     w.sent.clear()
@@ -161,7 +174,9 @@ async def press(w: World, request: AccessRequest, pressed: Button, *, by: str = 
     return Screen(words.replace("*", "").splitlines(), _buttons(blocks))
 
 
-async def _press_discord(w: World, button: Button, by: str) -> Screen:
+async def _press_discord(
+    w: World, button: Button, by: str, own: bool, while_answered: Step, while_sent: Step
+) -> Screen:
     admin = SimpleNamespace(
         id=int(by), display_name="Ada",
         guild_permissions=SimpleNamespace(
@@ -169,24 +184,30 @@ async def _press_discord(w: World, button: Button, by: str) -> Screen:
         ),
     )  # fmt: skip
     guild = SimpleNamespace(
-        id=int(GUILD), name="Acme", owner_id=int(ADMIN), get_member=lambda _id: admin
-    )
-    pressed = MagicMock()
+        id=int(GUILD), name="Acme", owner_id=int(ADMIN),
+        get_member=lambda _id: admin if w.members_known else None,
+        fetch_member=AsyncMock(return_value=admin),
+    )  # fmt: skip
+    w.pressed = pressed = MagicMock()
     pressed.data = {"custom_id": button.id}
-    pressed.message.id = int(CARD if button.label == "Review" else OWN_CARD if by == MAYA else 1)
+    pressed.message.id = int(CARD if button.label == "Review" else OWN_CARD if own else 1)
     pressed.channel_id, pressed.user.id = int(THREAD), int(by)
     pressed.client = discord.Client(intents=discord.Intents.none())
     pressed.client.get_guild = lambda _id: guild
     pressed.response.defer = AsyncMock()
-    pressed.edit_original_response = pressed.response.edit_message = AsyncMock()
+    pressed.edit_original_response = AsyncMock(side_effect=while_answered)
+    pressed.response.edit_message = AsyncMock(side_effect=while_answered)
     pressed.response.send_message = AsyncMock()
-    pressed.followup.send = AsyncMock()
+    pressed.followup.send = AsyncMock(side_effect=while_sent)
     w.shown.clear()
     assert await discord_cards.handle_request_card(pressed, w.adapter)
-    pressed.response.send_message.assert_not_awaited()
+    if not own:
+        pressed.response.send_message.assert_not_awaited()
     [screen, *_] = [
+        *pressed.response.send_message.await_args_list,
         *pressed.followup.send.await_args_list,
         *pressed.edit_original_response.await_args_list,
+        *pressed.response.edit_message.await_args_list,
     ]
     components = screen.kwargs["view"].to_components()
     words = "\n".join(component_text(components))
@@ -240,7 +261,7 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
     elif first == "declines":
         assert await press(world, request, adas.button("Decline")) == Screen(["Declined."])
     elif first == "cancels":
-        done = await press(world, request, _cancel(world, request), by=MAYA)
+        done = await press(world, request, _cancel(world, request), by=MAYA, own=True)
         assert done == Screen(["Request cancelled."])
     else:
         status = "'expired'" if first == "expires" else "status"

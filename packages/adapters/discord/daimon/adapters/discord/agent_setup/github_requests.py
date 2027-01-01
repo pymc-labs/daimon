@@ -6,6 +6,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import aiohttp
+import structlog
 from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
@@ -19,17 +21,18 @@ from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.discord_card import component_text
 from daimon.core.dm_access import private_chat_over
-from daimon.core.github_connect_cards import CONNECT_GITHUB_EMOJI, resolve_connect_card
+from daimon.core.github_connect_cards import resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
 from daimon.core.github_request_cards import dm_card_parts, dm_card_repos, dm_card_server
 from daimon.core.github_request_decisions import (
-    DECLINED,
     WAITING,
     ConnectOrigin,
+    RequesterUpdate,
     added_text,
     approve_connected,
     approve_with_connect,
     decline,
+    write_requester_card,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.operation_policy import TargetFacts, decide_operation
@@ -56,21 +59,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import discord
 
+log = structlog.get_logger(__name__)
+
+
+def _requester_view(request_id: uuid.UUID, update: RequesterUpdate) -> discord.ui.LayoutView:
+    # A persistent id: the bot's listener answers it after any restart.
+    cancel: discord.ui.Button[Any] = discord.ui.Button(
+        label="Cancel request", custom_id=f"github_request:{request_id}:cancel"
+    )
+    return github_card(update.text, controls=card_rows([cancel] if update.can_cancel else []))
+
 
 async def update_requester_card(
-    client: discord.Client,
-    runtime: DiscordRuntime,
-    request_id: uuid.UUID,
-    *,
-    text: str,
-    can_cancel: bool,
-    link_url: str | None = None,
-    skip_account_id: uuid.UUID | None = None,
+    client: discord.Client, runtime: DiscordRuntime, request_id: uuid.UUID
 ) -> None:
-    """Keep the asker's in-thread card in step with an admin decision."""
+    """Make the asker's in-thread card say how their request stands now.
+
+    A card or thread that is gone, or that Daimon can't reach, is tried once and leaves a log
+    line. The decision stands."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
-        if request is None or request.requester_account_id == skip_account_id:
+        if request is None:
             return
         delivery = await get_delivery(
             session,
@@ -78,51 +87,26 @@ async def update_requester_card(
             request_id=request.id,
             recipient_account_id=request.requester_account_id,
         )
-    if delivery is None or delivery.message_id is None:
+    thread_id = real_thread_id(request.thread_id)
+    if delivery is None or delivery.message_id is None or thread_id is None:
         return
-    try:
-        thread = await client.fetch_channel(int(request.thread_id))
-        if not isinstance(thread, discord.Thread):
-            return
-        buttons: list[discord.ui.Item[discord.ui.LayoutView]] = []
-        if link_url:
-            buttons.append(
-                discord.ui.Button(
-                    label="Connect GitHub",
-                    emoji=CONNECT_GITHUB_EMOJI,
-                    custom_id=f"github_request:{request.id}:link",
-                )
+    message_id = delivery.message_id
+
+    async def write(update: RequesterUpdate) -> bool:
+        try:
+            thread = await client.fetch_channel(int(thread_id))
+            if not isinstance(thread, discord.Thread):
+                return False
+            await thread.get_partial_message(int(message_id)).edit(
+                **card_edit(_requester_view(request_id, update)),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
-        if can_cancel:
-            buttons.append(
-                discord.ui.Button(
-                    label="Cancel request",
-                    custom_id=f"github_request:{request.id}:cancel",
-                )
-            )
-        # Persistent ids: the bot's listener answers these after any restart.
-        controls = card_rows(buttons)
-        card = (
-            await resolve_connect_card(
-                runtime.sessionmaker,
-                runtime.settings,
-                tenant_id=request.tenant_id,
-                platform="discord",
-                workspace_id=str(thread.guild.id),
-                agent_name=request.agent_name,
-                agent_id=request.ma_agent_id,
-            )
-            if link_url
-            else None
-        )
-        view = (
-            connect_card(card, controls=controls) if card else github_card(text, controls=controls)
-        )
-        await thread.get_partial_message(int(delivery.message_id)).edit(
-            **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
-        )
-    except (discord.HTTPException, ValueError):
-        return
+        except (discord.DiscordException, aiohttp.ClientError, OSError, ValueError) as error:
+            log.info("discord.github_request.card_not_changed", error=str(error))
+            return False
+        return True
+
+    await write_requester_card(runtime.sessionmaker, request_id, write)
 
 
 async def connected_names(session: AsyncSession, request: AccessRequest) -> list[str]:
@@ -376,6 +360,33 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         else:
             await interaction.response.edit_message(**card_edit(view))
 
+    own_card = (
+        not shared_action
+        and principal is not None
+        and principal.account_id == request.requester_account_id
+    )
+
+    async def show_result(view: discord.ui.LayoutView) -> None:
+        """After a decision: a private card says what was pressed, the requester's own card how
+        the request stands. Without an outcome that card stays, and the presser gets a notice."""
+        if not own_card:
+            await edit_card(view)
+            return
+
+        async def write(update: RequesterUpdate) -> bool:
+            nonlocal deferred
+            await edit_card(_requester_view(request_id, update))
+            deferred = True
+            return True
+
+        written = await write_requester_card(runtime.sessionmaker, request_id, write)
+        if not written and action != "connect":  # The link answers a Connect.
+            await reply("This request is unavailable.")
+
+    async def update_other_card() -> None:
+        if not own_card:
+            await update_requester_card(interaction.client, runtime, request_id)
+
     async def refusal(error: ValueError) -> None:
         await reply(safe_github_error(error))
 
@@ -524,7 +535,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 request_id=request_id,
                 account_id=principal.account_id,
             )
-        await edit_card(
+        await show_result(
             github_card("Request cancelled." if cancelled else "This request is unavailable.")
         )
         return True
@@ -576,16 +587,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         except ValueError as error:
             await refusal(error)
             return True
-        await edit_card(github_card("Declined." if declined else "This request is unavailable."))
+        await show_result(github_card("Declined." if declined else "This request is unavailable."))
         if declined:
-            await update_requester_card(
-                interaction.client,
-                runtime,
-                request_id,
-                text=DECLINED.text,
-                can_cancel=DECLINED.can_cancel,
-                skip_account_id=principal.account_id,
-            )
+            await update_other_card()
         return True
     if action == "approve":
         try:
@@ -598,20 +602,13 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         except ValueError as error:
             await refusal(error)
             return True
-        await edit_card(
+        await show_result(
             github_card(
                 added_text(request.agent_name) if approved else "This request is unavailable."
             )
         )
         if approved:
-            await update_requester_card(
-                interaction.client,
-                runtime,
-                request_id,
-                text=added_text(request.agent_name),
-                can_cancel=False,
-                skip_account_id=principal.account_id,
-            )
+            await update_other_card()
         return True
     try:
         url, changed = await approve_with_connect(
@@ -641,7 +638,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     from daimon.adapters.discord.agent_setup.github_home import connect_button
 
     # The link the presser waits for comes after this card.
-    await as_notice(lambda: edit_card(github_card(WAITING.text)), call="discord.waiting_card")
+    await as_notice(lambda: show_result(github_card(WAITING.text)), call="discord.waiting_card")
     card = await resolve_connect_card(
         runtime.sessionmaker,
         runtime.settings,
@@ -654,12 +651,5 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     await interaction.followup.send(
         view=connect_card(card, controls=card_rows([connect_button(url)])), ephemeral=True
     )
-    await update_requester_card(
-        interaction.client,
-        runtime,
-        request_id,
-        text=WAITING.text,
-        can_cancel=WAITING.can_cancel,
-        skip_account_id=principal.account_id,
-    )
+    await update_other_card()
     return True
