@@ -66,13 +66,14 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
         )
     member = SimpleNamespace(
         id=99,
+        display_name="Admin",
         guild_permissions=SimpleNamespace(administrator=True, manage_guild=True),
     )
 
     def get_member(_id: int) -> SimpleNamespace:
         return member
 
-    guild = SimpleNamespace(owner_id=1, get_member=get_member)
+    guild = SimpleNamespace(name="Team", owner_id=1, get_member=get_member)
     interaction = MagicMock()
     interaction.data = {
         "custom_id": f"github_request:{request.id}:{action}"
@@ -87,7 +88,7 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
     interaction.response.edit_message = AsyncMock()
     interaction.edit_original_response = AsyncMock()
     interaction.followup.send = AsyncMock()
-    runtime = SimpleNamespace(sessionmaker=committing_sessionmaker)
+    runtime = SimpleNamespace(sessionmaker=committing_sessionmaker, settings=None, anthropic=None)
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     if surface == "shared":
         interaction.response.defer.assert_awaited_once()

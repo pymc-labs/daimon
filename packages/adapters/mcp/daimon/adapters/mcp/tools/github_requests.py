@@ -43,7 +43,7 @@ from daimon.core.github_request_cards import (
     dm_admin_step_card,
     requester_card,
 )
-from daimon.core.github_request_decisions import RETRY_TEXT
+from daimon.core.github_request_decisions import RETRY_TEXT, choices_now
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.accounts import key_share_lock_account
 from daimon.core.stores.domain import TurnOriginRow
@@ -523,7 +523,6 @@ async def _request_as_main(
         auth,
         origin=origin,
         request=request,
-        connected=connected,
         grant=grant,
         own_access=own_access,
     )
@@ -535,7 +534,6 @@ async def _deliver_saved_admin_wait(
     *,
     origin: TurnOriginRow,
     request: AccessRequest,
-    connected: AuthorizedRepo | None,
     grant: AgentGrant | None,
     own_access: bool,
 ) -> GitHubRequestResult:
@@ -546,7 +544,7 @@ async def _deliver_saved_admin_wait(
     asker_is_admin = auth.admin_for()
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
 
-    async def show(card: Callable[[], RequestCard]) -> bool:
+    async def show(card: Callable[[], RequestCard | Awaitable[RequestCard]]) -> bool:
         return await _show_asker_card(runtime, auth, origin, card, on=request.id)
 
     if in_dm and request.status == "waiting_github":
@@ -555,19 +553,20 @@ async def _deliver_saved_admin_wait(
             message="The card here still waits for you to confirm on GitHub.",
             request_id=request.id,
         )
-    connected_names = (connected.repo_full_name,) if connected is not None else ()
-    ability: Literal["write"] = "write"
     if asker_is_admin:
-        shown = await show(
-            lambda: requester_card(
-                request,
-                connected_names=connected_names,
-                asker_is_admin=True,
-                needs_more_ability=grant is not None,
-                ability=ability,
-                in_dm=in_dm,
+
+        async def own_card() -> RequestCard:
+            # The agent of the request is the one whose turn this is.
+            choices = await choices_now(
+                runtime.session_factory, request_id=request.id, account_id=origin.account_id
             )
-        )
+            if choices is None:
+                raise ToolError("GitHub request disappeared.")
+            return requester_card(
+                request, choices=choices, needs_more_ability=grant is not None, in_dm=in_dm
+            )
+
+        shown = await show(own_card)
         command = "/github connect" if origin.platform == "discord" else "/github"
         return GitHubRequestResult(
             status="waiting",
@@ -628,9 +627,7 @@ async def _deliver_saved_admin_wait(
         nonlocal said
         card = requester_card(
             updated,
-            connected_names=(),
-            asker_is_admin=False,
-            ability=ability,
+            choices=None,
             admin_status=(
                 "unseen"
                 if not seen
@@ -975,7 +972,6 @@ async def _request_as_person(
         auth,
         origin=origin,
         request=request,
-        connected=connected,
         grant=grant,
         own_access=True,
     )

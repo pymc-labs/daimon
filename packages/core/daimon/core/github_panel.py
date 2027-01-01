@@ -40,6 +40,7 @@ from daimon.core.stores.github_panel_grants import (
     stage_panel_grant,
 )
 from daimon.core.stores.github_request_choices import (
+    AGENT_GONE_TEXT,
     CONNECT_FIRST_TEXT,
     OWN_CONNECTION_TEXT,
     UNKNOWN_ADMIN_TEXT,
@@ -221,6 +222,7 @@ _PUBLIC_ERRORS = frozenset(
         PINNED_AGENT_MESSAGE,
         SERVER_WIDE_GRANT_MESSAGE,
         PERSON_WAIT_ERROR,
+        AGENT_GONE_TEXT,
         CONNECT_FIRST_TEXT,
         OWN_CONNECTION_TEXT,
         UNKNOWN_ADMIN_TEXT,

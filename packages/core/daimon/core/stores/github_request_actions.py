@@ -34,6 +34,7 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_lock_order import WorkspaceLock, acquire_github_locks
 from daimon.core.stores.github_panel_grants import activate_grants, stage_panel_grant
 from daimon.core.stores.github_request_choices import (
+    AgentState,
     RequestOver,
     admin_choices,
     request_refusal,
@@ -339,6 +340,7 @@ async def approve_connected_request(
     request_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime | None = None,
+    agent: AgentState = "unknown",
 ) -> bool:
     """Add every requested connected repo with today's limits, then resume once.
 
@@ -365,7 +367,7 @@ async def approve_connected_request(
         request.requester_account_id,
     ):
         return False
-    choices = await admin_choices(session, request, account_id=account_id, now=current)
+    choices = await admin_choices(session, request, account_id=account_id, now=current, agent=agent)
     if not await _goes_through(session, request, choices.refused.get("approve"), current):
         return False
     for repo in choices.addable:
@@ -415,6 +417,7 @@ async def approve_connection_request(
     request_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime | None = None,
+    agent: AgentState = "unknown",
 ) -> bool:
     """Remember the one admin decision while GitHub confirmation is pending.
 
@@ -426,7 +429,7 @@ async def approve_connection_request(
     current = now or datetime.now(UTC)
     if request is None:
         return False
-    choices = await admin_choices(session, request, account_id=account_id, now=current)
+    choices = await admin_choices(session, request, account_id=account_id, now=current, agent=agent)
     if not await _goes_through(session, request, choices.refused.get("connect"), current):
         return False
     request.status = "waiting_github"
