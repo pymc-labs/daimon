@@ -31,7 +31,10 @@ from daimon.core.session_snapshot import (
     SessionSnapshot,
     snapshot_from_created_session,
 )
-from daimon.core.sessions import create_session
+from daimon.core.sessions import (
+    _needs_github_router,  # pyright: ignore[reportPrivateUsage]
+    create_session,
+)
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -292,6 +295,21 @@ async def test_other_sessions_stay_direct(
     (body,) = harness.bodies
     assert MA_METADATA_KEY_GITHUB_TRANSPORT not in (body.get("metadata") or {})
     assert _ROUTER_URL not in json.dumps(body)
+
+
+def test_a_refused_address_does_not_count_towards_routing() -> None:
+    """Both installations must keep a repo; only the exact refused address drops one."""
+    rows: Any = _TWO_INSTALLATIONS[0]
+    assert {
+        refused: _needs_github_router(
+            (rows, None, None, (f"https://github.com/{refused}",)),
+            agent=_github_agent(), enabled=True, public_url=_PUBLIC_URL,
+        )
+        for refused in ("other/repo", "acme/app", "client-org/product", "Client-Org/product")
+    } == {
+        "other/repo": True, "acme/app": False, "client-org/product": False,
+        "Client-Org/product": True,
+    }  # fmt: skip
 
 
 async def test_a_failed_bearer_write_closes_the_record_and_stays_direct(

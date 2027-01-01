@@ -9,6 +9,7 @@ press on the card does is tested with the Discord adapter.
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import re
 import uuid
@@ -16,14 +17,17 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
+from urllib.parse import parse_qs, urlparse
 
 import asyncpg
 import discord.http
+import httpx
 import pytest
 from aiohttp import ClientConnectionError
 from aioresponses import CallbackResult, aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import github_requests
 from daimon.adapters.mcp.tools.github_request_delivery import (
@@ -35,11 +39,14 @@ from daimon.adapters.mcp.tools.github_requests import (
     request_github_access_impl,
 )
 from daimon.adapters.scheduler.github_requests_resume import resume_github_requests
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.config import HubSettings
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.github_request_decisions import approve_connected
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -54,6 +61,7 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_linked_request_outcomes import commit_linked_request
 from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.github_person_identity import pair, unpair_person
+from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
@@ -69,8 +77,11 @@ from daimon.testing.factories import (
     make_tenant_github_repo,
 )
 from daimon.testing.hang_limit import hang_limit
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from starlette.applications import Starlette
+from starlette.routing import Route
 
 from .test_own_dm_cards import _github_runtime, _turn, _words
 from .test_own_dm_cards import chat as chat
@@ -106,11 +117,21 @@ class Dm:
         return _words(self.cards[card])
 
     def buttons(self, card: str = "9101") -> dict[str, str]:
-        found = re.findall(
-            r'"custom_id": "github_request:[^:"]+:(\w+)"[^}]*?"label": "([^"]+)"',
-            json.dumps(self.cards[card], sort_keys=True),
-        )
-        return {label: action for action, label in found}
+        """Every button on the card: its label, and the action it runs or the page it opens."""
+        found: dict[str, str] = {}
+        todo: list[Any] = [self.cards[card]]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, list):
+                todo.extend(cast("list[Any]", node))
+            elif isinstance(node, dict):
+                part = cast("dict[str, Any]", node)
+                todo.extend(part.values())
+                if part.get("type") == discord.ComponentType.button.value:
+                    assert part["label"] not in found, "two buttons read the same"
+                    target = str(part.get("url") or part["custom_id"])
+                    found[part["label"]] = re.sub(r"^github_request:[^:]+:", "", target)
+        return found
 
 
 @pytest.fixture
@@ -1282,3 +1303,178 @@ async def test_a_wait_cancelled_meanwhile_keeps_its_card(
         rows = (await session.execute(text("SELECT status FROM github_access_requests"))).all()
         queued = await session.scalar(text("SELECT count(*) FROM task_continuations"))
     assert [row.status for row in rows] == ["cancelled"] and queued == 0
+
+
+def _agent_id(dm: Dm) -> uuid.UUID:
+    return derive_agent_uuid(
+        tenant_id=dm.auth.tenant_id, ma_agent_id=dm.origin.responder_ma_agent_id
+    )
+
+
+async def connect_for(dm: Dm, **limits: str) -> None:
+    """`SITE` is connected for this `agent` alone, for the whole `server`, or both."""
+    async with dm.runtime.session_factory.begin() as session:
+        await github_app_installations.upsert(
+            session, installation_id=701, account_login="acme", repo_full_names=[SITE]
+        )
+        for scope, limit in limits.items():
+            scope_agent_id = {"agent": _agent_id(dm), "server": None}[scope]
+            await make_tenant_github_repo(
+                session, tenant_id=dm.auth.tenant_id, repo_id=701, full_name=SITE,
+                installation_id=701, scope_agent_id=scope_agent_id,
+            )  # fmt: skip
+            await session.execute(
+                text(
+                    "UPDATE tenant_github_repos SET max_access = :limit "
+                    "WHERE scope_agent_id IS NOT DISTINCT FROM :agent"
+                ),
+                {"limit": limit, "agent": scope_agent_id},
+            )
+
+
+async def make_admin(dm: Dm) -> uuid.UUID:
+    async with dm.runtime.session_factory.begin() as session:
+        tenant = await get_tenant(session, dm.auth.tenant_id)
+        assert tenant is not None
+        account = await make_account(session, tenant=tenant)
+        await set_role(session, account.id, Role.ADMIN)
+    return account.id
+
+
+async def sign_in(dm: Dm) -> str:
+    """Maya opens her link and signs in at Discord and GitHub; the page she ends on."""
+
+    def vendor(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "/api/oauth2/token": {"access_token": "discord-access"},
+                "/api/users/@me": {"id": "42"},
+                "/login/oauth/access_token": {
+                    "access_token": "github-access",
+                    "refresh_token": "github-refresh",
+                    "expires_in": 28800,
+                    "refresh_token_expires_in": 15897600,
+                },
+                "/user": {"id": 17, "login": "maya"},
+            }[request.url.path],
+        )
+
+    assert dm.runtime.fernet is not None
+    async with dm.runtime.session_factory.begin() as session:
+        url = await mint_link(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            platform="discord", platform_user_id="42", root_url="https://mcp.test",
+        )  # fmt: skip
+    start, platform_callback, github_callback = build_personal_link_routes(
+        settings=dm.runtime.settings.model_copy(
+            update={
+                "hub": HubSettings(
+                    discord_client_id="discord-client",
+                    discord_client_secret=SecretStr("discord-secret"),
+                )
+            }
+        ),
+        sessionmaker=dm.runtime.session_factory,
+        fernet=dm.runtime.fernet,
+        runtime=dm.runtime,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(vendor)),
+    )
+    app = Starlette(
+        routes=[
+            Route("/oauth/github/link/platform-callback", platform_callback),
+            Route("/oauth/github/link/{token}", start),
+            Route("/oauth/github/callback", github_callback),
+        ]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://mcp.test"
+    ) as browser:
+        page = await browser.get(url)
+        for path in ("/oauth/github/link/platform-callback", "/oauth/github/callback"):
+            state = parse_qs(urlparse(page.headers["location"]).query)["state"][0]
+            page = await browser.get(path, params={"state": state, "code": "code"})
+    assert page.status_code == 200
+    heading = re.search(r"<h1>(.*?)</h1>", page.text)
+    assert heading is not None
+    return html.unescape(heading[1])
+
+
+@pytest.mark.parametrize("room", [False, True], ids=["direct message", "thread"])
+@pytest.mark.parametrize(
+    ("limits", "pinned"),
+    [
+        ({"server": "write"}, False),
+        ({"agent": "write"}, False),
+        ({"agent": "write"}, True),
+        ({"agent": "write", "server": "write"}, True),
+    ],
+    ids=["for the server", "for this agent", "for a pinned agent", "for both, pinned"],
+)
+async def test_an_approved_request_goes_on_when_its_asker_signs_in(
+    person_dm: Dm, chat: Any, limits: dict[str, str], pinned: bool, room: bool
+) -> None:  # fmt: skip
+    """However the repo is connected to the agent, the admin's approval holds after sign-in."""
+    dm = person_dm
+    await connect_for(dm, **limits)
+    async with dm.runtime.session_factory.begin() as session:
+        if room:
+            chat.type = 11
+            await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
+        if pinned:
+            await set_access_policy(
+                session, tenant_id=dm.auth.tenant_id,
+                policy=TenantAccessPolicy(agent_rules={"Researcher": AgentRule(runs_in=("9",))}),
+            )  # fmt: skip
+    first = await dm.ask()
+    assert first.request_id is not None
+    assert await approve_connected(
+        dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
+        request_id=first.request_id, account_id=await make_admin(dm),
+    )  # fmt: skip
+    second = await dm.ask()  # The woken turn asks again and learns that Maya has to sign in.
+    assert (second.status, second.request_id) == ("personal_link", first.request_id)
+    card = "9102" if room else "9101"  # In a thread the admins' card is posted first.
+    assert dm.buttons(card) == {"Link GitHub": "link", "Cancel request": "cancel"}
+
+    page = await sign_in(dm)
+
+    async with dm.runtime.session_factory() as session:
+        saved = await lookup_request(session, request_id=first.request_id)
+        queued = await get_continuation(session, idempotency_key=first.request_id)
+    assert saved is not None
+    assert (page, saved.status, queued is not None) == (
+        "Linked as @maya. You can close this tab; your request is continuing.",
+        "ready",
+        True,
+    )
+    assert "✓ Linked as @maya" in dm.words(card) and dm.buttons(card) == {}
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [{"agent": "read"}, {"agent": "read", "server": "write"}],
+    ids=["for this agent", "for both, the server's allows writing"],
+)
+async def test_a_sign_in_does_not_go_on_with_a_repo_the_agent_can_only_read(
+    person_dm: Dm, limits: dict[str, str]
+) -> None:
+    """The grant allows writing, but the agent's own connection stops at reading."""
+    dm = person_dm
+    await connect_for(dm, **limits)
+    first = await dm.ask()
+    assert first.request_id is not None
+    async with dm.runtime.session_factory.begin() as session:
+        await github_access.stage_grant(
+            session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=701,
+            baseline_access="write", ceiling_access="write",
+            granted_by_account_id=dm.auth.account_id,
+        )  # fmt: skip
+    page = await sign_in(dm)
+    assert page == "This GitHub account doesn't have access to what this request needs."
+    async with dm.runtime.session_factory() as session:
+        saved = await lookup_request(session, request_id=first.request_id)
+        queued = await get_continuation(session, idempotency_key=first.request_id)
+    assert saved is not None and saved.status == "open" and queued is None
+    assert "This GitHub account doesn't have access to what this request needs." in dm.words()
+    assert dm.buttons() == {"Use another GitHub account": "link", "Cancel request": "cancel"}
