@@ -115,9 +115,24 @@ def test_grant_admission_error_copy_is_safe_to_show(error_type: type[ValueError]
     assert safe_github_error(error_type(message)) == message
 
 
-def test_person_wait_refusal_is_safe_to_show() -> None:
-    message = "This request isn't waiting for an admin."
+@pytest.mark.parametrize(
+    "message",
+    [
+        "This request isn't waiting for an admin.",
+        "This agent only works in some channels, so it can't use the shared repos. "
+        "Ask whoever runs Daimon here to connect repos for it.",
+        "Connect the repo first.",
+        "A change waiting to be saved can't be used. Review your choices.",
+        "The access settings here could not be read, so nothing was changed. "
+        "Ask an admin to check them.",
+    ],
+    ids=["person wait", "channels", "connect first", "invalid change", "unreadable"],
+)
+def test_a_known_refusal_is_safe_to_show(message: str) -> None:
     assert safe_github_error(ValueError(message)) == message
+    assert safe_github_error(ValueError(f"internal: {message}")) == (
+        "GitHub didn't answer. Try again in a minute."
+    )
 
 
 async def _setup(

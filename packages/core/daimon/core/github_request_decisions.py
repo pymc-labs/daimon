@@ -15,15 +15,16 @@ from datetime import datetime
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
 from daimon.core.github_panel import connect_link, sync_connect_admin
-from daimon.core.stores.github_access_requests import AccessRequest, decline_admin_request
+from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
+    decline_admin_request,
 )
+from daimon.core.stores.github_request_choices import WAITING_TEXT
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-WAITING_TEXT = "Waiting for GitHub confirmation."
 DECLINED_TEXT = "An admin declined GitHub access for this request."
 RETRY_TEXT = "This request couldn't be saved just now. Try the button again."
 
@@ -62,14 +63,9 @@ DECLINED = RequesterUpdate(DECLINED_TEXT, can_cancel=True)
 async def decline(
     sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, request: AccessRequest
 ) -> bool:
-    """Decline a request still in the status the admin saw."""
+    """Decline a request that still waits for an admin."""
     async with _decision_transaction(sessionmaker) as session:
-        return await decline_admin_request(
-            session,
-            tenant_id=tenant_id,
-            request_id=request.id,
-            expected=request.status,
-        )
+        return await decline_admin_request(session, tenant_id=tenant_id, request_id=request.id)
 
 
 async def approve_connected(

@@ -28,14 +28,14 @@ from daimon.core.stores.github_access_requests import (
     handed_out_for_turn,
     is_person_wait,
     lock_open_request,
-    require_admin_wait,
     retire_open_request,
 )
 from daimon.core.stores.github_lock_order import WorkspaceLock, acquire_github_locks
-from daimon.core.stores.github_panel_grants import (
-    activate_grants,
-    load_grants_panel,
-    stage_panel_grant,
+from daimon.core.stores.github_panel_grants import activate_grants, stage_panel_grant
+from daimon.core.stores.github_request_choices import (
+    RequestOver,
+    admin_choices,
+    request_refusal,
 )
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.tenants import live_tenant_ids
@@ -271,18 +271,74 @@ async def settle_wait_before_answer(
     return SettledWait(ended=ended)
 
 
-async def _lock_approval_admin(
+async def _hold_admin(
     session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
-) -> bool:
-    """Verify and hold approval authority after the approval's other locks."""
-    return bool(
-        await session.scalar(
-            select(Account.id)
-            .where(
-                Account.id == account_id, Account.tenant_id == tenant_id, Account.role == "admin"
-            )
-            .with_for_update(read=True)
+) -> None:
+    """Hold the deciding account's row, so that its role stays as `admin_choices` reads it."""
+    await session.scalar(
+        select(Account.id)
+        .where(Account.id == account_id, Account.tenant_id == tenant_id)
+        .with_for_update(read=True)
+    )
+
+
+async def _locked_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    now: datetime | None,
+    repo_ids: frozenset[int] = frozenset(),
+) -> GitHubAccessRequest | None:
+    """Hold the request, and the connections of the repos its approval saves.
+
+    One that the release before this one finished is closed here, for Approve, Connect and Decline.
+    A confirmation closes it in `finish_confirmed_requests`."""
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        repository_ids=repo_ids,
+        repository_query=(
+            select(TenantGitHubRepo)
+            .where(TenantGitHubRepo.tenant_id == tenant_id, TenantGitHubRepo.repo_id.in_(repo_ids))
+            .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id)
         )
+        if repo_ids
+        else None,
+        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+    )
+    request = locked.requests[0] if locked.requests else None
+    if request is None or request.tenant_id != tenant_id:
+        return None
+    await finished_by_release_before(session, request, now=now or datetime.now(UTC))
+    return request
+
+
+def _goes_through(refusal: ValueError | None) -> bool:
+    """False when the request no longer waits for it. Raises any other refusal, in public words."""
+    if refusal is None:
+        return True
+    if isinstance(refusal, RequestOver):
+        return False
+    raise refusal
+
+
+async def _repo_ids_to_lock(session: AsyncSession, request: GitHubAccessRequest) -> frozenset[int]:
+    """Every repo an approval may save: the ones asked for, and the agent's waiting changes."""
+    names = {name.casefold() for name in request.repo_names}
+    connected = await session.execute(
+        select(TenantGitHubRepo.repo_id, TenantGitHubRepo.repo_full_name).where(
+            TenantGitHubRepo.tenant_id == request.tenant_id
+        )
+    )
+    waiting = await session.scalars(
+        select(AgentGitHubGrantDraft.repo_id).where(
+            AgentGitHubGrantDraft.tenant_id == request.tenant_id,
+            AgentGitHubGrantDraft.agent_id == request.agent_id,
+        )
+    )
+    return frozenset(
+        {*waiting, *(repo_id for repo_id, name in connected if name.casefold() in names)}
     )
 
 
@@ -300,74 +356,30 @@ async def approve_connected_request(
     lock the decision waits for.
     """
     await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-    actor = await session.get(Account, account_id)
-    if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
-        raise ValueError("Only an admin can approve this request.")
-    # Read enough to name every repo lock before taking the request row lock.
-    request = await session.get(GitHubAccessRequest, request_id)
-    if request is not None and request.tenant_id == tenant_id:
-        require_admin_wait(request)
-    if (
-        request is None
-        or request.tenant_id != tenant_id
-        or request.status != "open"
-        or request.expires_at <= (now or datetime.now(UTC))
-    ):
+    asked = await session.get(GitHubAccessRequest, request_id)
+    if asked is None or asked.tenant_id != tenant_id:
         return False
-    requester = await session.get(Account, request.requester_account_id)
-    if requester is None or requester.tenant_id != tenant_id:
-        return False
-    expected_target = (request.agent_id, request.ma_agent_id, request.requester_account_id)
-    panel = await load_grants_panel(
-        session, tenant_id=tenant_id, agent_id=request.agent_id, agent_name=request.agent_name
-    )
-    selected = [
-        next(
-            (repo for repo in panel.repos if repo.full_name.casefold() == name.casefold()),
-            None,
-        )
-        for name in request.repo_names
-    ]
-    if any(repo is None for repo in selected):
-        raise ValueError("Connect the repo first.")
-    draft_ids = set(
-        await session.scalars(
-            select(AgentGitHubGrantDraft.repo_id).where(
-                AgentGitHubGrantDraft.tenant_id == tenant_id,
-                AgentGitHubGrantDraft.agent_id == request.agent_id,
-            )
-        )
-    )
-    repo_ids = draft_ids | {repo.repo_id for repo in selected if repo is not None}
-    locked = await acquire_github_locks(
+    # The agent can be moved to another id during the wait; the locks are for this one.
+    target = (asked.agent_id, asked.ma_agent_id, asked.requester_account_id)
+    request = await _locked_request(
         session,
         tenant_id=tenant_id,
-        repository_ids=frozenset(repo_ids),
-        repository_query=(
-            select(TenantGitHubRepo)
-            .where(TenantGitHubRepo.tenant_id == tenant_id, TenantGitHubRepo.repo_id.in_(repo_ids))
-            .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id)
-        ),
-        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
+        request_id=request_id,
+        now=now,
+        repo_ids=await _repo_ids_to_lock(session, asked),
     )
-    request = locked.requests[0] if locked.requests else None
-    still_admin = await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id)
+    await _hold_admin(session, tenant_id=tenant_id, account_id=account_id)
     current = now or datetime.now(UTC)
-    if (
-        request is None
-        or request.tenant_id != tenant_id
-        or (request.agent_id, request.ma_agent_id, request.requester_account_id) != expected_target
-        or request.status != "open"
-        or request.expires_at <= current
+    if request is None or target != (
+        request.agent_id,
+        request.ma_agent_id,
+        request.requester_account_id,
     ):
         return False
-    require_admin_wait(request)
-    if not still_admin:
-        raise ValueError("Only an admin can approve this request.")
-    if await finished_by_release_before(session, request, now=current):
+    choices = await admin_choices(session, request, account_id=account_id, now=current)
+    if not _goes_through(choices.refused.get("approve")):
         return False
-    for repo in selected:
-        assert repo is not None
+    for repo in choices.addable:
         ceiling: Literal["write"] = "write"
         await stage_panel_grant(
             session,
@@ -402,7 +414,7 @@ async def approve_connected_request(
         outcome="allowed",
         reason="admin approved waiting GitHub request",
         occurred_at=current,
-        github_repo_ids=[repo.repo_id for repo in selected if repo is not None],
+        github_repo_ids=[repo.repo_id for repo in choices.addable],
     )
     return True
 
@@ -420,29 +432,13 @@ async def approve_connection_request(
     `now` as for `approve_connected_request`.
     """
     await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-    actor = await session.get(Account, account_id)
-    if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
-        raise ValueError("Only an admin can connect repos.")
-    locked = await acquire_github_locks(
-        session,
-        tenant_id=tenant_id,
-        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
-    )
-    request = locked.requests[0] if locked.requests else None
-    still_admin = await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id)
+    request = await _locked_request(session, tenant_id=tenant_id, request_id=request_id, now=now)
+    await _hold_admin(session, tenant_id=tenant_id, account_id=account_id)
     current = now or datetime.now(UTC)
-    if request is not None and request.tenant_id == tenant_id:
-        require_admin_wait(request)
-    if (
-        request is None
-        or request.tenant_id != tenant_id
-        or request.status != "open"
-        or request.expires_at <= current
-    ):
+    if request is None:
         return False
-    if not still_admin:
-        raise ValueError("Only an admin can connect repos.")
-    if await finished_by_release_before(session, request, now=current):
+    choices = await admin_choices(session, request, account_id=account_id, now=current)
+    if not _goes_through(choices.refused.get("connect")):
         return False
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
@@ -460,6 +456,29 @@ async def approve_connection_request(
         reason="admin approved waiting GitHub connection",
         occurred_at=current,
     )
+    return True
+
+
+async def decline_admin_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    now: datetime | None = None,
+) -> bool:
+    """End a request that still waits for an admin. One that is over stays as it is.
+
+    It rests on the locked request alone, so an admin can always end a request: also when its
+    repos, its agent or the access settings can't be read.
+    """
+    request = await _locked_request(session, tenant_id=tenant_id, request_id=request_id, now=now)
+    current = now or datetime.now(UTC)
+    if request is None:
+        return False
+    if not _goes_through(await request_refusal(session, request, now=current)):
+        return False
+    request.status = "declined"
+    request.updated_at = current
     return True
 
 
@@ -496,6 +515,8 @@ async def finish_confirmed_requests(
     rows = [row for row in locked.requests if row.expires_at > now]
     count = 0
     for row in rows:
+        if await finished_by_release_before(session, row, now=now):
+            continue
         # A different confirmed ability or a still-missing repo needs a new decision.
         row.status = "open"
         row.approved_by_account_id = None

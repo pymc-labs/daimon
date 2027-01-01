@@ -1,0 +1,286 @@
+"""What an admin can decide about a GitHub access request now.
+
+Approve and Connect ask `admin_choices` under their locks. Decline asks its first step,
+`request_refusal`. The existing review screens do not yet read this answer.
+
+A request that the release before finished but left open is over for this read, for Approve,
+Connect and Decline, and for a GitHub confirmation. `left_open_by_release_before` names places
+that do not ask.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Final, Literal
+
+from daimon.core._models import Account, GitHubAccessRequest, TenantGitHubRepo
+from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
+from daimon.core.stores import github_access
+from daimon.core.stores.access_policy import AccessPolicyUnreadable
+from daimon.core.stores.github_access import AuthorizedRepo
+from daimon.core.stores.github_access_requests import (
+    PERSON_WAIT_ERROR,
+    AccessRequest,
+    is_person_wait,
+    left_open_by_release_before,
+)
+from daimon.core.stores.github_app_installations import get as get_app_installation
+from daimon.core.stores.github_installation_coverage import installation_covers_repo
+from daimon.core.stores.github_panel_grants import (
+    RepoChoice,
+    load_grants_panel,
+    planned_changes,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+Decision = Literal["approve", "connect", "decline"]
+
+DECISION_LABELS: Final[Mapping[Decision, str]] = {
+    "approve": "Approve",
+    "connect": "Connect and add",
+    "decline": "Decline",
+}
+UNAVAILABLE_TEXT: Final = "This request is unavailable."
+WAITING_TEXT: Final = "Waiting for GitHub confirmation."
+CONNECT_FIRST_TEXT: Final = "Connect the repo first."
+UNKNOWN_ADMIN_TEXT: Final = (
+    "Daimon doesn't know you as an admin yet. Send it a message, then try again."
+)
+
+
+class RequestOver(ValueError):
+    """The request no longer waits for this decision."""
+
+    def __init__(self) -> None:
+        super().__init__(UNAVAILABLE_TEXT)
+
+
+class ConnectFirst(ValueError):
+    """A repo of the request can't be added before someone connects it."""
+
+    def __init__(self) -> None:
+        super().__init__(CONNECT_FIRST_TEXT)
+
+
+@dataclass(frozen=True)
+class AdminChoices:
+    """What one admin reads about a request, and each decision offered or refused."""
+
+    request: AccessRequest
+    #: The repos an admin can add to the agent now. Not every name here may be shown: see `names`.
+    addable: tuple[RepoChoice, ...] = ()
+    #: The names a shared review may show: those the server's own connection reaches.
+    names: tuple[str, ...] = ()
+    #: How many repos can be added, but are connected for this agent only. Counted, never named.
+    own_only: int = 0
+    #: How many repos the agent can only read.
+    read_only: int = 0
+    #: How many repos need a connection. Counted, never named.
+    unconnected: int = 0
+    #: Why a decision would be refused now. One that is absent can go through.
+    refused: Mapping[Decision, ValueError] = field(default_factory=dict[Decision, ValueError])
+    #: What the admin reads below the repos.
+    note: str | None = None
+
+    @property
+    def offered(self) -> tuple[Decision, ...]:
+        """The decisions to offer, in order. Connecting is offered only where it is needed."""
+        add: Decision = "connect" if self.read_only or self.unconnected else "approve"
+        order: tuple[Decision, ...] = (add, "decline")
+        return tuple(decision for decision in order if decision not in self.refused)
+
+    def lines(self, escape: Callable[[str], str] = str) -> list[str]:
+        lines = [f"Repo: {escape(name)}" for name in self.names]
+        if self.read_only:
+            what = "this repo" if self.read_only == 1 else f"{self.read_only} of these repos"
+            lines.append(f"This agent can only read {what}.")
+        if self.unconnected:
+            some = self.unconnected != 1
+            lines.append(f"{self.unconnected} repo{'s need' if some else ' needs'} a connection.")
+        if self.own_only:
+            some = self.own_only != 1
+            lines.append(
+                f"{self.own_only} repo{'s are' if some else ' is'} connected for this agent only."
+            )
+        return [*lines, self.note] if self.note else lines
+
+
+async def request_refusal(
+    session: AsyncSession, request: GitHubAccessRequest | AccessRequest, *, now: datetime
+) -> ValueError | None:
+    """Why nobody can decide this request at `now`; None while it waits for an admin.
+
+    It is the first step of `admin_choices`, and all that a Decline depends on. It reads the
+    request, whether the release before queued its work, and that its person is still here: no
+    repo, no agent and no access settings.
+    """
+    row = AccessRequest.model_validate(request)
+    if is_person_wait(row):
+        return ValueError(PERSON_WAIT_ERROR)
+    if (
+        row.status not in ("open", "waiting_github")
+        or row.expires_at <= now
+        or await left_open_by_release_before(session, row)
+        or not await _in_tenant(session, row, row.requester_account_id)
+    ):
+        return RequestOver()
+    return None
+
+
+async def admin_choices(
+    session: AsyncSession,
+    request: GitHubAccessRequest | AccessRequest,
+    *,
+    account_id: uuid.UUID | None,
+    now: datetime,
+) -> AdminChoices:
+    """What `account_id` can decide about this request at `now`. Writes nothing.
+
+    Approve holds the request, its repos and the deciding account. Connect omits the repo locks.
+    Confirmation supplies its existing decision time. An `account_id` of None is an admin of the
+    platform without an account.
+    """
+    row = AccessRequest.model_validate(request)
+    every: tuple[Decision, ...] = ("approve", "connect", "decline")
+    blocked = await request_refusal(session, row, now=now)
+    if blocked is not None and is_person_wait(row):
+        return AdminChoices(row, refused=dict.fromkeys(every, blocked), note=str(blocked))
+    refused: dict[Decision, ValueError] = {}
+    note: str | None = None
+    if not await _is_admin(session, row, account_id):
+        refused["approve"] = ValueError("Only an admin can approve this request.")
+        refused["connect"] = ValueError("Only an admin can connect repos.")
+        note = UNKNOWN_ADMIN_TEXT
+
+    def refuse(error: ValueError, *decisions: Decision) -> None:
+        for decision in decisions:
+            refused.setdefault(decision, error)
+
+    if blocked is not None:
+        refuse(blocked, *every)
+        return AdminChoices(row, refused=refused, note=str(blocked))
+    if row.status == "waiting_github":
+        refuse(RequestOver(), "approve", "connect")
+        note = WAITING_TEXT
+    repos = _AskedRepos()
+    try:
+        repos = await _asked_repos(session, row)
+        if repos.read_only or repos.unconnected:
+            # Ahead of the agent's limits, which count once every repo can be added.
+            refuse(ConnectFirst(), "approve")
+        if "connect" not in refused:
+            await planned_changes(
+                session,
+                tenant_id=row.tenant_id,
+                agent_id=row.agent_id,
+                agent_name=row.agent_name,
+                adding=(*repos.addable, *repos.read_only),
+            )
+    except (AccessPolicyUnreadable, ValueError) as error:
+        unreadable = isinstance(error, AccessPolicyUnreadable)
+        refusal = ValueError(POLICY_UNREADABLE_REFUSAL) if unreadable else error
+        if "connect" not in refused:
+            note = str(refusal)
+        refuse(refusal, "approve", "connect")
+    return AdminChoices(
+        row,
+        addable=repos.addable,
+        names=repos.names,
+        own_only=repos.own_only,
+        read_only=len(repos.read_only),
+        unconnected=repos.unconnected,
+        refused=refused,
+        note=note,
+    )
+
+
+async def _is_admin(
+    session: AsyncSession, request: AccessRequest, account_id: uuid.UUID | None
+) -> bool:
+    """Whether Daimon has this account down as an admin of the request's server."""
+    if account_id is None:
+        return False
+    role = await session.scalar(
+        select(Account.role).where(Account.id == account_id, Account.tenant_id == request.tenant_id)
+    )
+    return role == "admin"
+
+
+async def _in_tenant(session: AsyncSession, request: AccessRequest, account_id: uuid.UUID) -> bool:
+    found = await session.scalar(
+        select(Account.id).where(Account.id == account_id, Account.tenant_id == request.tenant_id)
+    )
+    return found is not None
+
+
+@dataclass(frozen=True)
+class _AskedRepos:
+    """The request's repos, by what an admin can do with them now."""
+
+    addable: tuple[RepoChoice, ...] = ()
+    read_only: tuple[RepoChoice, ...] = ()
+    unconnected: int = 0
+    names: tuple[str, ...] = ()
+    own_only: int = 0
+
+
+async def _asked_repos(session: AsyncSession, request: AccessRequest) -> _AskedRepos:
+    panel = await load_grants_panel(
+        session,
+        tenant_id=request.tenant_id,
+        agent_id=request.agent_id,
+        agent_name=request.agent_name,
+    )
+    # Two repos can have one name here. The first counts, as where the agent asks for it.
+    known: dict[str, RepoChoice] = {}
+    for repo in panel.repos:
+        known.setdefault(repo.full_name.casefold(), repo)
+    addable: list[RepoChoice] = []
+    read_only: list[RepoChoice] = []
+    for repo in (known.get(name.casefold()) for name in request.repo_names):
+        if repo is None:
+            continue
+        row = await github_access.repo_for_agent(
+            session,
+            tenant_id=request.tenant_id,
+            repo_id=repo.repo_id,
+            agent_id=request.agent_id,
+        )
+        if row is not None and await _reaches(session, row):
+            (addable if repo.max_access == "write" else read_only).append(repo)
+    public = await _server_names(session, request)
+    return _AskedRepos(
+        addable=tuple(addable),
+        read_only=tuple(read_only),
+        unconnected=len(request.repo_names) - len(addable) - len(read_only),
+        names=tuple(
+            public[repo.full_name.casefold()]
+            for repo in (*addable, *read_only)
+            if repo.full_name.casefold() in public
+        ),
+        own_only=sum(repo.full_name.casefold() not in public for repo in addable),
+    )
+
+
+async def _server_names(session: AsyncSession, request: AccessRequest) -> dict[str, str]:
+    """The request's repos that the server's own connection reaches, by folded name. Only these
+    names may be shown outside the agent's own settings."""
+    asked = {name.casefold() for name in request.repo_names}
+    names: dict[str, str] = {}
+    for row in await github_access.list_authorized_repos(session, tenant_id=request.tenant_id):
+        name = row.repo_full_name
+        if name.casefold() in asked and await _reaches(session, row):
+            names.setdefault(name.casefold(), name)
+    return names
+
+
+async def _reaches(session: AsyncSession, row: TenantGitHubRepo | AuthorizedRepo) -> bool:
+    """Whether this connection still reaches its repo."""
+    return row.status == "active" and installation_covers_repo(
+        await get_app_installation(session, installation_id=row.installation_id),
+        row.repo_full_name,
+    )

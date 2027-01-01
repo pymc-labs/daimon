@@ -44,7 +44,6 @@ from daimon.core.stores.github_access_requests import (
     request_access,
     resume_settled,
     retire_open_request,
-    set_status,
 )
 from daimon.core.stores.github_linked_request_outcomes import commit_linked_request
 from daimon.core.stores.github_lock_order import acquire_github_locks
@@ -53,6 +52,7 @@ from daimon.core.stores.github_removal_notices import confirm_removal
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
+    decline_admin_request,
     go_on_with_granted_dms,
 )
 from daimon.testing.admin_facts import OWNER
@@ -864,7 +864,8 @@ async def test_outside_request_actions_record_no_outer_or_workspace_lock(
                 repo_name="sample/repo",
                 requested_work="Continue task",
                 is_admin=False,
-                waits_for="person",
+                # Decline ends only a request that waits for an admin.
+                waits_for=None if index == 1 else "person",
             )  # fmt: skip
             for index in range(4)
         ]
@@ -885,10 +886,7 @@ async def test_outside_request_actions_record_no_outer_or_workspace_lock(
         )
 
     async def decline(session: AsyncSession) -> None:
-        assert await set_status(
-            session, tenant_id=tenant.id, request_id=requests[1].id,
-            expected="open", status="declined",
-        )  # fmt: skip
+        assert await decline_admin_request(session, tenant_id=tenant.id, request_id=requests[1].id)
 
     async def card(session: AsyncSession) -> None:
         await lock_delivery_slot(session, request_id=requests[2].id, recipient_account_id=asker.id)
@@ -915,6 +913,11 @@ async def test_outside_request_actions_record_no_outer_or_workspace_lock(
         assert all(not item.resource.startswith("github-tenant-grants:") for item in locks)
         assert all(not item.resource.startswith("tenants:") for item in locks)
         assert all(not item.resource.startswith("github-repo-grants:") for item in locks)
+    declined = f"github_access_requests:{requests[1].id}"
+    assert [item for item in traces["decline"] if item.effect not in ("boundary", "read")] == [
+        LockEvent(declined, "UPDATE", "wait"),
+        LockEvent(declined, "NO KEY UPDATE", "write"),
+    ]
 
 
 @pytest.mark.asyncio
