@@ -520,7 +520,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _FORK_LIST,
         _W + "test_runs.py::test_fork_copies_upstream_outputs_and_starts_at_the_node",
     ),
-    "The new run includes the items that succeeded before": _FORK_LIST,
+    "The new run goes through the whole new list": _FORK_LIST,
     "active limit queue": _W + "test_runs.py::test_runs_over_the_active_limit_queue",
     "passes its deadline or spends its budget": _W
     + "test_runs.py::test_deadline_and_budget_end_the_run",
