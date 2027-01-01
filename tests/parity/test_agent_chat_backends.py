@@ -36,11 +36,11 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import agent_backends
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.state import TurnState
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent, ma_agent_payload, ma_environment
 from fastmcp.exceptions import ToolError
@@ -293,7 +293,7 @@ async def test_a_follow_up_is_refused_in_the_same_words_on_both_backends(
         await agent_chat._archive_my_session_impl(world.runtime, chat_auth, handle)  # pyright: ignore[reportPrivateUsage]
     elif why == "sealed since start":
         async with db_session_factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=world.tenant_id,
                 policy=TenantAccessPolicy(channel_rules={"C1": ChannelRule(readers="inside")}),

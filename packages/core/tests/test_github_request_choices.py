@@ -25,7 +25,6 @@ from daimon.core._models import (
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.stores import github_access, github_app_installations, github_connect
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.github_access import HeldRepo
@@ -40,6 +39,7 @@ from daimon.core.stores.github_request_actions import (
 )
 from daimon.core.stores.github_request_choices import admin_choices
 from daimon.core.stores.task_continuations import record_continuation
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -196,7 +196,7 @@ class Scene:
         )  # fmt: skip
 
     async def only_some_channels(self) -> None:
-        await set_access_policy(
+        await seed_access_policy(
             self.session,
             tenant_id=self.tenant_id,
             policy=TenantAccessPolicy(agent_rules={"Helper": AgentRule(runs_in=("team",))}),

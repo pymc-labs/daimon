@@ -28,7 +28,6 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import dm_access as dm_access_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
 from daimon.core.stores.dm_carry_overs import put_carry_over
 from daimon.core.stores.tenants import set_provision_status
@@ -36,6 +35,7 @@ from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_queue import TurnQueue
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
@@ -476,7 +476,7 @@ async def test_non_member_gets_generic_guidance_and_member_without_role_is_told(
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     fetch.return_value = facts
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenants[0].id, policy=TenantAccessPolicy(invoker_role_ids=("123",))
         )
     msg = message()
@@ -1380,7 +1380,7 @@ async def test_unknown_membership_still_closes_the_card_on_a_proved_denial(
     )
     card = await _card_from_turn(cog, message(102), reply, admission)
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=tenants[0].id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenants[0].id, policy=policy)
     member = fetch.return_value
     fetch.return_value = Membership()
     with pytest.raises(AdmissionDenied):

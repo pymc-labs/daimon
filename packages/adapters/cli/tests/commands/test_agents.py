@@ -58,7 +58,7 @@ from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreE
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_google_binding import get_agent_google_binding
 from daimon.core.stores.agent_tool_rules import get_rule
 from daimon.core.stores.connections import create_connection
@@ -66,6 +66,7 @@ from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
@@ -1469,7 +1470,7 @@ async def test_agents_archive_clears_scope_rows_naming_the_archived_agent(
             tenant_id=tenant_id,
             agent_name="survivor",
         )
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(
@@ -2238,7 +2239,7 @@ async def test_agents_fork_refuses_a_pinned_source(
     async with db_session_factory() as s, s.begin():
         tenant = await make_tenant(s, platform="cli", workspace_id="local")
         await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_channel_pins={"base-agent": ("C1",)}),

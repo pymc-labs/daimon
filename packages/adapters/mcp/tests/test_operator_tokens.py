@@ -17,8 +17,8 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.mcp_auth import mint_operator_mcp_token
 from daimon.core.operator_tokens import OperatorScope
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.security_audit import list_events
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.ma_models import ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -285,7 +285,7 @@ async def test_operator_cannot_read_financial_summary_or_sealed_policy(
 ) -> None:
     tenant_id, _jti, token = await _operator_token(committing_sessionmaker, "tenant:read")
     async with committing_sessionmaker() as s, s.begin():
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(

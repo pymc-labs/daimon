@@ -69,11 +69,11 @@ from daimon.core.lead_source import EmailAttachment
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import CONTENT_FREE_CLAIM, mint_chat_mcp_token
 from daimon.core.membership import Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.lead_intake import IntakeStore
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_platform_principal, make_tenant
@@ -509,7 +509,7 @@ async def _world(
     accounts: dict[str, uuid.UUID] = {}
     async with sessions() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=GUILD)  # pyright: ignore[reportArgumentType]
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=policy or TenantAccessPolicy(invoker_role_ids=(ROLE,)),
@@ -702,7 +702,7 @@ async def test_an_agent_held_to_its_own_channel_reads_no_lead_from_a_dm(
 
 async def set_policy(world: World, policy: TenantAccessPolicy) -> None:
     async with world.sessions() as session:
-        await set_access_policy(session, tenant_id=world.tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=world.tenant_id, policy=policy)
         await session.commit()
 
 

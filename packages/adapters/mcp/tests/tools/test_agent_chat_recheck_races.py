@@ -6,9 +6,10 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.tools.agent_chat import register_agent_chat_tools
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.testing import AGENT_ID, build_turn_router
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.mcp_server import MCPTestServer
@@ -28,7 +29,7 @@ async def test_pin_changed_during_recheck_agent_lookup_prevents_send(
 ):
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"unrelated-agent": ("elsewhere",)}),
@@ -67,7 +68,7 @@ async def test_pin_changed_during_recheck_agent_lookup_prevents_send(
             lookups += 1
             if lookups == 2:
                 async with pooled_sessionmaker.begin() as session:
-                    await set_access_policy(
+                    await seed_access_policy(
                         session,
                         tenant_id=tenant.id,
                         policy=TenantAccessPolicy(

@@ -58,6 +58,7 @@ from daimon.core.stores import (
     thread_models,
 )
 from daimon.core.stores.domain import HostRule
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -451,9 +452,7 @@ async def configure_nondefault(owned):
         agent_rules={"helper": AgentRule(runs_in=("restricted",))},
     )
     async with sessions.begin() as session:
-        await access_policy.set_access_policy(
-            session, tenant_id=agent.tenant_id, policy=restrictive
-        )
+        await seed_access_policy(session, tenant_id=agent.tenant_id, policy=restrictive)
     async with sessions() as session:
         before = await session.scalar(
             text("SELECT policy::text FROM tenant_access_policies WHERE tenant_id=:tenant"),

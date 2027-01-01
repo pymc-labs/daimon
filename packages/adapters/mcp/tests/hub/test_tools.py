@@ -26,10 +26,10 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_owned_agent
 from daimon.core.scope import ChannelScopeRef, TenantScopeRef
 from daimon.core.stores import workspace_members as members_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields, unset_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
@@ -201,7 +201,7 @@ async def test_hub_never_lists_or_resolves_an_isolated_channels_own_agent(
         agent_name="local",
         mode="agent",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=t1.tenant_id,
         policy=TenantAccessPolicy(

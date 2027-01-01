@@ -46,13 +46,13 @@ from daimon.core.stores import (
     workspace_members,
 )
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_connections import (
     LEVEL_TABLE,
@@ -381,7 +381,7 @@ async def _world(sessions: Sessions, where: Where) -> World:
         north = {"member_roles": [TEAM], "rooms": [SMALL], "mcp_servers": ["ledger"]}
         north |= {"guest_roles": [GUEST]} if where in ("guests", "guests, held") else {}
         policy = {**from_yaml_spaces({"north": north}), "internal_role_ids": [TEAM]}
-        await set_access_policy(s, policy=TenantAccessPolicy.model_validate(policy), **ids)
+        await seed_access_policy(s, policy=TenantAccessPolicy.model_validate(policy), **ids)
         await put_named_spaces(s, rooms={"north": (SMALL,)}, **ids)
         outside = RoomFacts(contained=True, narrow=False)
         rooms = {SMALL: StoredRoom(outside), THREAD: StoredRoom(outside, SMALL, public_thread=True)}

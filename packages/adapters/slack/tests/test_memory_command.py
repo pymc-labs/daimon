@@ -219,11 +219,11 @@ async def test_forget_mine_does_not_find_an_agent_hidden_from_this_channel(
     db_session, db_session_factory
 ) -> None:
     from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     runtime, web = await _setup(db_session, db_session_factory, seed={"/team.md": "team"})
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=TEAM_ID)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(channel_rules={"C1": ChannelRule(readers="own", writers="own")}),

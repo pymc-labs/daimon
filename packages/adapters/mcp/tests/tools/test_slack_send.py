@@ -41,10 +41,10 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.output_delivery import MAX_BYTES_PER_FILE
 from daimon.core.scope import DeploymentDefault
 from daimon.core.slack_file_token import mint_file_token
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -1381,7 +1381,7 @@ async def _auth_for_protected_tenant(
 ) -> AuthIdentity:
     async with committing_sessionmaker() as session:
         tenant = await make_tenant(session, platform="slack", workspace_id="T_TEST")
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(protected_channel_ids=protected)
         )
         await session.commit()

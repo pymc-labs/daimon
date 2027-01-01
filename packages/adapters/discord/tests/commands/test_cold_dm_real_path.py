@@ -21,9 +21,9 @@ from daimon.core.config import AllowedWorkspacesSettings, TurnSettings
 from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
 from daimon.core.dm_debounce import RECHECK_S
 from daimon.core.membership import CachedMembershipResolver, Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
 from daimon.core.turn_queue import TurnQueue
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.hang_limit import hang_limit
@@ -412,7 +412,7 @@ async def test_policy_changed_during_real_turn_suppresses_transport(real_dm, adm
             else {},
         )
         async with real_dm.factory.begin() as session:
-            await set_access_policy(session, tenant_id=real_dm.tenants[0].id, policy=policy)
+            await seed_access_policy(session, tenant_id=real_dm.tenants[0].id, policy=policy)
 
     real_dm.provider.on_stream = revoke
     msg = message()
@@ -739,7 +739,7 @@ async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_
 
     async def seal_source():
         async with real_dm.factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(channel_rules={"123": ChannelRule(readers="inside")}),

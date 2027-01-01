@@ -32,8 +32,8 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
 from daimon.core.skills.ingest import bundle_from_markdown
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -263,7 +263,7 @@ async def _world(factory: async_sessionmaker[AsyncSession], *, owned: bool = Fal
     async with factory.begin() as session:
         tenant = await make_tenant(session, platform="slack", workspace_id=TEAM)
         if owned:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(agent_channel_pins={"helper": (META.channel_id,)}),

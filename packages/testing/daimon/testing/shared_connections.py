@@ -23,12 +23,12 @@ from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
@@ -81,7 +81,7 @@ async def share_with_an_unread_space(sessions: Sessions, conn: store.ConnectionR
     async with sessions.begin() as session:
         tenant_id = conn.tenant_id
         policy = TenantAccessPolicy.model_validate(named)
-        await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
         await put_named_spaces(session, tenant_id=tenant_id, rooms={"north": ()})
         await set_feature_value(
             session, tenant_id=tenant_id, target=FeatureTarget("workspace"), key="spaces",

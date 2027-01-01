@@ -29,10 +29,11 @@ from daimon.adapters.mcp.tools.teams._send import (
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -113,7 +114,7 @@ async def _world(
                 channel_rules={ROOM: ChannelRule(readers="own", writers="own")},
                 agent_rules={"local": AgentRule(runs_in=(ROOM,))},
             )
-            await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+            await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     state = FakeMAState()
     for agent_id, name in (("agent_local", "local"), ("agent_shared", "shared")):
         agent = ma_agent(id=agent_id, name=name, tenant_id=tenant.id)
@@ -223,7 +224,7 @@ async def test_an_own_agent_that_cant_be_found_reads_and_lists_nothing(
             read_policy=gone,
         )
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(session, tenant_id=world.tenant_id, policy=rules_only)
+        await seed_access_policy(session, tenant_id=world.tenant_id, policy=rules_only)
     gone_with_rules_only = await load_read_policy(runtime, key, origin_context_id=None)
     assert not gone_with_rules_only.allows(OTHER)
     assert not gone_with_rules_only.lists(ROOM)

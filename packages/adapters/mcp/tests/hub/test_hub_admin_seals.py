@@ -30,9 +30,9 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.rule_views import routine_origin
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import origin_stamp
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role, RoutineDestinationKind, RoutineRow
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -164,7 +164,7 @@ async def hub(
         db_session, platform="discord", external_id="u1", tenant=tenant
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=(_SEALED,))
     )
     await db_session.commit()
@@ -281,7 +281,7 @@ async def test_an_admin_never_reads_another_members_legacy_sealed_conversation(h
 
 async def test_an_admin_reads_another_members_legacy_open_conversation(hub: _Hub) -> None:
     """With nothing sealed, a pre-stamp session found by its thread mapping is an open one."""
-    await set_access_policy(hub.db, tenant_id=hub.tenant_id, policy=TenantAccessPolicy())
+    await seed_access_policy(hub.db, tenant_id=hub.tenant_id, policy=TenantAccessPolicy())
     await hub.db.commit()
     hub.add_session("ses_legacy", account=uuid.uuid4())
     await _map_thread(hub, "ses_legacy", "thr-legacy")

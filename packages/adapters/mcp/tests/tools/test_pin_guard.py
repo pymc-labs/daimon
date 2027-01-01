@@ -24,8 +24,8 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -42,7 +42,7 @@ async def _pinned(
     db_session: AsyncSession, session_factory: async_sessionmaker[AsyncSession]
 ) -> tuple[McpRuntime, uuid.UUID]:
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"Acme Display": ("C_ACME",)}),
@@ -189,7 +189,7 @@ async def test_an_explicit_origin_must_be_attended_to_count_as_inside_a_private_
     from daimon.core.access_policy import AgentRule, ChannelRule
 
     runtime, tenant_id = await _pinned(db_session, db_session_factory)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(

@@ -12,9 +12,9 @@ from daimon.core.agent_pins import (
     POLICY_UNREADABLE_REFUSAL,
     request_pin_refusal,
 )
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import CredentialRequestRow, Role
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from sqlalchemy import text
@@ -59,7 +59,7 @@ async def _setup(
     )
     await set_role(db_session, account.id, role)
     if pins is not None:
-        await set_access_policy(
+        await seed_access_policy(
             db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_channel_pins=pins)
         )
     await db_session.flush()
@@ -103,7 +103,7 @@ async def test_a_pin_added_after_the_card_was_posted_holds_at_submit(
     row = _row(tenant_id=tenant_id, account_id=account_id, channel=_CLIENT_B, target_name=None)
     assert await request_pin_refusal(db_session, row=row, agent=agent) is None
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={"acme-project": (_ACME,)}),
@@ -162,7 +162,7 @@ async def test_an_admin_form_for_a_private_channels_agent_needs_a_verified_place
     from daimon.core.permissions import SEALED_REFUSAL
 
     tenant_id, account_id = await _setup(db_session, pins=None, role=Role.ADMIN)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(

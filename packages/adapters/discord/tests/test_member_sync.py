@@ -18,9 +18,9 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores import connections
 from daimon.core.stores import workspace_members as members_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import set_provision_status
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -303,7 +303,7 @@ async def _with_room_facts(
     """An installed server with internal roles, its REST twin, and a gate that holds the
     publisher's next member read."""
     await make_tenant(db_session, platform="discord", workspace_id=str(_GUILD))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_of(_GUILD),
         policy=TenantAccessPolicy(internal_role_ids=(str(fake.CORE), str(fake.FRIEND))),

@@ -6656,7 +6656,7 @@ async def test_mention_from_a_user_outside_the_allowlist_is_refused_with_a_notic
 ) -> None:
     """SYS-047: the tenant's invoker allowlist refuses at admission, before any MA call."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     team_id = "T_INVOKER_REFUSED"
     channel = "C_TEST"
@@ -6664,7 +6664,7 @@ async def test_mention_from_a_user_outside_the_allowlist_is_refused_with_a_notic
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
     async with db_session_factory() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=tenant_id, policy=TenantAccessPolicy(invoker_user_ids=("U_STAFF",))
         )
         await s.commit()
@@ -6817,7 +6817,7 @@ async def test_mention_in_a_protected_channel_is_dropped_without_posting(
     """SYS-048: the reply is an agent write, so a protected channel gets no reply,
     no refusal notice and no upload -- the turn never starts."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     team_id = "T_PROTECTED"
     channel = "C_CLIENT"
@@ -6825,7 +6825,7 @@ async def test_mention_in_a_protected_channel_is_dropped_without_posting(
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
     async with db_session_factory() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(
@@ -6885,7 +6885,7 @@ async def test_the_shed_notice_is_not_posted_into_a_protected_channel(
 ) -> None:
     """Even the ephemeral capacity notice stays out of a protected channel."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     team_id = "T_PROTECTED_SHED"
     channel = "C_CLIENT"
@@ -6893,7 +6893,7 @@ async def test_the_shed_notice_is_not_posted_into_a_protected_channel(
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
     async with db_session_factory() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=tenant_id, policy=TenantAccessPolicy(protected_channel_ids=(channel,))
         )
         await s.commit()
@@ -6937,7 +6937,7 @@ async def test_nothing_is_posted_into_a_protected_channel_whatever_fails(
     handler. Whatever fails afterwards -- or while deciding it -- a protected
     channel gets no rejection, reply or error post."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from sqlalchemy.exc import OperationalError
 
     team_id = "T_PROTECTED_FAILS"
@@ -6947,7 +6947,7 @@ async def test_nothing_is_posted_into_a_protected_channel_whatever_fails(
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
     async with db_session_factory() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=tenant_id, policy=TenantAccessPolicy(protected_channel_ids=(channel,))
         )
         await upsert_slack_bot_token(

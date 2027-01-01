@@ -329,7 +329,7 @@ async def test_role_loss_while_dm_runs_prevents_private_result_delivery(
 ):  # type: ignore[no-untyped-def]
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.membership import CachedMembershipResolver, Membership
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, workspace_id=str(_GUILD))
@@ -343,7 +343,7 @@ async def test_role_loss_while_dm_runs_prevents_private_result_delivery(
             workspace_id=str(_GUILD),
             source_channel_id=str(_PARENT),
         )
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_role_ids=("123",))
         )
     from .test_cold_direct_messages import private_reply

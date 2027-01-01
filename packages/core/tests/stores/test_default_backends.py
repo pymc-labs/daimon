@@ -9,11 +9,8 @@ from pathlib import Path
 
 import pytest
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, deployment_keyed_providers
-from daimon.core.stores.access_policy import (
-    configured_providers,
-    load_backend_policy,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import configured_providers, load_backend_policy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -91,7 +88,7 @@ async def test_saving_the_policy_leaves_the_stored_list_to_the_previous_release(
 
     tenant = await make_tenant(db_session)
     await _narrow(db_session, tenant.id)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("u1",))
     )
     stored = await db_session.execute(

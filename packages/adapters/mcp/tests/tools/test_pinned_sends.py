@@ -22,8 +22,8 @@ from daimon.adapters.mcp.tools._channel_policy import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -54,7 +54,7 @@ async def _runtime(
     db: AsyncSession, sessionmaker: async_sessionmaker[AsyncSession], *, platform: str, pin: str
 ) -> tuple[McpRuntime, uuid.UUID]:
     tenant = await make_tenant(db, platform=platform, workspace_id=f"ws-{uuid.uuid4()}")  # pyright: ignore[reportArgumentType]
-    await set_access_policy(
+    await seed_access_policy(
         db,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"acme-project": (pin,)}),
@@ -331,7 +331,7 @@ async def test_every_pinned_name_binds_the_send(
     runtime, tenant_id = await _runtime(
         db_session, db_session_factory, platform="slack", pin="C111"
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(
@@ -349,7 +349,7 @@ async def test_every_pinned_name_binds_the_send(
 async def _with_pins(
     db: AsyncSession, tenant_id: uuid.UUID, pins: dict[str, tuple[str, ...]]
 ) -> None:
-    await set_access_policy(
+    await seed_access_policy(
         db, tenant_id=tenant_id, policy=TenantAccessPolicy(agent_channel_pins=pins)
     )
     await db.commit()

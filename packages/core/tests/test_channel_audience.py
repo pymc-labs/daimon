@@ -18,12 +18,12 @@ from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared, mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.source_scan import REPO_ROOT, on_reads
 from sqlalchemy import event
@@ -162,10 +162,10 @@ INTERNAL = "9001"
 
 async def _internal_server(db_session: AsyncSession) -> TenantRow:
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g-9")
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=(INTERNAL,))
     )
     return tenant
@@ -431,7 +431,7 @@ async def test_on_is_refused_until_the_server_has_internal_roles(db_session: Asy
 
     # Spaces tell people apart by their member roles, but only once their switch is On.
     only_spaces = TenantAccessPolicy(**from_yaml_spaces({"team": {"member_roles": ["301"]}}))
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=only_spaces)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=only_spaces)
     with pytest.raises(ChannelChangeRefused):
         await turn("on")
     await turn("on", key="spaces")
@@ -440,7 +440,7 @@ async def test_on_is_refused_until_the_server_has_internal_roles(db_session: Asy
     await turn("off")
     await turn("off", key="spaces")
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("301",))
     )
     await turn("on")

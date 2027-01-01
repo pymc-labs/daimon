@@ -37,7 +37,6 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE, WRONG_REQUESTER_MESSAGE
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import (
     create_credential_request,
     peek_credential_request,
@@ -55,6 +54,7 @@ from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.admission import admit
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import file_meta
 from daimon.testing.connection_server import (
     KEY,
@@ -694,7 +694,7 @@ async def _deleted(chat: PrivateChat) -> None:
 
 async def _sealed(chat: PrivateChat) -> None:
     async with chat.deps.upstream.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=chat.person("member").tenant_id,
             policy=TenantAccessPolicy.model_validate({"sealed_channel_ids": [SOURCE]}),

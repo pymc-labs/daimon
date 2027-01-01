@@ -49,7 +49,6 @@ from daimon.core.github_request_decisions import approve_connected
 from daimon.core.integration_views import load_github_overview
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations, github_request_actions
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role, TaskContinuationRow, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -72,6 +71,7 @@ from daimon.core.stores.task_continuations import get_continuation, record_conti
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, delete_origin, get_active_origin
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_agent_github_grant,
@@ -1451,7 +1451,7 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
             chat.type = 11
             await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
         if pinned:
-            await set_access_policy(
+            await seed_access_policy(
                 session, tenant_id=dm.auth.tenant_id,
                 policy=TenantAccessPolicy(agent_rules={"Researcher": AgentRule(runs_in=("9",))}),
             )  # fmt: skip

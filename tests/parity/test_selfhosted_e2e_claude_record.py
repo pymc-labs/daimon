@@ -32,7 +32,6 @@ from daimon.core.mcp_oauth import discovery
 from daimon.core.model_switch import SwitchRefusal
 from daimon.core.scope import ChannelScopeRef, ScopeContext
 from daimon.core.stores import scoped_config_write, selfhosted_catalog
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Platform, TaskContinuationRow
 from daimon.core.stores.task_continuations import get_continuation
@@ -40,6 +39,7 @@ from daimon.core.thread_model_flow import build_thread_pick
 from daimon.core.thread_model_switch import pick_thread
 from daimon.core.thread_models import conversation_key
 from daimon.core.turn.admission import capture_backend_source
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.membership import FixtureMembershipResolver
@@ -301,7 +301,7 @@ async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies
     await _pin(e2e, PLATFORM, CHANNEL)
     if sealed:
         async with e2e.sessionmaker.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=e2e.tenant_id,
                 policy=TenantAccessPolicy(

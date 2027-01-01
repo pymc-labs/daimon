@@ -879,8 +879,8 @@ async def test_private_delivery_for_a_role_gated_agent_needs_the_owners_live_rol
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
     from daimon.core.authz import Subject
     from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.routines import create_routine, get_routine
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_tenant
 
     async with db_session_factory.begin() as session:
@@ -895,7 +895,7 @@ async def test_private_delivery_for_a_role_gated_agent_needs_the_owners_live_rol
             timezone_="UTC",
             trigger_message="summary",
         )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("7",))}),
@@ -963,8 +963,8 @@ async def test_creator_resume_checks_live_roles_after_answering_but_pause_does_n
     from daimon.core.access_policy import AgentRule
     from daimon.core.authz import Subject
     from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.routines import create_routine, get_routine
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_tenant
 
     async with db_session_factory.begin() as session:
@@ -980,7 +980,7 @@ async def test_creator_resume_checks_live_roles_after_answering_but_pause_does_n
             trigger_message="summary",
             enabled=enabled,
         )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("7",))}),
@@ -1035,8 +1035,8 @@ async def test_panel_resume_refuses_a_later_restricted_dm_source(
     db_session_factory, private: bool
 ) -> None:
     from daimon.core.access_policy import ChannelRule
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.routines import get_routine
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_tenant
 
     async with db_session_factory.begin() as session:
@@ -1046,7 +1046,7 @@ async def test_panel_resume_refuses_a_later_restricted_dm_source(
             destination_kind="dm", destination_id="123", source_channel_id="456",
             enabled=False, private=private,
         )  # fmt: skip
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
@@ -1082,8 +1082,8 @@ async def test_panel_resume_refuses_a_later_restricted_dm_source(
 async def test_panel_can_clear_dm_after_source_is_restricted(db_session_factory) -> None:
     from daimon.adapters.discord.routines_panel import panel as panel_mod
     from daimon.core.access_policy import ChannelRule
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.routines import get_routine
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_tenant
 
     async with db_session_factory.begin() as session:
@@ -1092,7 +1092,7 @@ async def test_panel_can_clear_dm_after_source_is_restricted(db_session_factory)
             session, tenant, created_by_user_id="123", agent_id="ag", agent_name="daimon",
             destination_kind="dm", destination_id="123", source_channel_id="456",
         )  # fmt: skip
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
         )  # fmt: skip
@@ -1126,8 +1126,8 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
 ):
     from daimon.adapters.discord.routines_panel import panel as panel_mod
     from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.routines import get_routine
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_tenant
 
     async with db_session_factory.begin() as session:
@@ -1144,7 +1144,7 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
             channel_id="456",
         )
         if restricted:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
@@ -1172,7 +1172,7 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
             cleared = await get_routine(session, row.id, tenant_id=tenant.id)
             assert cleared is not None and cleared.destination_kind is None
             assert (cleared.source_channel_id, cleared.source_thread_id) == ("456", "789")
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
@@ -1190,7 +1190,7 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
     else:
         assert (saved.channel_id, saved.source_thread_id) == ("456", "789")
         async with db_session_factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),

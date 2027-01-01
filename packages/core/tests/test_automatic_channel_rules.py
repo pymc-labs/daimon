@@ -65,6 +65,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.turn.deps import TurnDeps
+from daimon.testing.access_policy import seed_access_policy, unseed_access_policy
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -525,7 +526,7 @@ async def test_editing_a_policy_in_each_setup_screen_saves_no_automatic_rule_and
 ) -> None:
     _mode(monkeypatch, "on")
     tenant = await make_tenant(db_session, platform="discord", workspace_id="4107")
-    await store.set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={OTHER_OPEN: HAND}),
@@ -625,7 +626,7 @@ async def test_saving_the_loaded_policy_unchanged_stores_exactly_what_was_stored
     """The Discord permissions screen copies the loaded policy (`model_copy`) and saves it."""
     _mode(monkeypatch, "on")
     tenant = await make_tenant(db_session, platform="discord", workspace_id="4108")
-    await store.set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={OTHER_OPEN: HAND}),
@@ -637,10 +638,10 @@ async def test_saving_the_loaded_policy_unchanged_stores_exactly_what_was_stored
 
     screen = loaded.model_copy(update={"internal_role_ids": ("6" * 17,)})
     cli = TenantAccessPolicy.model_validate(loaded.model_dump() | {"invoker_role_ids": ()})
-    await store.set_access_policy(db_session, tenant_id=tenant.id, policy=screen)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=screen)
     assert await _stored(db_session, tenant.id) == {**before, "internal_role_ids": ["6" * 17]}
     _mode(monkeypatch, "shadow")  # in `on`, clearing the internal roles is refused
-    await store.set_access_policy(db_session, tenant_id=tenant.id, policy=cli)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=cli)
     assert await _stored(db_session, tenant.id) == before
 
 
@@ -919,7 +920,7 @@ async def test_a_room_in_the_workspace_default_environment_needs_confirmation_wi
 async def _roles(
     db_session: AsyncSession, tenant_id: uuid.UUID, internal: tuple[str, ...], team: tuple[str, ...]
 ) -> None:
-    await store.set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(internal_role_ids=internal, team_role_ids=team),
@@ -966,15 +967,13 @@ async def test_clearing_the_internal_roles_is_refused_only_while_the_hold_is_on(
     _mode(monkeypatch, mode)
     if refused:
         with pytest.raises(store.AudienceHoldNeedsInternalRoles) as caught:
-            await store.set_access_policy(
-                db_session, tenant_id=tenant.id, policy=TenantAccessPolicy()
-            )
+            await seed_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
         assert caught.value.reason == "audience_hold_needs_internal_roles"
         with pytest.raises(store.AudienceHoldNeedsInternalRoles):
-            await store.clear_access_policy(db_session, tenant_id=tenant.id)
+            await unseed_access_policy(db_session, tenant_id=tenant.id)
         await db_session.rollback()
         assert await _usable(db_session, tenant.id), "a refused change leaves the facts alone"
     else:
-        await store.set_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
         await db_session.commit()
         assert not await _usable(db_session, tenant.id)

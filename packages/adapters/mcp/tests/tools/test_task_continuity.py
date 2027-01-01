@@ -33,7 +33,6 @@ from daimon.core.defaults.metadata import (
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
 from daimon.core.security_audit import capture_decision
 from daimon.core.session_snapshot import SessionSnapshot
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Platform, Role
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_read import resolve as resolve_config
@@ -47,6 +46,7 @@ from daimon.core.stores.thread_agent_bindings import (
 from daimon.core.stores.thread_sessions import create_thread_session, get_live_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -929,7 +929,7 @@ async def test_handoff_stays_on_its_side_of_an_isolated_channel(
         agent_name="room-bot",
         mode="agent",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -972,7 +972,7 @@ async def test_handoff_refuses_an_agent_pinned_to_other_channels_and_writes_noth
     not let anyone carry it into a conversation elsewhere."""
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={_DESTINATION_NAME: ("C_RX",)}),
@@ -1014,7 +1014,7 @@ async def test_handoff_admits_a_pinned_agent_inside_its_own_channel(
 ) -> None:
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={_DESTINATION_NAME: ("C_RX",)}),
@@ -1107,7 +1107,7 @@ async def test_handoff_from_a_dm_is_outside_every_pin(
     is one the agent is pinned to, the DM scope must count as outside."""
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={_DESTINATION_NAME: ("C_PARENT",)}),
@@ -1142,7 +1142,7 @@ async def test_handoff_refuses_an_agent_pinned_by_its_display_name(
     """The destination's config name is unpinned; its MA display name is pinned."""
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"Research Display": ("C_RX",)}),
@@ -1195,7 +1195,7 @@ async def test_a_member_hands_the_thread_to_an_agent_pinned_to_this_channel(
 ) -> None:
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={_DESTINATION_NAME: ("C_PARENT",)}),
@@ -1302,7 +1302,7 @@ async def test_a_policy_refused_handoff_is_audited_as_an_authz_denial(
     """A handoff the access policy refuses is recorded as an `authorize` denial."""
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={_DESTINATION_NAME: ("C_RX",)}),
@@ -2088,7 +2088,7 @@ async def test_handoff_uses_calling_principal_before_binding_or_queueing(
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

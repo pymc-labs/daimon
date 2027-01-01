@@ -45,7 +45,7 @@ from daimon.core.rule_views import routine_origin
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import mux_state, selfhosted_catalog
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import SelfHostedSetupRow
 from daimon.core.stores.identity import find_platform_principal, mark_principal_foreign
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
@@ -58,6 +58,7 @@ from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.prepare import PreparedTurn, bind_session
 from daimon.core.turn.runtimes import build_channel_runtime
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import (
     make_account,
@@ -185,7 +186,7 @@ class _Rig:
             sealed_channel_ids=sealed,
         )
         async with self.request.deps.sessionmaker.begin() as db:
-            await set_access_policy(db, tenant_id=self.request.tenant_id, policy=policy)
+            await seed_access_policy(db, tenant_id=self.request.tenant_id, policy=policy)
 
     async def change(self, what: str) -> None:
         request = self.request

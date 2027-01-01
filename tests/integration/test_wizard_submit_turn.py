@@ -46,7 +46,6 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import tenant_ledger, usage_events
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.agent_posts import get_post
@@ -67,6 +66,7 @@ from daimon.core.wizard.answers import format_answer_block
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
 from daimon.core.wizard.state import WizardState, WizardStatus, build_custom_id
 from daimon.testing import build_turn_router
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant, make_thread_session, make_wizard_session
 from daimon.testing.hang_limit import hang_limit
@@ -393,7 +393,7 @@ async def test_submit_with_empty_live_roles_uses_the_room_agent_over_old_role_ev
                 role_ids=(internal, guest),
                 now=datetime.now(UTC),
             )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy.model_validate(
@@ -1625,7 +1625,7 @@ async def test_a_demoted_admin_outside_the_allowlist_is_refused_on_submit(
             session, tenant_id=tenant.id, platform="discord", external_id=_REQUESTER_ID
         )
         await set_role(session, principal.account_id, Role.ADMIN)
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("staff",))
         )
     row = await _seed_review_row(db_session_factory, tenant=tenant)
@@ -1682,7 +1682,7 @@ async def test_a_submit_in_a_protected_channel_posts_nothing_and_runs_no_turn(
     thread or channel; the answers stay recorded."""
     tenant = await _seed_funded_tenant(db_session, workspace_id="800008001")
     async with db_session_factory() as session, session.begin():
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     row = await _seed_review_row(db_session_factory, tenant=tenant)
 
     channel = _make_channel(thread_id=7008, parent_id=6008)
@@ -1912,7 +1912,7 @@ async def test_wizard_turn_opens_without_memory_stores(
     sealed_id: str | None,
 ) -> None:
     tenant = await _seed_funded_tenant(db_session, workspace_id="800019001")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(sealed_channel_ids=() if sealed_id is None else (sealed_id,)),

@@ -40,13 +40,13 @@ from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings,
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_owners import set_owner
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_platform_principal, make_tenant
@@ -116,7 +116,7 @@ class _World:
         return str(origin.id)
 
     async def seal(self, *channel_ids: str) -> None:
-        await set_access_policy(
+        await seed_access_policy(
             self.db,
             tenant_id=self.tenant_id,
             policy=TenantAccessPolicy(sealed_channel_ids=channel_ids),
@@ -315,7 +315,7 @@ async def test_an_isolated_channels_sessions_are_read_only_by_its_own_agents(
     setup_thread = await world.origin(_SEALED, "thr-setup")
 
     async def isolate(own_agent: str) -> None:
-        await set_access_policy(
+        await seed_access_policy(
             world.db,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy(
@@ -496,7 +496,7 @@ async def test_agent_key_cannot_read_or_continue_a_sealed_conversation(world: _W
 async def test_an_unfound_agents_session_reads_and_follow_up_name_the_missing_agent(
     world: _World,
 ) -> None:
-    await set_access_policy(
+    await seed_access_policy(
         world.db,
         tenant_id=world.tenant_id,
         policy=TenantAccessPolicy(agent_rules={"acme-project": AgentRule(runs_in=(_OPEN,))}),
@@ -916,7 +916,7 @@ async def _bearer(world: _World, role: Role) -> str:
 
 
 async def _pin(world: _World, agent: str) -> None:
-    await set_access_policy(
+    await seed_access_policy(
         world.db,
         tenant_id=world.tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={agent: (_SEALED,)}),

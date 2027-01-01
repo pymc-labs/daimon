@@ -35,11 +35,11 @@ from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import agent_owners
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.effect_recorder import database_metadata
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload, ma_environment
@@ -601,7 +601,7 @@ async def _server(
         db_session, platform="discord", external_id="u-admin", tenant=tenant, account=account
     )
     await set_role(db_session, account.id, Role.ADMIN)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

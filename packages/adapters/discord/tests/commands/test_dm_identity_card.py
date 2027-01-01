@@ -22,11 +22,11 @@ from daimon.core.authz import AgentRef
 from daimon.core.dm_access import DmAgent
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.membership import Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import mark_card_shown, set_dm_agent_name, set_dm_enabled
 from daimon.core.stores.dm_access import add_rule
 from daimon.core.stores.domain import FeatureTarget, TaskContinuationRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import statements
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
@@ -794,7 +794,7 @@ async def test_a_server_that_holds_the_person_out_is_neither_offered_nor_counted
     await _second_server(real_dm)
     async with real_dm.factory.begin() as session:
         policy = TenantAccessPolicy(internal_role_ids=("999000",))
-        await set_access_policy(session, tenant_id=real_dm.tenants[1].id, policy=policy)
+        await seed_access_policy(session, tenant_id=real_dm.tenants[1].id, policy=policy)
         await set_feature_value(
             session,
             tenant_id=real_dm.tenants[1].id,

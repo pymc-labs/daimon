@@ -38,10 +38,10 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_panel_mcp_token
 from daimon.core.platform_words import inside_meaning
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
@@ -125,7 +125,7 @@ async def _caller(
     principal = await make_platform_principal(
         db_session, platform=platform, external_id=user_id, tenant=tenant
     )
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     origin_id: str | None = None
     if origin_channel_id is not None:
         now = dt.datetime.now(dt.UTC)
@@ -1195,7 +1195,7 @@ async def _held_session_credential(
     principal = await make_platform_principal(
         db_session, platform="discord", external_id=_CALLER, tenant=tenant
     )
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
     await db_session.commit()
     credentials: list[dict[str, Any]] = []
     memory = make_fake_memory_store_handler()

@@ -22,13 +22,13 @@ from daimon.core.stores import (
     turn_outcomes,
 )
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import FeatureTarget, Platform
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.platform_names import ChannelSighting, upsert_channel_names
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_routine, mark_principal_foreign
 from daimon.testing.room_readers import Rooms
 from sqlalchemy import text
@@ -82,7 +82,7 @@ async def _set(
                 session, tenant_id=install.tenant_id, platform="teams",
                 names={room: ChannelSighting(room, kind="standard") for room in (OPEN, KEPT)},
             )  # fmt: skip
-        await set_access_policy(session, tenant_id=install.tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=install.tenant_id, policy=policy)
         # The agent answers wherever no channel is kept to another one.
         await set_fields(
             session,
@@ -453,7 +453,7 @@ async def test_a_teams_channel_is_the_same_one_in_an_answer_and_in_its_rules(
     )  # fmt: skip
     async with install.sessions.begin() as session:
         await install.rooms.store(session, FERNET, NOW)
-        await set_access_policy(session, tenant_id=install.tenant_id, policy=TenantAccessPolicy())
+        await seed_access_policy(session, tenant_id=install.tenant_id, policy=TenantAccessPolicy())
         await set_fields(
             session, scope=TenantScopeRef(tenant_id=install.tenant_id),
             tenant_id=install.tenant_id, agent_name=AGENT_ID,
@@ -479,7 +479,7 @@ async def test_two_clients_with_one_address_and_key_keep_two_connections(install
         rules[agent_id] = AgentRule(runs_in=(channel,))
     await _set(install)
     async with install.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=install.tenant_id, policy=TenantAccessPolicy(agent_rules=rules)
         )
     await install.sweep()

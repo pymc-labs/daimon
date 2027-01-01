@@ -251,8 +251,8 @@ async def test_a_dm_routine_fire_passes_the_owners_current_standing(
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.config import DirectMessagePolicy
     from daimon.core.membership import CachedMembershipResolver, Membership
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.direct_messages import set_dm_enabled
+    from daimon.testing.access_policy import seed_access_policy
 
     async def mode_on(*_a: object, **_k: object) -> str:
         return "on"
@@ -276,7 +276,7 @@ async def test_a_dm_routine_fire_passes_the_owners_current_standing(
         source_provenance_known=True,
     )
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=True)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("9001",))
     )
     await db_session.commit()

@@ -101,7 +101,6 @@ from daimon.core.stores import (
     usage_events,
 )
 from daimon.core.stores import agent_chat_conversations as conversations
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -113,6 +112,7 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.state import TurnState
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -3916,7 +3916,7 @@ async def test_turn_tools_refuse_an_invoker_outside_the_allowlist_before_creatin
         await make_platform_principal(
             session, tenant=tenant, account=account, platform="discord", external_id="guest"
         )
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant_id, policy=TenantAccessPolicy(invoker_user_ids=("staff",))
         )
 
@@ -3981,7 +3981,7 @@ async def test_turn_tools_refuse_a_pinned_agent_before_creating_session(
             session, platform="discord", workspace_id=str(tenant_id), id=tenant_id
         )
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(agent_channel_pins={"acme-project": ("c-acme",)}),
@@ -4051,7 +4051,7 @@ async def _seal_tenant(
 ) -> None:
     async with db_session_factory() as session, session.begin():
         await make_tenant(session, platform="discord", workspace_id=str(_TENANT_ID), id=_TENANT_ID)
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=_TENANT_ID, policy=TenantAccessPolicy(sealed_channel_ids=sealed)
         )
 
@@ -4140,7 +4140,7 @@ async def test_start_turn_keeps_memory_writable_for_an_isolated_channels_own_age
     chat turn there does; an agent pinned beyond C is not C's own and reads only."""
     async with db_session_factory() as session, session.begin():
         await make_tenant(session, platform="discord", workspace_id=str(_TENANT_ID), id=_TENANT_ID)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=_TENANT_ID,
             policy=TenantAccessPolicy(
@@ -4192,7 +4192,7 @@ async def test_start_turn_seals_a_bound_keys_session_sealed_during_the_recheck(
 
     async def seal_meanwhile() -> None:
         async with db_session_factory() as session, session.begin():
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=_TENANT_ID,
                 policy=TenantAccessPolicy(sealed_channel_ids=("c-1",)),
@@ -4357,7 +4357,7 @@ async def test_start_turn_refuses_a_bound_keys_session_sealed_inside_session_cre
 
     async def create_with_inner_work(*args: object, **kwargs: Any) -> object:
         async with db_session_factory() as session, session.begin():
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=_TENANT_ID,
                 policy=TenantAccessPolicy(sealed_channel_ids=("c-1",)),
@@ -4388,7 +4388,7 @@ async def test_start_turn_charges_an_isolated_channels_own_agent_to_that_channel
             isolated_channel_ids=("room",),
             agent_channel_pins={pinned: ("room",)},
         )
-        await set_access_policy(session, tenant_id=_TENANT_ID, policy=policy)
+        await seed_access_policy(session, tenant_id=_TENANT_ID, policy=policy)
     router = _agent_and_env_router()
     router.add("POST", r"/v1/sessions/([^/]+)/events", _boundary_send_response)
     runtime = _runtime(
@@ -4886,7 +4886,7 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
     runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch)
     if sealed:
         async with db_session_factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db, tenant_id=auth.tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("C1",))
             )
     at = dt.datetime(2026, 12, 18, tzinfo=dt.UTC)

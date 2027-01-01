@@ -29,8 +29,8 @@ from daimon.adapters.slack.feedback import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import SupportSettings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant, make_thread_session
 from daimon.testing.settings_mock import mock_settings
 from sqlalchemy import text
@@ -65,7 +65,7 @@ async def _seed(
         session, team_id=_TEAM, encrypted_token=encrypt_token(fernet, "xoxb-test")
     )
     if policy is not None:
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     await session.commit()
     return tenant, fernet_key
 

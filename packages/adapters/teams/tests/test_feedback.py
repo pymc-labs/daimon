@@ -18,8 +18,8 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import SupportSettings
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.message_feedback import FEEDBACK_REASONS
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.tenants import get_tenant, set_provision_status
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_thread_session
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -230,7 +230,7 @@ async def test_someone_who_could_not_ask_there_cannot_vote(
     policy: TenantAccessPolicy,
 ) -> None:
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake) as service:
         up = await _click(service, "like")
         down = await _click(service, "dislike")
@@ -331,7 +331,7 @@ async def test_a_routed_form_from_a_sealed_channel_is_marked(
 ) -> None:
     policy = TenantAccessPolicy(channel_rules={CHANNEL_ID: ChannelRule(readers="inside")})
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     data = {"action": FEEDBACK_DIALOG, "message": ANSWER, "reasons": "other", "text": ""}
     submit = make_invoke("task/submit", {"data": data})
     submit["conversation"] = {
@@ -378,7 +378,7 @@ async def test_a_form_sent_as_a_submit_action_is_refused_like_the_dialog(
 ) -> None:
     policy = TenantAccessPolicy(invoker_user_ids=(OTHER_AAD_OBJECT_ID,))
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake, routed=True) as service:
         await _send_as_action(service, reasons="other", note=CRITICISM)
 
@@ -391,7 +391,7 @@ async def test_a_routed_form_is_not_posted_to_a_protected_support_channel(
 ) -> None:
     async with db_session_factory.begin() as session:
         policy = TenantAccessPolicy(protected_channel_ids=(OPS,))
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     async with _running(db_session_factory, teams_api_fake, routed=True) as service:
         await _send(service, reasons="other", note=CRITICISM)
 

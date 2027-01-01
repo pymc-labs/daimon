@@ -10,9 +10,9 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import CachedMembershipResolver, Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.routines import get_routine
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import MARouter
@@ -49,7 +49,7 @@ async def test_check_roles_lists_lapsed_and_unverified_owners_without_writing(
 ):
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="424242")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"gated": AgentRule(invoker_role_ids=("123",))}),
@@ -134,7 +134,7 @@ async def test_check_roles_lists_a_role_gate_added_by_an_agent_alias(db_session_
     """A rule on the agent's own name gates a routine saved under another name."""
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="424242")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

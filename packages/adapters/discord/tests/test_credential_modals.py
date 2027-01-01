@@ -1442,7 +1442,7 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
     from daimon.adapters.discord import credential_origin
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.agent_pins import PIN_WRITE_REFUSAL
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     if kind == "env":
         row = await _seed_env_request(db_session_factory, target="API_KEY", with_origin=True)
@@ -1463,7 +1463,7 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
             runtime=runtime, row=row, attachment=_uploaded(b"API_KEY=submitted\n")
         )
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(agent_channel_pins={"tester": ("C_ELSEWHERE",)}),

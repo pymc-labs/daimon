@@ -28,7 +28,7 @@ from daimon.core.authz import (
 )
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.mux_backend import platform_scope
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import unattended
 from daimon.core.turn.errors import AdmissionDenied
@@ -40,6 +40,7 @@ from daimon.core.turn.unattended import (
     owner_principal_check,
 )
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -256,7 +257,7 @@ async def test_a_change_during_the_lookup_can_only_refuse_the_run(
     before, during = RULE_CHANGES[change]
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
-        await set_access_policy(db, tenant_id=tenant.id, policy=before)
+        await seed_access_policy(db, tenant_id=tenant.id, policy=before)
     agent = ma_agent(id="agent_x", name="research", tenant_id=tenant.id)
     provider = make_fake_ma_handler(FakeMAState(agents={"agent_x": agent.model_dump(mode="json")}))
     posts: list[str] = []
@@ -277,7 +278,7 @@ async def test_a_change_during_the_lookup_can_only_refuse_the_run(
             assert list(moved.agent_rules) == [during]
             return
         async with sessions.begin() as db:
-            await set_access_policy(db, tenant_id=tenant.id, policy=during)
+            await seed_access_policy(db, tenant_id=tenant.id, policy=during)
 
     async def fetch(*_args: object) -> Membership:
         if gate != "managed-agent-read":
@@ -320,7 +321,7 @@ async def test_only_a_restricted_agent_costs_an_owner_lookup_and_a_second_rule_r
     sessions = committing_sessionmaker
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
-        await set_access_policy(db, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db, tenant_id=tenant.id, policy=policy)
     agent = ma_agent(id="agent_x", name="research", tenant_id=tenant.id)
     provider = make_fake_ma_handler(FakeMAState(agents={"agent_x": agent.model_dump(mode="json")}))
     asked: list[object] = []
@@ -345,7 +346,7 @@ async def test_a_rule_added_during_the_agent_read_leaves_the_owner_to_the_next_s
     sessions = committing_sessionmaker
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
-        await set_access_policy(db, tenant_id=tenant.id, policy=_rules(other="123"))
+        await seed_access_policy(db, tenant_id=tenant.id, policy=_rules(other="123"))
     agent = ma_agent(id="agent_x", name="research", tenant_id=tenant.id)
     provider = make_fake_ma_handler(FakeMAState(agents={"agent_x": agent.model_dump(mode="json")}))
     clock, holds, asked = _Clock(), ["123"], list[object]()
@@ -353,7 +354,7 @@ async def test_a_rule_added_during_the_agent_read_leaves_the_owner_to_the_next_s
     async def serve(request: httpx.Request) -> httpx.Response:
         answer = provider(request)
         async with sessions.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db, tenant_id=tenant.id, policy=_rules(other="123", research="123")
             )
         return answer

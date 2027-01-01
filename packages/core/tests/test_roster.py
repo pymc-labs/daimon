@@ -14,10 +14,10 @@ from daimon.core.roster import Roster, RosterAgent, load_roster, order_roster, p
 from daimon.core.rule_views import load_rule_viewer
 from daimon.core.scope import ChannelScopeRef, ConfigTier, DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import resolve_asking_person
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -199,7 +199,7 @@ async def test_load_roster_shows_a_member_only_their_side_of_an_isolated_channel
             tenant_id=tenant.id,
             agent_name=agent,
         )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -376,7 +376,7 @@ async def test_member_roster_hides_agents_that_cannot_answer_at_its_location(
             id="ag_other", name="renamed", tenant_id=tenant.id, metadata={"daimon_name": "other"}
         ),
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -423,7 +423,7 @@ async def test_member_viewer_recognizes_explicit_rules_for_the_current_thread(
     router = MARouter()
     agent = ma_agent(id="ag_thread", name="thread-only", tenant_id=tenant.id)
     router.add_agent_list(agent)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"thread-only": ("123.456",)}),
@@ -479,7 +479,7 @@ async def test_an_own_rule_naming_the_room_shows_its_agent_to_the_team_only(
         {**from_yaml_spaces({"acme": space}), "internal_role_ids": ["11"]}
     )
     rules = {name: AgentRule(runs_in=("33",)) for name in ("room-agent", "ruled")}
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=policy.model_copy(update={"agent_rules": rules if has_rule else {}}),

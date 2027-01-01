@@ -36,7 +36,6 @@ from daimon.core.mcp_auth import CONTAINED_CLAIM, NO_CONFIRMATION_LABEL, token_j
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import contained_sessions
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.routines import get_routine
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -57,6 +56,7 @@ from daimon.core.turn.template_mcp import (
     consented_catalogue,
 )
 from daimon.core.turn_origin import execution_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import mcp_session
 from daimon.testing.builders import (
     new_routine,
@@ -1432,7 +1432,7 @@ async def _gated(request):
     agent = request.admission.agent
     rule = TenantAccessPolicy(agent_rules={agent.name: AgentRule(invoker_role_ids=("71",))})
     async with request.deps.sessionmaker.begin() as db:
-        await set_access_policy(db, tenant_id=request.tenant_id, policy=rule)
+        await seed_access_policy(db, tenant_id=request.tenant_id, policy=rule)
     channel = request.admission.backend_revision.channel.channel_id
     place = Place(channel_id=channel)
     grant = AdmissionGrant(
@@ -1501,7 +1501,7 @@ async def _sealed(request) -> None:
         channel_rules={request.admission.grant.channel_id: ChannelRule(readers="inside")},
     )
     async with request.deps.sessionmaker.begin() as db:
-        await set_access_policy(db, tenant_id=request.tenant_id, policy=policy)
+        await seed_access_policy(db, tenant_id=request.tenant_id, policy=policy)
 
 
 @pytest.mark.parametrize("limited", [False, True])

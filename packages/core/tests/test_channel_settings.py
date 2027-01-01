@@ -24,13 +24,14 @@ from daimon.core.errors import StaleChannelValue
 from daimon.core.permissions import with_agent_rule, with_channel_rule
 from daimon.core.scope import DeploymentDefault
 from daimon.core.selfhosted_models import ModelOffer
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
 from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import FeatureTarget, TenantBackendPolicy
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -101,7 +102,7 @@ async def test_a_sandbox_pick_is_compared_confirmed_and_recorded(
     assert await pick("open", None) == "open"
     with pytest.raises(StaleChannelValue):
         await pick("sealed", None)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=actor.tenant_id,
         policy=with_channel_rule(TenantAccessPolicy(), "c1", ChannelRule(readers="inside")),
@@ -174,7 +175,7 @@ async def test_thread_overrides_list_under_their_channel_and_clear_one_by_one(
         set_by=None,
         surface="web",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=with_channel_rule(TenantAccessPolicy(), "C1:171.2", ChannelRule(readers="inside")),
@@ -380,7 +381,7 @@ async def test_leaving_own_needs_a_choice_for_its_agents(
         "helper",
         AgentRule(runs_in=("c1",)),
     )
-    await set_access_policy(db_session, tenant_id=actor.tenant_id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=actor.tenant_id, policy=policy)
     await db_session.commit()
     client = build_fake_anthropic(MARouter().dispatch)
 

@@ -46,11 +46,11 @@ from daimon.core.scope import (
     TenantConfigRow,
     TenantScopeRef,
 )
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_changes import list_changes
 from daimon.core.stores.platform_names import upsert_channel_names
 from daimon.core.stores.scoped_config_read import get_scope, resolve
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_environment
 from mux.contracts.extensions import ExtensionConfig
@@ -523,7 +523,7 @@ async def _archive_world(session: AsyncSession, *, picked_by: tuple[str, ...]) -
             tenant_id=tenant.id,
             environment_name="e",
         )
-    await set_access_policy(
+    await seed_access_policy(
         session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

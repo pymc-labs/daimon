@@ -2564,10 +2564,10 @@ async def test_headless_role_gated_target_is_refused_before_session_creation(
     headless_identity: HeadlessIdentity,
 ) -> None:
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.testing.access_policy import seed_access_policy
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=headless_identity.tenant_id,
         policy=TenantAccessPolicy(agent_rules={"test-agent": AgentRule(invoker_role_ids=("123",))}),
@@ -2612,10 +2612,10 @@ async def test_headless_role_gated_target_refuses_an_owner_without_the_role(
 ) -> None:
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
     from daimon.core.membership import CachedMembershipResolver, Membership
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.testing.access_policy import seed_access_policy
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=headless_identity.tenant_id,
         policy=TenantAccessPolicy(agent_rules={"test-agent": AgentRule(invoker_role_ids=("123",))}),
@@ -2665,8 +2665,8 @@ async def test_headless_run_is_refused_when_its_rule_changes_during_the_owner_lo
     holds 123, so one of the two rules refuses in each direction."""
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
     from daimon.core.membership import CachedMembershipResolver, Membership
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.testing.access_policy import seed_access_policy
 
     def needs(role: str) -> TenantAccessPolicy:
         return TenantAccessPolicy(agent_rules={"test-agent": AgentRule(invoker_role_ids=(role,))})
@@ -2674,7 +2674,7 @@ async def test_headless_run_is_refused_when_its_rule_changes_during_the_owner_lo
     async with committing_sessionmaker.begin() as db:
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
-        await set_access_policy(db, tenant_id=tenant.id, policy=needs(before))
+        await seed_access_policy(db, tenant_id=tenant.id, policy=needs(before))
     asked, answer = asyncio.Event(), asyncio.Event()
 
     async def fetch(*_args: object) -> Membership:
@@ -2705,7 +2705,7 @@ async def test_headless_run_is_refused_when_its_rule_changes_during_the_owner_lo
             if not asked.is_set():
                 pytest.fail(f"the run ended before the owner lookup: {await running!r}")
             async with committing_sessionmaker.begin() as db:
-                await set_access_policy(db, tenant_id=tenant.id, policy=needs(after))
+                await seed_access_policy(db, tenant_id=tenant.id, policy=needs(after))
             answer.set()
             with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
                 await running

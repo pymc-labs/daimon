@@ -36,9 +36,9 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.skills.ingest import bundle_from_markdown
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -252,7 +252,7 @@ OTHER_CHANNEL_ID = 900000000000000002
 
 async def _pin(world: _World, *channels: int) -> None:
     async with world.factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy(

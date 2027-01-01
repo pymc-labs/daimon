@@ -32,7 +32,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import (
     Audience,
     ConnectionRow,
@@ -41,6 +40,7 @@ from daimon.core.stores.connections import (
 )
 from daimon.core.stores.security_audit import list_events
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import JsonValue
 
@@ -245,7 +245,7 @@ async def test_a_guest_shares_with_named_people_and_never_with_the_team(world: W
     conn = await _add(world, world.member)
     assert all(isinstance(done, Done) for done in await shares(world.member, conn)), "no guests"
     async with world.deps.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=world.tenant_id,
             policy=TenantAccessPolicy.model_validate({"internal_role_ids": ["710000000000000001"]}),
         )  # fmt: skip

@@ -41,7 +41,7 @@ from daimon.core.stores import (
     thread_sessions,
     web_workspace_settings,
 )
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_rekey import (
     KEPT,
     REKEYED,
@@ -62,6 +62,7 @@ from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.persistence import BindingSuperseded, TurnPersistence
 from daimon.core.who_answers import Origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -540,7 +541,7 @@ async def test_round_trip_keeps_name_owner_threads_routines_and_rules(
     """Claude to Daimon and back: one live agent under the name, with everything it had."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules={"analyst": AgentRule(invoker_role_ids=("111",))}),
