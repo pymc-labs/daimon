@@ -31,7 +31,6 @@ from daimon.core.turn.prepare import admitted_session_scope, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
-from daimon.core.turn.unattended_capabilities import StepTools
 from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -1698,7 +1697,7 @@ async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
     plain = replace(request.admission, backend_counterpart=await pin(request.admission))
     held = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
     try:
-        step = _with_step(plain, step=SimpleNamespace(skills=skills, tools=StepTools()))  # pyright: ignore[reportArgumentType]
+        step = _with_step(plain, step=SimpleNamespace(skills=skills))  # pyright: ignore[reportArgumentType]
         with pytest.raises(AdmissionDenied) as stale:
             await bind(step)
         assert stale.value.reason == "backend_unsupported"

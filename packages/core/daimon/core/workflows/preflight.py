@@ -61,6 +61,7 @@ from daimon.core.workflows.spec import (
     WebhookTrigger,
     can_spend,
     is_content_free,
+    is_declared_lookup,
     node_hash,
     slug,
 )
@@ -372,6 +373,20 @@ async def provider_refusals(
     return found
 
 
+def lookup_provider_refusal(node: object, *, provider: str | None) -> Refusal | None:
+    """Why a declared `lookup` step may not run on `provider` (None for the default one): its
+    session holds nothing of its agent's (`StepTools.bare`), and only the default provider's
+    path can build that. The one place that says so, for publish, a run's start and each
+    step's own start. A step stored before `contained` is never refused here."""
+    if not is_declared_lookup(node) or provider in (None, DEFAULT_BACKEND):
+        return None
+    return Refusal(
+        "lookup_path_unsupported",
+        "This lookup step cannot run on its agent's current model provider. Ask an admin to"
+        " choose a provider that can run a lookup step. Nothing was read.",
+    )
+
+
 def _step_refusal(
     node_id: str, node: AgentNode, provider: Provider, place: Place, offer: ModelOffer | None
 ) -> Refusal | None:
@@ -388,6 +403,8 @@ def _step_refusal(
                 node_id,
             )
         return None
+    if refused := lookup_provider_refusal(node, provider=provider):
+        return replace(refused, node=node_id)
     # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
     granted = place.mode == "test" or node.builtins not in (None, "none")
     try:

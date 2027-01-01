@@ -547,9 +547,6 @@ class Admission:
     recorded_identity: SessionIdentity | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
-    # False for a workflow step whose session holds none of its agent's own skills
-    # (`StepTools.agent_skills`), whatever the place's setting.
-    agent_skills: bool = field(default=True, compare=False, repr=False)
     # No person pays for this turn (`admit(billing_exempt=...)`): no spend gate ran,
     # and its usage is not charged (`daimon.core.turn.run.prepared_billing`).
     billing_exempt: ExemptReason | None = None
@@ -571,8 +568,7 @@ class Admission:
     @property
     def identity(self) -> SessionIdentity:
         """What a session created now at this place is built with."""
-        identity = replace(SessionIdentity.of(self.features), dynamic_skills=self.dynamic_skill_ids)
-        return identity if self.agent_skills else identity.without_agent_skills()
+        return replace(SessionIdentity.of(self.features), dynamic_skills=self.dynamic_skill_ids)
 
     @property
     def history_depth(self) -> HistoryDepth:

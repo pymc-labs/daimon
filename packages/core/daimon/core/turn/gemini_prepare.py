@@ -59,7 +59,7 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
     turn_session_skills,
 )
-from daimon.core.turn.unattended_capabilities import StepSessionRefused, routine_builtins_withheld
+from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
 from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
@@ -216,9 +216,6 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         or request.deps.state_store is not journal.state_store
     ):
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
-    if not admission.agent_skills and deployment.agent.skills:
-        # This row's own agent holds its skills, so no session of it can leave them off.
-        raise StepSessionRefused
     split = session_channel_skills(request)
     downloads = bool(split.loadable) and fetches_skill_files(request, INLINE_REUSE)
     if split.attached and (

@@ -541,8 +541,6 @@ class _Admission:
     agent: Any
     backend_revision: ConfigRevision
     channel_skills: tuple[Any, ...] = ()
-    agent_skills: bool = True
-    routine_sandbox_tools: bool = False
     backend: Any = None
     budget_channel_id: str | None = None
 
@@ -579,7 +577,6 @@ async def _provider_step(
     deciding: bool = False,
     declared: bool = False,
     lookup: bool = False,
-    opted_in: bool = False,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
@@ -624,7 +621,7 @@ async def _provider_step(
         if refused is not None:
             raise refused
         # The real admission applies the step's skills before it pins (`step`).
-        return kw["step"](_Admission(agent, revision, routine_sandbox_tools=opted_in))
+        return kw["step"](_Admission(agent, revision))
 
     async def run_turn(_deps: object, admission: _Admission, **kw: Any) -> ProviderRoutineRun:
         ran.update(kw, admission=admission, execution=current_intake_execution.get())
@@ -671,22 +668,20 @@ async def test_mail_deciding_step_refuses_other_provider_before_session(
     assert not admitted and not ran
 
 
-@pytest.mark.parametrize("declared", [False, True], ids=["old-shape", "declared"])
-@pytest.mark.parametrize("provider", ["gemini", "selfhosted"])
-async def test_a_lookup_step_reaches_the_run_as_any_step_does(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider, declared: bool
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
+async def test_an_old_shape_lookup_step_reaches_the_run_as_any_step_does(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
 ) -> None:
     """No terms: it keeps its pinned skills and the lane's own scope. Nor does its web ask
-    for a sandbox, so no grant is read for it. A declared one leaves its agent's skills out."""
+    for a sandbox, so no grant is read for it."""
     reply, admitted, ran, work = await _provider_step(
-        db_session, monkeypatch, provider, lookup=True, declared=declared
+        db_session, monkeypatch, provider, lookup=True
     )
     assert not isinstance(reply, engine.Failed), reply
     assert ran["session_terms"] is None
     scope = workflow_scope_thread(work.run.id, runs.lane_of(work))
     assert (ran["scope_id"], admitted["scope_id"]) == (scope, scope)
     assert ran["admission"].channel_skills == ("s1",)
-    assert ran["admission"].agent_skills is not declared
     # With no database behind it: asking for a grant would fail.
     no_database = cast("World", SimpleNamespace(sm=None, settings=None))
     lane = _lane(no_database, monkeypatch, None)
@@ -694,17 +689,20 @@ async def test_a_lookup_step_reaches_the_run_as_any_step_does(
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
-async def test_a_declared_lookup_step_never_starts_with_the_agent_s_built_ins_on(
+async def test_a_declared_lookup_step_refuses_other_provider_before_session(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
 ) -> None:
-    reply, _, ran, _ = await _provider_step(
-        db_session, monkeypatch, provider, lookup=True, declared=True, opted_in=True
+    """Before admission, so whether its agent runs there on a template or a pinned copy."""
+    reply, admitted, ran, _ = await _provider_step(
+        db_session, monkeypatch, provider, lookup=True, declared=True
     )
-    assert isinstance(reply, engine.Failed) and reply.error_class == "fatal", reply
-    assert reply.message == (
-        "This step's agent brings skills or tools a lookup step may not hold, so it did not start."
+    assert isinstance(reply, engine.Failed) and reply.error_class == "gate", reply
+    assert (reply.reason, reply.message) == (
+        "lookup_path_unsupported",
+        "This lookup step cannot run on its agent's current model provider. Ask an admin to choose"
+        " a provider that can run a lookup step. Nothing was read.",
     )
-    assert not ran
+    assert not admitted and not ran
 
 
 def test_unknown_mail_deciding_turn_path_refuses() -> None:

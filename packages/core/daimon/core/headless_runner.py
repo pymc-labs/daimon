@@ -765,7 +765,7 @@ async def run_turn_impl(
                 session_factory, feature_settings, place, keys=("origin_fragments",)
             )
             fragments = features.on("origin_fragments")
-        if step is not None and not step.tools.agent_skills:
+        if step is not None and step.tools.bare:
             identity = identity.without_agent_skills()
         in_room = (
             origin == "routine"
@@ -835,6 +835,7 @@ async def run_turn_impl(
             identity=identity,
             workflow_run_id=step.workflow_run_id if step is not None else None,
             workflow_step_id=step.workflow_step_id if step is not None else None,
+            with_repo_file=not (step is not None and step.tools.bare),
             channel_skills=_step_skills(agent, step.skills) if step is not None else (),
             # Signed into its credential: a company server's connection reads where it asks.
             session_kind="room" if in_room else None,
@@ -888,6 +889,7 @@ async def run_turn_impl(
         routine_memory = ""
         if (
             terms is None
+            and not (step is not None and step.tools.bare)
             and session_id is None
             and repo_memory is not None
             and repo_memory.enabled  # a caller without feature settings cannot see the setup

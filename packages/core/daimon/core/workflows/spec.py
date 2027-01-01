@@ -241,7 +241,7 @@ def as_declared(node: AgentNode) -> AgentNode:
     return node.model_copy(
         update={
             "contained": Containment(profile=old.profile),
-            "tools": sorted(old.tools),
+            "tools": [] if is_two_legacy_steps(node) else sorted(old.tools),
         }
     )
 
@@ -249,6 +249,13 @@ def as_declared(node: AgentNode) -> AgentNode:
 def containment(node: object) -> Containment | None:
     """The step's containment; None for every other node."""
     return as_declared(node).contained if isinstance(node, AgentNode) else None
+
+
+def is_two_legacy_steps(node: AgentNode) -> bool:
+    """Whether a step stored before `contained` lists the marker tools of two old shapes. It
+    fits neither: it is stored as `legacy_step` reads it, holds nothing and never starts."""
+    listed = node.tools if isinstance(node.tools, list) else []
+    return node.contained is None and sum(old.marker in listed for old in LEGACY_STEPS) > 1
 
 
 def held_tools(node: AgentNode) -> frozenset[str]:
@@ -267,6 +274,15 @@ def is_content_free(node: object) -> bool:
     """Whether the step is `closed`: nothing it reads, says or sends is stored or logged."""
     found = containment(node)
     return found is not None and found.profile == "closed"
+
+
+def is_declared_lookup(node: object) -> bool:
+    """Whether the step says it is a `lookup` one; False for one stored before `contained`."""
+    return (
+        isinstance(node, AgentNode)
+        and node.contained is not None
+        and node.contained.profile == "lookup"
+    )
 
 
 def contained_words(node: object) -> str:

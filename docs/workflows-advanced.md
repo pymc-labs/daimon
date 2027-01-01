@@ -240,13 +240,19 @@ accepts only tools built for the profile, which today means
 [lead intake's](lead-intake.md#run-intake-as-a-workflow).
 
 - `profile: closed` has no built-in tools and gets its skills as text. It is never
-  continued or nudged, stores and logs nothing it reads or says, and runs only on Claude
+  continued or nudged, stores and logs nothing it reads or says, and runs only on
   Managed Agents.
-- `profile: lookup` may use web search and web fetch where the provider and the
-  workspace's settings offer them. It takes an item of one field, an id, and no skills,
-  keeps ordinary records and may be nudged. A lookup step does not load its agent's skills.
+- `profile: lookup` may use the web search and web fetch its place has on. It takes an item
+  of one field, an id, and no skills, keeps ordinary records and may be nudged once. It too
+  runs only on Managed Agents, and is refused on any other provider.
 
-A version published before `contained` existed keeps running as it did. A step unchanged
+A lookup step's turn holds its agent's own instructions, its brief, its listed tools and
+those web tools. The brief is the workflow's goal and step map, the step's instructions and
+the item's id. No skill, memory or repository instructions are added. Files its agent's
+sessions carry are there, but the step has no tool that opens them. A web tool switched off
+during the step stays on for its one follow-up. Only `closed` keeps nothing.
+
+A version published before `contained` existed keeps running as it did on every provider. A step unchanged
 from any published version of the workflow publishes without the field; a new or changed
 one needs it, and its waiver.
 

@@ -146,10 +146,11 @@ class StepTools:
     own_tools: frozenset[str] = frozenset()
     #: What a call outside these limits is told, in place of the usual words.
     refusal: str | None = None
-    #: False, for a declared `lookup` step: the session holds none of its agent's own
-    #: skills and, of `builtins`, only those it had on, so a tool its place turned off stays
-    #: off. One that holds more is refused before anything is sent.
-    agent_skills: bool = True
+    #: True for a declared `lookup` step. Its session takes no skill, repository memory or
+    #: repository instructions, and keeps of `builtins` only those it had on, so a tool its
+    #: place turned off stays off. A session with any skill or any other built-in is refused
+    #: before anything is sent.
+    bare: bool = False
 
     def allowlist(self, daimon_server: str) -> frozenset[ServerTool] | None:
         if self.tool_allowlist is None:
@@ -254,7 +255,7 @@ COORDINATOR_DETAIL: Final[str] = "delegation to other agents"
 
 
 class StepSessionRefused(AdmissionDenied):
-    """The session of a step without its agent's skills (`StepTools.agent_skills`) holds more
+    """The session of a step that takes nothing of its agent's (`StepTools.bare`) holds more
     than the step may."""
 
     def __init__(self) -> None:
@@ -823,8 +824,8 @@ async def constrain_capabilities(
     disabled (a card cannot be shown here, so they would only refuse); Daimon's
     `protected_tools` and rule tools are listed as `session_tools_for_policy`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
-    workflow step further: only its reviewed built-ins, only its listed tools. One without
-    its agent's skills (`StepTools.agent_skills`) turns on no built-in the session has off.
+    workflow step further: only its reviewed built-ins, only its listed tools. A
+    `StepTools.bare` one turns on no built-in the session has off.
     `reads_windows` switches `ROOM_WINDOW_TOOLS` on (`session_reads_windows`).
     A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
     restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
@@ -839,7 +840,7 @@ async def constrain_capabilities(
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     require_allowed_capabilities(snapshot, allow_skills=allow_skills)
     actual = original = SessionToolConfig.of(snapshot)
-    if step_tools is not None and not step_tools.agent_skills:
+    if step_tools is not None and step_tools.bare:
         had = cast("list[Tool]", actual.tools)
         keep = frozenset(name for name in keep if builtin_enabled(had, name))
     if snapshot.agent.skills:
@@ -906,7 +907,7 @@ async def constrain_capabilities(
             send.tools, send.mcp_servers, tool_allowlist, public_url=public_url, own_reads=own_reads
         )
         send = SessionToolConfig(tools=kept_tools, mcp_servers=kept_servers)
-    if step_tools is not None and not step_tools.agent_skills:
+    if step_tools is not None and step_tools.bare:
         toolsets = cast("list[Tool]", send.tools)
         on = {name for name in BUILTIN_TOOL_NAMES if builtin_enabled(toolsets, name)}
         if snapshot.agent.skills or on - keep:

@@ -225,6 +225,8 @@ class _Report:
         self.warnings: list[Problem] = []
         #: The called workflows' specs by id, for reads of their output.
         self.children: Mapping[str, Spec] = {}
+        #: The steps, as (id, hash), that need no `contained` (`validate_spec`).
+        self.published: Collection[tuple[str, str]] = ()
 
     def error(self, code: str, message: str, node: str | None = None) -> None:
         problem = Problem(severity="error", code=code, message=message, node=node)
@@ -248,6 +250,7 @@ def validate_document(
     caps: Caps | None = None,
     children: Mapping[str, Spec] | None = None,
     workflow_id: str | None = None,
+    published: Collection[tuple[str, str]] = (),
 ) -> Validation:
     """Validate raw JSON: schema problems first, then `validate_spec`."""
     try:
@@ -269,6 +272,7 @@ def validate_document(
         caps=caps,
         children=children,
         workflow_id=workflow_id,
+        published=published,
     )
 
 
@@ -283,13 +287,16 @@ def validate_spec(
     caps: Caps | None = None,
     children: Mapping[str, Spec] | None = None,
     workflow_id: str | None = None,
+    published: Collection[tuple[str, str]] = (),
 ) -> Validation:
     """`now`, when given, refuses one-time schedules already past; `platform`, channel ids it
     cannot have; `workflows` (this workspace's ids), a called workflow outside them; `caps`,
     the deployment's ceilings, which warn about limits above them; `children`, the specs of
     the workflows it calls (and theirs, down the chain) by id, which its calls are checked
-    against, with `workflow_id` its own id for a call back to itself."""
+    against, with `workflow_id` its own id for a call back to itself; `published`, the
+    steps (id and `node_hash`) some published version held, which need no `contained`."""
     report = _Report()
+    report.published = published
     report.children = children or {}
     nodes = spec.nodes
     if spec.start not in nodes:
@@ -1220,6 +1227,8 @@ _CONTAINED_MESSAGES: Final = {
 
 def _check_contained(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
     if node.contained is None:
+        if report.published and (node_id, node_hash(spec.nodes[node_id])) in report.published:
+            return
         listed = node.tools if isinstance(node.tools, list) else []
         if only := sorted(tool for tool in listed if tool in CONTAINED_TOOLS):
             profile = " or ".join(sorted(CONTAINED_TOOLS[only[0]]))

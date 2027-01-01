@@ -3361,18 +3361,6 @@ async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
 
 
 @pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
-async def test_a_step_without_its_agents_skills_opens_a_conversation_without_them(template):
-    """`Admission.agent_skills`, as a declared `lookup` step has it, with the setting On."""
-    request, *_ = template
-    assert any(s.type == "custom" for s in request.admission.agent.skills)
-    await _prepared(request)
-    admission = replace(request.admission, agent_skills=False)
-    bound = await _bound(request, admission, reuse=False)
-    assert json.loads(bound.native_refs["identity_features"]) == [["agent_skills", "off"]]
-    assert "loadable_skills" not in bound.native_refs
-
-
-@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
 async def test_platform_skills_through_a_template_conversation(
     template, switched_request, monkeypatch
 ):

@@ -107,9 +107,9 @@ Mail classified as `other` is held unread when it contains a part the deciding s
 
 A contract sent as a photo with plain mail headers is judged from the text alone. The hold protects ordinary mail from unread archiving. Crafted mail can bypass it. A part without a declared type counts if the deciding text omitted it. Intake marks other non-lead mail read and archives it unless policy keeps the sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
 
-A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a human selection.
+A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a person.
 
-When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
+When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon never blindly reposts it.
 
 `lead_intake_submit` records work, `lead_intake_resume` recovers it, and `lead_intake_resolve` records an authorized person's evidence and CRM choices. `lead_intake_get` and `lead_intake_list` show readable records; paginate with `after_id`. `lead_intake_health` shows totals. Submissions that store nothing return a reason code.
 
@@ -117,7 +117,7 @@ When `--deals-from-posts` is on, intake waits for the deal associated with the D
 
 The step runs on Managed Agents. Other providers, self-hosted harnesses, channels limited to themselves and isolated agents refuse before reading mail. A step whose worker was lost never continues its session: it finishes from its recorded decision or starts anew. Mail tools return fixed argument errors.
 
-Research stores up to five dossier lines.
+Research too runs there and stores up to five dossier lines.
 
 ## When intake needs a person
 

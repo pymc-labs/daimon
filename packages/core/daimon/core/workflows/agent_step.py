@@ -112,7 +112,7 @@ from daimon.core.workflows.connected import (
 from daimon.core.workflows.expressions import ExpressionError
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_nodes, lane_skills
 from daimon.core.workflows.place import StepPlace
-from daimon.core.workflows.preflight import Refusal, check
+from daimon.core.workflows.preflight import Refusal, check, lookup_provider_refusal
 from daimon.core.workflows.runs import (
     ENGINE,
     MAY_HAVE_CHANGED,
@@ -139,6 +139,8 @@ from daimon.core.workflows.spec import (
     contained_words,
     held_tools,
     is_content_free,
+    is_declared_lookup,
+    is_two_legacy_steps,
     legacy_step,
     parse_duration,
 )
@@ -153,7 +155,7 @@ from daimon.core.workflows.step_calls import (
 from daimon.core.workflows.step_errors import SESSION_LOST, Restart, classify_step_error
 from daimon.core.workflows.step_session_terms import for_step
 from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
-from daimon.core.workflows.tool_declarations import LEGACY_STEPS, PROFILE_BUILTINS
+from daimon.core.workflows.tool_declarations import PROFILE_BUILTINS
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -234,7 +236,7 @@ def _contained_refusal(work: StepWork, node: AgentNode) -> str | None:
             return CONTAINED_REFUSED
         if node.contained.profile == "lookup" and not _id_item(work.context.get("item")):
             return ITEM_REFUSED
-    elif sum(shape.marker in (node.tools or ()) for shape in LEGACY_STEPS) > 1:
+    elif is_two_legacy_steps(node):
         return CONTAINED_REFUSED
     elif old.profile == "lookup" and not _id_item(work.context.get("item"), old.item_key):
         return old.item_refused
@@ -522,9 +524,8 @@ def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
 
 def session_tools(stored: AgentNode, other: OtherTools = "refuse") -> StepTools:
     """`tools_of` for a step's session; `stored` is the step as stored. A declared `lookup`
-    step loads none of its agent's own skills; one stored before `contained` keeps them."""
-    bare = stored.contained is not None and stored.contained.profile == "lookup"
-    return replace(tools_of(stored, other), agent_skills=not bare)
+    step adds nothing of its agent's (`StepTools.bare`); one stored before `contained` does."""
+    return replace(tools_of(stored, other), bare=is_declared_lookup(stored))
 
 
 def _loadable(node: AgentNode, names: Iterable[str]) -> list[str]:
@@ -1322,6 +1323,9 @@ class AgentStepExecutor:
             provider=place.admitted.native if place.admitted is not None else None,
         ):
             return refused
+        native = place.admitted.native if place.admitted is not None else None
+        if refusal := lookup_provider_refusal(stored, provider=native):
+            return engine.Failed("gate", refusal.message, refusal.reason)
         # As stored: a step from before `contained` loads only what it could then.
         skills = await self._skills(work, stored)
         if isinstance(skills, engine.Failed):

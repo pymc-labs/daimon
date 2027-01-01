@@ -1037,19 +1037,43 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
         _AGENT_STEP + "test_mail_decision_refuses_other_turn_path_before_brief_or_session",
     ),
-    "may use web search and web fetch where the provider": (
-        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
+    "may use the web search and web fetch its place has on": (
+        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
         _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
     ),
-    "A lookup step does not load its agent's skills.": _HEADLESS
-    + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
+    "It too runs only on Managed Agents, and is refused": (
+        _CONTAINED
+        + "test_only_a_declared_lookup_step_is_refused_on_another_provider_before_its_brief",
+        _SCHED + "test_agent_place.py::"
+        "test_a_declared_lookup_step_refuses_other_provider_before_session",
+    ),
+    "A lookup step's turn holds its agent's own instructions": (
+        _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
+        _HEADLESS + "test_a_lookup_step_is_told_nothing_its_agent_s_repository_says",
+    ),
+    "The brief is the workflow's goal and step map": _CONTAINED
+    + "test_a_lookup_step_keeps_records_and_is_nudged",
+    "No skill, memory or repository instructions are added.": (
+        _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
+        _HEADLESS + "test_a_lookup_step_is_told_nothing_its_agent_s_repository_says",
+    ),
+    "Files its agent's sessions carry are there, but": (
+        _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
+        _HEADLESS + "test_a_lookup_step_is_told_nothing_its_agent_s_repository_says",
+    ),
+    "A web tool switched off during the step stays on": _HEADLESS
+    + "test_a_lookup_step_s_follow_up_keeps_the_web_tools_it_started_with",
+    "Only `closed` keeps nothing.": _CONTAINED
+    + "test_a_declared_closed_step_gets_closed_terms_and_content_free_records",
     "It takes an item of one field, an id": (
         _CONTAINED + "test_a_lookup_item_that_is_not_one_uuid_never_starts",
-        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
+        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
     ),
     "A version published before `contained` existed": (
         _CONTAINED + "test_a_stored_step_without_the_field_is_read_as_published",
         _CONTAINED + "test_a_data_change_to_an_old_shape_workflow_publishes_as_before",
+        _SCHED + "test_agent_place.py::"
+        "test_an_old_shape_lookup_step_reaches_the_run_as_any_step_does",
     ),
     "A step unchanged from any published version": (
         _CONTAINED + "test_an_old_shape_version_can_be_restored_and_published_again",

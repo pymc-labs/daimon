@@ -86,6 +86,20 @@ def _off(feature: str) -> dict[str, Any]:
     return {"features": {"workflows": "on", feature: "off"}}
 
 
+def _lead_step(profile: str, tools: list[str], *, declared: bool) -> dict[str, Any]:
+    step = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Do",
+        "tools": [f"daimon-mcp/lead_intake_{tool}" for tool in tools],
+        "session": "fresh",
+        "untrusted_waiver": "Each item alone.",
+        **({"contained": {"profile": profile}} if declared else {}),
+    }
+    each = {"kind": "for_each", "items": "${{ [1] }}", "do": step, "next": "f"}
+    return {"a": each, "f": {"kind": "finish"}}
+
+
 #: reason: the spec's nodes, triggers and the setup that makes publish show it.
 CASES: dict[str, dict[str, Any]] = {
     "workflows_off": {"settings": {"features": {"workflows": "off"}}},
@@ -122,6 +136,10 @@ CASES: dict[str, dict[str, Any]] = {
     "code_unavailable": {"nodes": CODE, "no_anthropic": True},
     "model_unavailable": {"nodes": {**FLOW, "a": {**STEP, "model": "claude-nope-9"}}},
     "backend_unsupported": {"backend": OPENAI, "keys": True},
+    "lookup_path_unsupported": {
+        "nodes": _lead_step("lookup", ["research_subject", "set_research"], declared=True),
+        "backend": GEMINI,
+    },
     "provider_not_configured": {"backend": GEMINI},
     "destination_unavailable": {
         "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}},
@@ -247,20 +265,6 @@ async def test_publish_shows_each_rule_a_run_applies(
     assert reason in errors + warnings, f"{reason}: {errors} {warnings}"
 
 
-def _lead_step(profile: str, tools: list[str], *, declared: bool) -> dict[str, Any]:
-    step = {
-        "kind": "agent",
-        "agent": "helper",
-        "instructions": "Do",
-        "tools": [f"daimon-mcp/lead_intake_{tool}" for tool in tools],
-        "session": "fresh",
-        "untrusted_waiver": "Each item alone.",
-        **({"contained": {"profile": profile}} if declared else {}),
-    }
-    each = {"kind": "for_each", "items": "${{ [1] }}", "do": step, "next": "f"}
-    return {"a": each, "f": {"kind": "finish"}}
-
-
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "old-shape"])
 @pytest.mark.parametrize(
     ("backend", "lookup", "closed"),
@@ -271,7 +275,7 @@ def _lead_step(profile: str, tools: list[str], *, declared: bool) -> dict[str, A
     ],
     ids=["openai", "gemini", "selfhosted"],
 )
-async def test_each_provider_takes_a_lead_step_as_it_did_before_the_field(
+async def test_each_other_provider_refuses_a_declared_lookup_and_takes_the_old_one_as_before(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     backend: BackendConfig,
@@ -279,9 +283,11 @@ async def test_each_provider_takes_a_lead_step_as_it_did_before_the_field(
     closed: str | None,
     declared: bool,
 ) -> None:
-    """Publish's preflight, the rule a run applies: a lookup step's web is no shell, so
-    OpenAI's always-on shell refuses it as it refused the research step. A closed step on
+    """Publish's preflight, the rule a run applies. A declared lookup runs on none of them; an
+    old one meets only OpenAI's always-on shell, as the research step did. A closed step on
     Gemini or a self-hosted harness is refused by its turn, not here (test_agent_place)."""
+    if declared:
+        lookup = "lookup_path_unsupported"
     expected = [
         ("lookup", ["research_subject", "set_research"], lookup),
         ("closed", ["read_source", "decide"], closed),

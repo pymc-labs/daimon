@@ -109,11 +109,12 @@ from daimon.core.workflows.agent_step import (
 )
 from daimon.core.workflows.engine import Failed, Unknown
 from daimon.core.workflows.place import StepPlace
-from daimon.core.workflows.preflight import Refusal
+from daimon.core.workflows.preflight import Refusal, lookup_provider_refusal
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import (
     AgentNode,
+    Containment,
     ForEachNode,
     SchemaField,
     WriteScope,
@@ -2311,6 +2312,49 @@ async def test_a_deciding_step_moved_to_openai_tells_its_owner_what_to_do(
     errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
     [error] = [e for e in errors if e.code == "content_free_path_unsupported"]
     assert (error.message, error.node) == (mail_step_storage.PATH_UNSUPPORTED_MESSAGE, "a")
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini", "selfhosted"])
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "old-shape"])
+def test_a_lookup_step_is_refused_on_another_provider_only_when_declared(
+    provider: str, declared: bool
+) -> None:
+    node = AgentNode(
+        kind="agent",
+        instructions="Look up.",
+        tools=["daimon-mcp/lead_intake_research_subject", "daimon-mcp/lead_intake_set_research"],
+        contained=Containment(profile="lookup") if declared else None,
+    )
+    refused = lookup_provider_refusal(node, provider=provider)
+    assert (refused is not None) == (declared and provider != "anthropic")
+    assert lookup_provider_refusal(node, provider=None) is None
+
+
+async def test_a_declared_lookup_step_moved_to_openai_does_not_publish_or_start(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its owner is told what to do, and never to turn on built-in tools, which it can't."""
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
+    step: dict[str, Any] = {
+        "kind": "agent",
+        "instructions": "Look up.",
+        "contained": {"profile": "lookup"},
+        "tools": ["daimon-mcp/lead_intake_research_subject", "daimon-mcp/lead_intake_set_research"],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead is looked up alone.",
+    }
+    nodes = {"each": {"kind": "for_each", "items": "${{ [] }}", "do": step}}
+    world = await make_world(db_session, nodes, "each", home="c1")
+    await _move_to_openai(db_session, world)
+    refused = await runs.start_run(
+        world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+    )
+    assert refused == Refusal(
+        "lookup_path_unsupported",
+        "This lookup step cannot run on its agent's current model provider. Ask an admin to"
+        " choose a provider that can run a lookup step. Nothing was read.",
+        "each",
+    )
 
 
 async def _records_decision(lane: Lane) -> None:

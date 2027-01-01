@@ -68,7 +68,6 @@ from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import (
-    AGENT_REFUSED,
     LaneReply,
     content_free_path_refusal,
     content_free_provider_refusal,
@@ -83,7 +82,7 @@ from daimon.core.workflows.place import (
     step_place,
     workflow_subject,
 )
-from daimon.core.workflows.preflight import builtins_grant, spend_user_id
+from daimon.core.workflows.preflight import builtins_grant, lookup_provider_refusal, spend_user_id
 from daimon.core.workflows.runs import StepWork, lane_of
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -144,6 +143,8 @@ class ProviderLaneTurn:
             step.session_terms is not None, provider=admitted.native
         ):
             return refused
+        if refusal := lookup_provider_refusal(node, provider=admitted.native):
+            return engine.Failed("gate", refusal.message, refusal.reason)
         if step.resume:
             raise Restart(NO_REATTACH)
         owner = subject.created_by_user_id
@@ -182,9 +183,6 @@ class ProviderLaneTurn:
                 profile=revision.profile if revision is not None else "",
             ):
                 return refused
-            if not step.tools.agent_skills and admission.routine_sandbox_tools:
-                # The opt-in turns on every built-in the agent has, more than the step may hold.
-                return engine.Failed("fatal", AGENT_REFUSED)
             ran = admission.agent
             if checks_ran_agent(admitted) and (
                 refused := ran_agent_refusal(
@@ -230,12 +228,10 @@ class ProviderLaneTurn:
 
 
 def _with_step(admission: Admission, *, step: StepTurn) -> Admission:
-    """The admission with the step's pinned skills, and without its agent's own where the
-    step loads none."""
+    """The admission with the step's pinned skills."""
     if getattr(step, "session_terms", None) is not None:
         return admission
-    admission = replace(admission, channel_skills=(*admission.channel_skills, *step.skills))
-    return admission if step.tools.agent_skills else replace(admission, agent_skills=False)
+    return replace(admission, channel_skills=(*admission.channel_skills, *step.skills))
 
 
 @dataclass(frozen=True)

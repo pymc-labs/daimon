@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
@@ -373,28 +374,16 @@ def _parsed(document: dict[str, Any]) -> Spec | None:
         return None
 
 
-def _keep_published(
-    validation: Validation, spec: Spec, versions: Sequence[WorkflowVersionRow]
-) -> Validation:
-    """`contained` is asked only of a step this publish adds or changes: one that some
-    published version of this workflow already held, hash for hash, was published before the
+def _published_steps(versions: Sequence[WorkflowVersionRow]) -> set[tuple[str, str]]:
+    """The steps any published version of this workflow held, by id and hash. `contained` is
+    asked only of a step this publish adds or changes: one of these was published before the
     field and publishes as before, so such a version can be restored."""
-    held = {
+    return {
         (node_id, node_hash(node))
         for version in versions
         if (before := _parsed(version.spec)) is not None
         for node_id, node in before.nodes.items()
     }
-    errors = [
-        e
-        for e in validation.errors
-        if not (
-            e.code == "needs_contained"
-            and e.node in spec.nodes
-            and (e.node, node_hash(spec.nodes[e.node])) in held
-        )
-    ]
-    return validation.model_copy(update={"errors": errors})
 
 
 async def publish_checks(
@@ -443,7 +432,8 @@ async def publish_checks(
         catalog = catalog.model_copy(
             update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}
         )
-    validation = validate_document(
+    checked = partial(
+        validate_document,
         document,
         catalog,
         run_budget_usd=float(features.run_budget_usd) if features else 5.0,
@@ -456,6 +446,7 @@ async def publish_checks(
             update={"retention_days": features.retention_days if features else None}
         ),
     )
+    validation = checked()
     if spec is None or tenant is None or features is None:
         return validation
     if any(e.code == "needs_contained" for e in validation.errors):
@@ -463,7 +454,8 @@ async def publish_checks(
             versions = await store.list_versions(
                 session, tenant_id=workflow.tenant_id, workflow_id=workflow.id
             )
-        validation = _keep_published(validation, spec, versions)
+        # Checked again whole: some checks run only where nothing is wrong yet.
+        validation = checked(published=_published_steps(versions))
     homed = workflow.model_copy(update=_sync(document))
     place = Place(workflow.tenant_id, homed, spec, workflow.live_version or 0, "live", by)
     errors = [*feature_refusals(features, spec)]
