@@ -1,7 +1,6 @@
 # Microsoft Teams
 
-Connect Daimon to Microsoft Teams, then learn how it behaves in 1:1 chats,
-channels and group chats.
+Connect Daimon to Microsoft Teams, then learn how it behaves there.
 
 ## Before you start
 
@@ -9,7 +8,7 @@ Teams differs from Discord and Slack in two ways:
 
 - **Teams pushes messages to you.** Microsoft delivers each message to an HTTPS
   address you provide, so the service needs a public hostname with a trusted
-  certificate. Discord and Slack dial out instead.
+  certificate.
 - **One deployment serves one organisation.** People from other organisations
   in its channels and group chats are answered as members.
 
@@ -35,7 +34,7 @@ You need:
 
 1. Go to [entra.microsoft.com](https://entra.microsoft.com), then **App
    registrations** > **New registration**.
-2. Name it (`daimon` is fine), choose **Accounts in this organizational
+2. Name it, choose **Accounts in this organizational
    directory only**, leave the redirect URI empty and select **Register**.
 3. Copy the **Application (client) ID** (`DAIMON_TEAMS__CLIENT_ID`) and the
    **Directory (tenant) ID** (`DAIMON_TEAMS__TENANT_ID`).
@@ -56,7 +55,7 @@ and private-channel messages need an application permission, covered below.
    existing app registration**. Paste the client ID and tenant ID.
 3. Leave the messaging endpoint empty until step 4.
 4. Open the bot > **Channels**. Under *Available channels*, select the name
-   **Microsoft Teams**. It is a link, not a button. Accept the terms, choose
+   **Microsoft Teams** (a link, not a button). Accept the terms, choose
    **Microsoft Teams Commercial** and select **Apply**. Teams should show as
    *Healthy*.
 
@@ -125,9 +124,8 @@ endpoint**, including the `/api/messages` suffix:
 https://teams.example.com/api/messages
 ```
 
-A missing suffix is the usual reason a bot never answers. Check that
-**Microsoft App ID** and **App Tenant ID** match step 1 and **App type** is
-SingleTenant, then select **Apply**.
+Check that **Microsoft App ID** and **App Tenant ID** match step 1 and **App
+type** is SingleTenant, then select **Apply**.
 
 ### 5. Build the app package
 
@@ -205,7 +203,7 @@ chats. Channel files live in SharePoint, which team-level consent cannot reach.
    `Files.ReadWrite.All` and **Grant admin consent**.
 2. Open each new channel's Files tab once, so its folder exists.
 
-No restart is needed, and each channel turns on within 10 minutes. The
+Each channel turns on within 10 minutes, without a restart. The
 permission reaches every file in the organisation, so Daimon opens and saves
 files only inside the channel's own Files folder. A shared channel hosted by
 another organisation keeps its files out of reach.
@@ -293,8 +291,7 @@ without a leading `/`, is a command.
 
 Platform admins are the owners of the admin team. The app must be
 installed in that team so Daimon can read its owners. See
-[admins](admins.md) for granted admins. Channel rules, budgets
-and environments work as elsewhere.
+[admins](admins.md) for granted admins.
 
 ### Files
 
@@ -355,16 +352,20 @@ sessions.
 
 ### Restart behaviour
 
-On shutdown the adapter stops admitting turns and gives running turns 60
-seconds, so give the container a 90-second stop grace (see
-[operations](operations.md#deploy-without-dropping-turns)). Turns cut off by a
-restart are marked interrupted: the next boot edits each of their cards to an
-interrupted notice before admitting new turns.
+Running turns get 60 seconds on shutdown, so give the container a 90-second stop
+grace (see [operations](operations.md#deploy-without-dropping-turns)). The next
+boot marks the card of each turn cut off as interrupted.
 
-Each incoming message runs once, even across restarts. A message still
-waiting when the restart began is kept, and the next process runs it unless it
-is over 10 minutes old, when the sender is asked to resend. A turn that had
-started is never rerun. A message sent to a 1:1 chat during the gap is lost.
+The next process runs waiting messages, and asks the senders of those 10 minutes
+to 24 hours old to resend, where Daimon may post. A turn that had started is
+never rerun, but a follow-up that a running reply had taken can be answered
+twice if the process is cut off. Messages sent to 1:1 chats meanwhile are lost.
+
+Unless a clean stop was recorded, the next process takes over about three
+minutes after the old one's last heartbeat, at its next 30-second check, once
+the database has released the old lock. A process without its database for 140
+seconds stops; a forced exit 100 seconds later is the fallback. Its supervisor
+must restart it.
 
 ### Platform limits
 

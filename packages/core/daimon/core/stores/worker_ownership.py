@@ -25,21 +25,21 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import OID
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-# From the last committed heartbeat, stop occurs within probe interval + probe
-# timeout + reconnect budget + hard exit. The margin covers event-loop scheduling
-# and connection teardown; this timing bound is required for exclusion.
+# Discord gives up a retry budget after a failed beat, so it is gone, hard exit included,
+# before the grace ends: its gateway handover rests on that timing. Teams gives up at the
+# revival limit and may outlive the grace; the fence on its claims is what excludes it.
 OWNER_PROBE_INTERVAL_S = 5
 OWNER_PROBE_TIMEOUT_S = 5
 OWNER_RETRY_BUDGET_S = 30
 OWNER_HARD_EXIT_S = 100
 OWNER_SCHEDULING_MARGIN_S = 40
-OWNER_LOSS_GRACE_S = (
-    OWNER_PROBE_INTERVAL_S
-    + OWNER_PROBE_TIMEOUT_S
-    + OWNER_RETRY_BUDGET_S
-    + OWNER_HARD_EXIT_S
-    + OWNER_SCHEDULING_MARGIN_S
+OWNER_REVIVAL_LIMIT_S = (
+    OWNER_PROBE_INTERVAL_S + OWNER_PROBE_TIMEOUT_S + OWNER_RETRY_BUDGET_S + OWNER_HARD_EXIT_S
 )
+# Silent for that long, a Teams process may not beat again. Others count it as dead a margin
+# later, which covers event-loop scheduling, connection teardown and a beat that commits
+# late: until it does, they judge the process by the beat before it.
+OWNER_LOSS_GRACE_S = OWNER_REVIVAL_LIMIT_S + OWNER_SCHEDULING_MARGIN_S
 
 
 _PG_LOCKS = table(

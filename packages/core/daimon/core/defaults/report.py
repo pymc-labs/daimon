@@ -1,6 +1,6 @@
 """Outcome/report types for `apply_defaults`.
 
-`ResourceOutcome` is one per YAML file / skill dir / swept row. `ApplyReport`
+`ResourceOutcome` is one per YAML file / skill dir / swept row / cleared duplicate. `ApplyReport`
 aggregates by resource kind. Both are pure data. The CLI plan builds its
 rich-table / JSON output from this.
 """

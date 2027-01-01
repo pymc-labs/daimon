@@ -18,6 +18,7 @@ from anthropic.types.beta import (
     SkillListResponse,
 )
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.anthropic_guard import AnthropicUnconfigured, anthropic_configured
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import (
@@ -49,7 +50,7 @@ from daimon.core.defaults.spec_merge import (
     merge_skills_with_ma,
     merge_tools_with_ma,
 )
-from daimon.core.errors import SpecError
+from daimon.core.errors import DefaultsError, SpecError
 from daimon.core.features.model_input import guidance_applies
 from daimon.core.features.snapshot import Sessions, resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
@@ -57,7 +58,6 @@ from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, create_agent, update_agent
 from daimon.core.specs import AgentSpec, dump_agent_spec
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 
 _log = structlog.get_logger(__name__)
@@ -76,6 +76,8 @@ async def reconcile_agent(
     references: object = None,
     create_only: bool = False,
     sessions: Sessions | None = None,
+    held_reads: Sessions | None = None,
+    on_duplicate_archived: Callable[[ResourceOutcome], None] | None = None,
     settings: Settings | None,
     agents: list[BetaManagedAgentsAgent] | None = None,
     on_provider_create: Callable[[str], None] | None = None,
@@ -87,6 +89,12 @@ async def reconcile_agent(
 
     With `sessions`, the agent's features (the `guidance` the prompt carries) are read
     from the store and `spec.features` is saved as the agent's own level.
+
+    `held_reads` reads on the connection of the transaction the caller holds, if any: the
+    duplicate clean-up asks there whether a duplicate answers for a saved Space.
+
+    `on_duplicate_archived` gets one `ARCHIVED` outcome for each duplicate that went, or on a
+    dry run would go; the returned outcome is the kept agent's.
 
     `create_only` refuses with `AgentNameTaken` instead of updating an agent
     that already has the name, so creating an agent can never rewrite someone
@@ -207,9 +215,17 @@ async def reconcile_agent(
     # Dedup: when MA holds multiple agents with the same daimon_name (the
     # multi_match condition), keep the canonical one (max
     # created_at, returned first by find_agents_by_daimon_tag) and archive
-    # the rest. Without this the duplicates accumulate forever.
+    # the rest. Without this the duplicates accumulate forever. One that answers for a
+    # saved Space is kept, and the outcome says so, on a dry run too.
     duplicates = matches[1:] if len(matches) > 1 else []
-    if duplicates and not dry_run:
+    kept: list[str] = []
+    if duplicates:
+        # Inline import: this module imports this package.
+        from daimon.core.space_agents import run_defaults_again, why_cleanup_keeps_agent
+
+        reads = held_reads or sessions
+        if reads is None:
+            raise DefaultsError("duplicate agents need a database to be cleaned up")
         canonical_account = ma_match.metadata.get(MA_METADATA_KEY_ACCOUNT) if ma_match else None
         for dup in duplicates:
             dup_account = dup.metadata.get(MA_METADATA_KEY_ACCOUNT)
@@ -227,14 +243,39 @@ async def reconcile_agent(
                     duplicate_account=dup_account,
                 )
                 continue
-            _log.info(
-                "reconcile.archive_duplicate",
-                kind="agent",
-                name=spec.name,
-                canonical_id=ma_match.id if ma_match else None,
-                duplicate_id=dup.id,
+            why = await why_cleanup_keeps_agent(
+                client,
+                dup.id,
+                tenant_id=tenant_id,
+                records=reads,
+                kept=f"a second agent named {spec.name}",
+                then=run_defaults_again(tenant_id) if managed else f"update {spec.name} again",
             )
-            await archive_agent(client, dup.id, scope=resource_scope(tenant_id=str(tenant_id)))
+            if why is not None:
+                _log.warning(
+                    "reconcile.duplicate_kept",
+                    tenant_id=str(tenant_id),
+                    name=spec.name,
+                    duplicate_id=dup.id,
+                    reason=why,
+                )
+                kept.append(why)
+                continue
+            if not dry_run:
+                _log.info(
+                    "reconcile.archive_duplicate",
+                    kind="agent",
+                    name=spec.name,
+                    canonical_id=ma_match.id if ma_match else None,
+                    duplicate_id=dup.id,
+                )
+                await archive_agent(client, dup.id, scope=resource_scope(tenant_id=str(tenant_id)))
+            if on_duplicate_archived is not None:
+                on_duplicate_archived(
+                    ResourceOutcome(
+                        kind="agent", name=spec.name, action=Action.ARCHIVED, anthropic_id=dup.id
+                    )
+                )
     # The safety preamble always, then the guidance unless it is Off or the agent is
     # isolated (no vault, no mounted env: the guidance would be wrong). Applied before
     # the hash, so a changed `guidance` updates the agent once, then stabilises.
@@ -254,6 +295,8 @@ async def reconcile_agent(
         asked=asked,
         settings=settings,
     )
+    if kept:
+        outcome.error = " ".join(dict.fromkeys(kept))
     if (
         on_provider_create is not None
         and outcome.action == Action.CREATED

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import math
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -20,6 +21,7 @@ from daimon.adapters.teams.http_service import TeamsHttpService, create_teams_ht
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.config import CryptoSettings, TeamsSettings
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.turn import TerminationReason, render_termination_notice
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.sim.script import Tool, Turn
@@ -131,6 +133,7 @@ async def _installed(
             resolver_cache=w.deps.resolver_cache,
             turn_deps=w.deps,
             deployment_default=w.deps.deployment_default,
+            heartbeat=OwnerHeartbeat(confirmed_at=math.inf),  # alive until the test ends it
         )
         tenant_id = derive_tenant_uuid(platform="teams", workspace_id=ENTRA)
         # Bot Framework's sign-in (MSAL) and its JWT checks are the platform's, not ours.

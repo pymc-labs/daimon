@@ -1156,15 +1156,13 @@ async def test_an_archive_that_only_changes_which_agent_answers_is_not_refused(
     assert await answer() == daimon.id, "the Space still gets an agent"
 
 
-_SPACE_CHECK = "refuse_archive_of_a_spaces_agent"
+_SPACE_CHECKS = ("refuse_archive_of_a_spaces_agent(", "why_cleanup_keeps_agent(")
 _ARCHIVE_WITHOUT_THE_SPACE_CHECK = {
     ("agent_convert.py", "convert_agent_to_daimon"): "owed before Spaces are turned on",
     ("agent_convert.py", "convert_agent_to_anthropic"): "owed before Spaces are turned on",
     ("agent_lifecycle.py", "_discard_created"): "owed before Spaces are turned on",
     ("agent_rename.py", "_archive_retired"): "owed before Spaces are turned on",
     ("defaults/preflight.py", "check_model_accepted"): "a throwaway agent",
-    ("defaults/reconcile_agents.py", "reconcile_agent"): "Daimon's own clean-up, not checked yet",
-    ("defaults/sweep.py", "sweep_removed_agents"): "Daimon's own clean-up, not checked yet",
     ("evals/runner/turns.py", "_opened"): "an eval's own fork",
     ("evals/runner/turns.py", "_own"): "an eval's own fork",
     ("ma.py", "delete_entire_workspace_for_testing"): "empties a test workspace",
@@ -1194,13 +1192,14 @@ def _agent_archive_lines(function: ast.AST) -> list[int]:
 
 
 def _asks_right_before(function: ast.AST, archive: int) -> bool:
-    """Whether the check is the last explicit await written before line `archive`."""
+    """Whether the check is the last await, `async with` or `async for` written before line
+    `archive`."""
     waits = [
-        (node.lineno, ast.unparse(node.value))
+        (node.lineno, ast.unparse(node.value) if isinstance(node, ast.Await) else "")
         for node in ast.walk(function)
-        if isinstance(node, ast.Await) and node.lineno < archive
+        if isinstance(node, ast.Await | ast.AsyncWith | ast.AsyncFor) and node.lineno < archive
     ]
-    return bool(waits) and max(waits)[1].startswith(f"{_SPACE_CHECK}(")
+    return bool(waits) and max(waits)[1].startswith(_SPACE_CHECKS)
 
 
 def _renamed_archives(path: str, tree: ast.Module) -> list[str]:
@@ -1212,8 +1211,9 @@ def _renamed_archives(path: str, tree: ast.Module) -> list[str]:
         and any(a.name == "archive_agent" != (a.asname or a.name) for a in node.names)
     ]
     for node in tree.body:
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            lines += _agent_archive_lines(node)
+        for each in node.body if isinstance(node, ast.ClassDef) else [node]:
+            if not isinstance(each, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                lines += _agent_archive_lines(each)
     return [f"{path}:{line}: import and call archive_agent under its own name" for line in lines]
 
 
@@ -1246,7 +1246,10 @@ def _scan_archives(
 
 
 def test_every_agent_archive_asks_the_spaces_first_or_says_why_not() -> None:
-    """The tests above prove that each archive is guarded; this one finds a new archive."""
+    """The tests above prove that each archive is guarded; this one finds a new archive.
+
+    Takes about six seconds because it searches core and every adapter for archive callers,
+    including callers absent from the known list."""
     root = Path(agent_lifecycle.__file__).parent
     adapters = root.parents[2] / "adapters"
     checked, unchecked, renamed = _scan_archives(
@@ -1258,6 +1261,8 @@ def test_every_agent_archive_asks_the_spaces_first_or_says_why_not() -> None:
     assert checked == {
         ("agent_lifecycle.py", "archive_agent_and_cleanup"),
         ("channel_copies.py", "archive_channel_copy"),
+        ("defaults/reconcile_agents.py", "reconcile_agent"),
+        ("defaults/sweep.py", "sweep_removed_agents"),
     }
     assert unchecked == set(_ARCHIVE_WITHOUT_THE_SPACE_CHECK)
 
@@ -1298,8 +1303,33 @@ def test_every_agent_archive_asks_the_spaces_first_or_says_why_not() -> None:
             {("new.py", "clear")},
             list[str](),
         ),
+        (
+            "from daimon.core.mux_compat import archive_agent\n"
+            "async def clear(client, session):\n"
+            "    await refuse_archive_of_a_spaces_agent(client)\n"
+            "    async with agent_name_lock(session):\n"
+            "        await archive_agent(client)\n",
+            {("new.py", "clear")},
+            list[str](),
+        ),
+        (
+            "from daimon.core.mux_compat import archive_agent\n"
+            "class Cleaner:\n"
+            "    retire = archive_agent\n"
+            "    async def clear(self, client):\n"
+            "        await self.retire(client)\n",
+            set[tuple[str, str]](),
+            ["new.py:3: import and call archive_agent under its own name"],
+        ),
     ],
-    ids=["an import alias", "a module alias", "an unlisted helper", "a wait after the check"],
+    ids=[
+        "an import alias",
+        "a module alias",
+        "an unlisted helper",
+        "a wait after the check",
+        "a lock taken after the check",
+        "a class alias",
+    ],
 )
 def test_the_archive_scan_finds_an_archive_that_escapes_the_check(
     source: str, unlisted: set[tuple[str, str]], renamed: list[str]

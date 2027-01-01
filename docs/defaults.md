@@ -231,11 +231,11 @@ error names the workspace, and existing tenants carry on.
 the reconciler skips the call when it matches. Skills use the fingerprint table
 below.
 
-**The sweep is asymmetric.** An agent or environment that leaves the tree is
-archived, never deleted, and a skill is deleted. Only defaults-managed
-resources are candidates, so your own agents are never touched. The skill sweep
-spares any skill that a live agent pins or a channel rule adds. If it cannot
-read the channel rules, it skips the sweep and reports a failure.
+**The sweep is asymmetric.** Daimon archives removed default agents and
+environments and deletes removed default skills. It leaves your own resources
+alone and keeps and reports agents while they answer for a saved Space. The
+skill sweep spares any skill that a live agent pins or a channel rule adds. If
+it cannot read the channel rules, it skips the sweep and reports a failure.
 
 Apply also runs at container start and from the Compose `init` service. A
 per-tenant version runs lazily when a tag fails to resolve, when the bot joins a
@@ -251,9 +251,10 @@ daimon defaults verify [--json] [--defaults-root PATH]
 
 Verify is always a dry run. It walks every ready install and buckets each as
 in sync, diverged (naming what would change) or unverifiable (a comparison
-failed). Installs not yet ready count as awaiting re-seed, not drift. It exits
-non-zero if anything diverged or could not be checked, so it works as a deploy
-gate.
+failed). Installs not yet ready count as awaiting re-seed, not drift. A
+duplicate agent that apply would archive counts as diverged; one kept for a
+Space does not. It exits non-zero if anything diverged or could not be checked,
+so it works as a deploy gate.
 
 ## How seeded skills are fingerprinted
 

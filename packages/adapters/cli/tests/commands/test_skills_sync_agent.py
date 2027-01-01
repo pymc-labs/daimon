@@ -114,10 +114,29 @@ def _make_rt(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("upload", "said"),
+    [
+        (
+            httpx.Response(
+                200,
+                json=skill_listed(id="sk_new", display_title="anything").model_dump(mode="json"),
+            ),
+            "synced (new)",
+        ),
+        (
+            httpx.Response(400, json={"error": {"message": "[/v1/skills] refused it"}}),
+            "[/v1/skills] refused it",
+        ),
+    ],
+    ids=["uploaded", "an error that reads as markup"],
+)
 @pytest.mark.asyncio
 async def test_sync_agent_impl_proceeds_without_pat_for_public_repo(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    upload: httpx.Response,
+    said: str,
 ) -> None:
     """No GitHub credential row is PAT-optional: the public repo is still fetched
     (no Authorization header) and its skill syncs. get_pat resolves to None and
@@ -138,20 +157,14 @@ async def test_sync_agent_impl_proceeds_without_pat_for_public_repo(
     github_http = httpx.AsyncClient(transport=httpx.MockTransport(_serve_tarball))
 
     router = MARouter()
-    router.add(
-        "POST",
-        r"/v1/skills",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=skill_listed(id="sk_new", display_title="anything").model_dump(mode="json"),
-        ),
-    )
+    router.add("POST", r"/v1/skills", lambda _req, _m: upload)
+    router.add("GET", r"/v1/skills", lambda _req, _m: list_response([]))
     router.add("GET", r"/v1/agents", lambda _req, _m: list_response([]))
     anthropic_client = build_fake_anthropic(router.dispatch)
 
     rt = _make_rt(db_session_factory, anthropic_client, fernet_key)
     buf = StringIO()
-    console = Console(file=buf, force_terminal=False, highlight=False, width=120)
+    console = Console(file=buf, force_terminal=False, highlight=False, width=400)
 
     await sync_agent(
         rt=rt,
@@ -164,7 +177,7 @@ async def test_sync_agent_impl_proceeds_without_pat_for_public_repo(
     assert fetched_with_auth == [False], (
         "public repo must be fetched without an Authorization header when no PAT is seeded"
     )
-    assert "synced (new)" in buf.getvalue(), "skill from a public repo must sync even without a PAT"
+    assert said in buf.getvalue(), "the upload is reached without a PAT, and its answer is shown"
 
 
 # ---------------------------------------------------------------------------
