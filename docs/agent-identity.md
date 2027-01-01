@@ -103,7 +103,7 @@ An admin can reset a face from a **Picture** row on the agent's detail screen
 with **Use default**, recorded in the panel audit. Custom uploads are turned
 off, and an agent that already has an uploaded picture keeps it until an admin
 resets it. Renaming an agent keeps its face. Archiving or deleting the agent
-deletes it.
+deletes it, unless Daimon finds another agent using that name.
 
 > **Warning:** Avatars are public. The MCP service serves each one at an
 > unguessable URL with no tenant or agent name in it, but anyone who sees a

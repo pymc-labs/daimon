@@ -24,7 +24,7 @@ import hashlib
 import json
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -512,6 +512,26 @@ class FakeMAState:
     )
 
 
+METADATA_NULL = (
+    'Failed to parse request: field "metadata": null is not a valid value for a map field; '
+    "omit the field to preserve, or set individual keys to null to delete them"
+)
+
+
+def patch_agent_metadata(held: Mapping[str, str], sent: Mapping[str, str | None]) -> dict[str, str]:
+    """The metadata an agent that holds `held` has after an update that sends `sent`.
+
+    Observed live 2026-12-31 UTC: a key the update leaves out is kept, and a null deletes its key.
+    """
+    metadata = dict(held)
+    for key, value in sent.items():
+        if value is None:
+            metadata.pop(key, None)
+        else:
+            metadata[key] = value
+    return metadata
+
+
 def make_fake_ma_handler(
     state: FakeMAState | None = None,
 ) -> Callable[[httpx.Request], httpx.Response]:
@@ -631,6 +651,18 @@ def make_fake_ma_handler(
             body = json.loads(request.content)
             existing = store[agent_id]
             merged: dict[str, object] = {**existing, **body}
+            if "metadata" in body:
+                if body["metadata"] is None:
+                    # Observed live 2027-01-01 UTC: a null in place of the map is refused.
+                    return httpx.Response(
+                        400,
+                        json={
+                            "type": "error",
+                            "error": {"type": "invalid_request_error", "message": METADATA_NULL},
+                        },
+                    )
+                held = cast("dict[str, str]", existing["metadata"])
+                merged["metadata"] = patch_agent_metadata(held, body["metadata"])
             if isinstance(body.get("model"), str):
                 # The response carries the model config form, as a create's does.
                 merged["model"] = {"id": body["model"], "speed": "standard"}

@@ -47,6 +47,11 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_KIND_CLAIM,
     TOKEN_LABEL_CLAIM,
 )
+from daimon.adapters.mcp.middleware.content_free_request import (
+    CLOSED_TOOL_NAMES,
+    UNLISTED_TOOL,
+    kept_tool_name,
+)
 from daimon.adapters.mcp.middleware.held_tools import (
     held_tool_refusal,
     narrow_to_held_tools,
@@ -107,6 +112,7 @@ from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms.visibility import disable_components, enable_components
+from mcp_types import CallToolRequestParams
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -286,6 +292,9 @@ class IdentityMiddleware(Middleware):
         user_id = claims.get("platform_user_id")
         token_kind = claims.get(TOKEN_KIND_CLAIM)
         token_jti = claims.get(TOKEN_JTI_CLAIM)
+        content_free = claims.get(CONTENT_FREE_CLAIM) is True
+        if content_free and context.method == "tools/call":
+            context = _without_made_up_call(context)
         name = (
             getattr(context.message, "name", None)
             if context.method == "tools/call"
@@ -296,6 +305,7 @@ class IdentityMiddleware(Middleware):
             if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", name)
             else "<invalid>"
         )
+        tool_name = kept_tool_name(tool_name, method=context.method, content_free=content_free)
         with capture_decision() as decision:
             try:
                 result = await self._resolve_request(context, call_next)
@@ -975,6 +985,17 @@ def _call_arguments(message: object) -> Mapping[str, object] | None:
     """A call's arguments, which tell which older tool a new own tool's call stands for."""
     arguments: object = getattr(message, "arguments", None)
     return cast("Mapping[str, object]", arguments) if isinstance(arguments, Mapping) else None
+
+
+def _without_made_up_call(context: MiddlewareContext) -> MiddlewareContext:
+    """A content-free credential's call, emptied and renamed unless it runs a declared tool, so
+    no check, log line or error after this point sees a name or an argument of a call the model
+    made up. Such a call is refused under either name (`step_refusal`)."""
+    message = context.message
+    called, _ = _called_tool(message)
+    if called in CLOSED_TOOL_NAMES or not isinstance(message, CallToolRequestParams):
+        return context
+    return context.copy(message=message.model_copy(update={"name": UNLISTED_TOOL, "arguments": {}}))
 
 
 def _called_tool(message: object) -> tuple[str, bool]:

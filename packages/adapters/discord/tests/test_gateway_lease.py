@@ -15,11 +15,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
+import structlog
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.__main__ import connect_gateway, start_when_leased
 from daimon.adapters.discord.runtime import DiscordRuntime, hold_worker_owner
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import McpSettings
+from daimon.core.process_owner import OwnerConnection
 from daimon.core.stores import audience_facts as audience_store
 from daimon.core.stores import discord_gateway_lease
 from daimon.core.stores import workspace_members as members_store
@@ -30,6 +32,7 @@ from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import wipe_schema
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
 from discord.ext import commands
 from sqlalchemy import event as sa_event
 from sqlalchemy import text
@@ -125,6 +128,30 @@ async def test_first_process_takes_the_lease_immediately(
         assert row.holder_owner_key == lease.owner_key
         assert row.released_at is not None
         assert not lease.held
+
+
+async def test_a_lease_taken_as_the_wait_is_cancelled_is_handed_back(
+    db_nullpool_engine: AsyncEngine, lock_key: int
+) -> None:
+    """A stop that comes in that moment: nobody will connect on the lease."""
+    async with _process(db_nullpool_engine, lock_key) as (lease, lost):
+
+        def taken(_logger: object, _method: str, entry: Any) -> Any:
+            if entry["event"] == "discord.gateway_lease_acquired":
+                waiter.cancel()
+            return entry
+
+        processors = structlog.get_config()["processors"]
+        processors.insert(0, taken)
+        try:
+            waiter = asyncio.create_task(lease.acquire(lost))
+            async with hang_limit("the cancelled wait"):
+                await asyncio.wait({waiter})
+        finally:
+            processors.remove(taken)
+        assert waiter.cancelled() and not lease.held
+        assert (await _row(db_nullpool_engine)).released_at is not None
+        assert not await _lock_granted(db_nullpool_engine, lock_key)
 
 
 async def test_second_process_waits_for_a_clean_release_then_goes_at_once(
@@ -939,7 +966,7 @@ async def test_reconnect_requires_the_same_unreleased_acquisition(
 async def test_reconnect_propagates_database_and_commit_failures(stage):
     from sqlalchemy.exc import SQLAlchemyError
 
-    lease = GatewayLease(1, connection=lambda: None, lock=asyncio.Lock(), lock_key=2)
+    lease = GatewayLease(1, OwnerConnection(MagicMock()), lock_key=2)
     candidate = AsyncMock(spec=AsyncConnection)
     result = MagicMock()
     result.scalar_one_or_none.return_value = datetime(2026, 5, 1, tzinfo=UTC)

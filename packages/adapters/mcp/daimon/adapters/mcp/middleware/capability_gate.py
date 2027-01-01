@@ -96,6 +96,8 @@ log = structlog.get_logger(__name__)
 
 #: Audit reason for a call refused because its capability is Off.
 DENIAL_REASON: Final = "capability_off"
+#: The audit reason when a closed step's credential calls a tool its step does not list.
+CLOSED_STEP_DENIAL: Final = "closed_step_tool"
 #: Audit reason for a call refused because this deployment lacks its capability's setup.
 UNSET_REASON: Final = "capability_unset"
 
@@ -517,6 +519,9 @@ class CapabilityGateMiddleware(Middleware):
         if isinstance(auth, AuthIdentity) and (
             refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
         ):
+            if auth.content_free:
+                # Refused on purpose, so the audit says denied: an error would hide it.
+                record_denial(CLOSED_STEP_DENIAL)
             raise ToolError(refused)
         # A changed or deleted routine has no place. Its previous private run cannot widen.
         if isinstance(auth, AuthIdentity) and auth.routine_id is not None:

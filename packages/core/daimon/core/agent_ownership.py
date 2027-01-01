@@ -16,8 +16,10 @@ from contextlib import asynccontextmanager
 
 import anyio
 import structlog
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.db import allow_provider_lock_wait
+from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
     LEGACY_BUILTIN_AGENT_NAME,
     MA_METADATA_KEY_NAME,
@@ -79,6 +81,41 @@ def own_agent_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]
     if any(n and is_renamed_seeded_record(n, agent.metadata) for n in (agent.name, config_name)):
         own = (*own, LEGACY_BUILTIN_AGENT_NAME)
     return tuple(dict.fromkeys(n for n in own if n))
+
+
+async def names_used_after_archive(
+    client: AsyncAnthropic,
+    names: Sequence[str],
+    *,
+    tenant_id: uuid.UUID,
+    archived_id: str,
+    records: async_sessionmaker[AsyncSession],
+    before: Sequence[BetaManagedAgentsAgent],
+) -> set[str]:
+    """The names the tenant's other live agents list as their own (`own_agent_names`).
+
+    Call after the archive returns to protect names the new listing finds still in use. If the
+    second listing raises an `Exception`, log a warning and use the earlier list. Cleanup still
+    requires a usable transaction. A provider archive cannot be rolled back. A locally stored
+    archive can.
+
+    Both callers run the same listing before the archive, so a fault that fails every time stops
+    them before anything irreversible happens. Undoing the cleanup of a provider archive would
+    leave an archived agent whose keys stay active and whose channels may have no agent to
+    answer."""
+    try:
+        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
+    except Exception:  # the archive is done: the earlier list decides
+        _log.warning(
+            "agent_ownership.list_after_archive_failed",
+            tenant_id=str(tenant_id),
+            agent_names=names,
+            ma_agent_id=archived_id,
+            decided_from="the listing before the archive",
+            exc_info=True,
+        )
+        active = before
+    return {n for agent in active if agent.id != archived_id for n in own_agent_names("", agent)}
 
 
 async def agent_records_in_transaction(

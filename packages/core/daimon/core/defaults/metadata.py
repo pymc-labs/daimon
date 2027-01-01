@@ -292,6 +292,21 @@ def build_metadata(
     return metadata
 
 
+def agent_metadata_patch(
+    held: Mapping[str, str], wanted: Mapping[str, str]
+) -> dict[str, str | None]:
+    """What an update sends so that an agent holding `held` gets the metadata `wanted`.
+
+    An agent update patches metadata: a key it leaves out is kept, and only None deletes
+    one. The isolated mark follows the agent's file both ways, so it is deleted here. Any
+    other key that `wanted` lacks is kept: an owner, `daimon_managed`, another writer's key.
+    """
+    patch: dict[str, str | None] = dict(wanted)
+    if MA_METADATA_KEY_ISOLATED in held:
+        patch.setdefault(MA_METADATA_KEY_ISOLATED, None)
+    return patch
+
+
 # MA hard-enforced limit on skill display_title length (probed 2026-05-09).
 _DISPLAY_TITLE_MAX = 64
 

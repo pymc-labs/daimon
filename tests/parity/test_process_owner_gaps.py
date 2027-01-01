@@ -11,6 +11,8 @@ import ast
 from pathlib import Path
 
 import pytest
+from daimon.core import process_owner
+from daimon.core.stores import discord_gateway_lease
 from daimon.core.stores import worker_ownership as times
 from daimon.core.stores.domain import CHAT_PLATFORMS
 
@@ -133,3 +135,25 @@ def test_discord_is_gone_before_the_grace_ends() -> None:
     )
     assert gives_up_s == 40
     assert gives_up_s + times.OWNER_HARD_EXIT_S < times.OWNER_LOSS_GRACE_S
+
+
+def test_an_owner_watch_gives_up_through_the_shared_helper() -> None:
+    """`_within` cuts the connection. asyncio's own limits only cancel, and a cancelled statement
+    waits without a limit for a server that the network hides."""
+    watches = {
+        **{
+            f"{adapter}.{name}": node
+            for adapter, own in _holders()[1].items()
+            for name, node in own.items()
+        },
+        **{
+            module.__name__: ast.parse(Path(module.__file__).read_text())
+            for module in (process_owner, discord_gateway_lease)
+        },
+    }
+    assert {name: _names(tree) & {"timeout", "wait_for"} for name, tree in watches.items()} == {
+        name: set[str]() for name in watches
+    }
+    assert {
+        name for name, tree in watches.items() if _names(tree) & {"_within", "within", "alone"}
+    } == set(watches)

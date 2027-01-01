@@ -42,6 +42,7 @@ from daimon.adapters.cli.commands.agents import (
     agents_rename,
     agents_update,
 )
+from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import FACE_WAIT_S, CliRuntime
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core import agent_fork, agent_identity, agent_lifecycle, channel_backend
@@ -992,6 +993,55 @@ async def test_agents_update_preserves_inherited_mcp_toolset_when_yaml_omits_it(
     assert any(
         t.get("type") == "mcp_toolset" and t.get("mcp_server_name") == "daimon-mcp" for t in tools
     ), f"update must re-include the mcp_toolset referencing daimon-mcp; got tools={tools!r}"
+
+
+@pytest.mark.parametrize("name", ["alpha-reader", "alpha[/]reader"])
+def test_agents_update_refuses_a_report_reader(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    name: str,
+) -> None:
+    """A published report's reader is Daimon's own copy: a file never overwrites it.
+    `[/]` in a name is printed as it is, not read as Rich markup."""
+
+    async def seed() -> uuid.UUID:
+        async with schema_sessionmaker.begin() as session:
+            tenant = await make_tenant(session, platform="cli", workspace_id="local")
+            return tenant.id
+
+    reader = _agent_json(
+        agent_id="ag_reader",
+        name=name,
+        tenant_id=asyncio.run(seed()),
+        metadata={"daimon_reader_of": "src-hash-1", "daimon_isolated": "true"},
+    )
+    writes: list[str] = []
+
+    def on_write(req: httpx.Request, _m: object) -> httpx.Response:
+        writes.append(req.url.path)
+        return httpx.Response(200, json=reader)
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([reader]))
+    router.add("GET", r"/v1/agents/ag_reader", lambda req, m: httpx.Response(200, json=reader))
+    router.add("POST", r"/v1/agents.*", on_write)
+    out = StringIO()
+    console = Console(file=out, force_terminal=False, highlight=False, width=200)
+    rt = build_cli_runtime(schema_sessionmaker, router=router, settings=_FakeSettings())
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text(f"name: {name}\nmodel: claude-sonnet-4-6\nsystem: Mine.\n")
+
+    with pytest.raises(typer.Exit) as stopped:
+        run_cli(
+            agents_update(rt=rt, console=console, name=name, path=spec_path),
+            console=console,
+        )
+
+    assert stopped.value.exit_code == 1
+    assert out.getvalue() == (
+        f"✗ {name} is a report reader that Daimon keeps itself. It can't be updated from a file.\n"
+    )
+    assert writes == []
 
 
 @pytest.mark.asyncio

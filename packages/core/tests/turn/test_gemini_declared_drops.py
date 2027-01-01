@@ -790,7 +790,7 @@ async def test_guidance_backfill_re_materializes_gemini_counterpart(
     from daimon.core.agent_guidance import apply_credential_guidance
     from daimon.core.defaults.backfill_guidance import backfill_credential_guidance
     from daimon.core.mux_compat import update_agent_ignored
-    from mux.testing.drivers.anthropic.ma import json_body, list_response
+    from mux.testing.drivers.anthropic.ma import json_body, list_response, patch_agent_metadata
 
     request, plan, _, _, calls, _, _, router, service, source, actor, accepted = ordinary
     _as_template(plan, tmp_path, monkeypatch)
@@ -816,7 +816,7 @@ async def test_guidance_backfill_re_materializes_gemini_counterpart(
         if "system" in body:
             state["system"] = body["system"]
         if "metadata" in body:
-            state["metadata"] = body["metadata"]
+            state["metadata"] = patch_agent_metadata(state["metadata"], body["metadata"])
         state["version"] = int(state["version"]) + 1
         versions[int(state["version"])] = dict(state)
         return httpx.Response(200, json=state)

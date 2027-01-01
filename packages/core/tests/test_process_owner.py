@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -17,7 +16,8 @@ from daimon.core import process_owner
 from daimon.core.process_owner import OwnerHeartbeat, hold_owner_key, stop_on_owner_loss
 from daimon.core.stores.message_workers import beat_worker, stop_worker
 from daimon.core.stores.worker_ownership import owner_is_alive
-from daimon.testing.db import build_test_engine, isolated_test_schema, sibling_nullpool_engine
+from daimon.testing.database_network import Network, through_a_network
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import Engine, event, text
@@ -145,112 +145,16 @@ def _stop(sql: str) -> bool:
     return sql.startswith("UPDATE message_workers") and "last_seen_at >" not in sql
 
 
-class Network:
-    """The way to the database, where one connection can fall silent while others work.
-
-    It does so at a statement chosen by `stall`: on the `request`, which the server gets only
-    after `let_go`, on its `sync`, so that the server runs it and does not commit, or on the
-    `answer`, once the server has run it. The client's hang-up
-    reaches the server at once unless the connection is `severed`: then with the rest, late.
-    """
-
-    def __init__(self, host: str, port: int) -> None:
-        self.target = host, port
-        self.clients = 0  # not hung up yet
-        self.statement: Callable[[str], bool] | None = None
-        self.at, self.severed = "", False
-        self.held, self.let_go = asyncio.Event(), asyncio.Event()
-
-    def stall(self, statement: Callable[[str], bool], at: str, *, severed: bool = False) -> None:
-        self.statement, self.at, self.severed = statement, at, severed
-
-    async def serve(self, client: asyncio.StreamReader, answers: asyncio.StreamWriter) -> None:
-        self.clients += 1
-        silent = asyncio.Event()  # this connection's answers are held back
-        replies, server = await asyncio.open_connection(*self.target)
-        backwards = asyncio.create_task(self._answers(replies, answers, silent))
-        unsent: list[bytes] = []
-        through = True
-
-        async def later() -> None:
-            nonlocal through
-            await self.let_go.wait()
-            server.write(b"".join(unsent))
-            through = True
-
-        rest = asyncio.create_task(later())
-        try:
-            async for statement, message in self._messages(client):
-                runs = self.at != "sync" or message[:1] == b"B"  # not when it is only prepared
-                if self.statement is not None and self.statement(statement) and runs:
-                    self.statement = None
-                    silent.set()
-                    self.held.set()
-                    through = self.at != "request"
-                if silent.is_set() and message[:1] == b"S" and self.at == "sync":
-                    through = self.let_go.is_set()
-                if through:
-                    server.write(message)
-                else:
-                    unsent.append(message)
-                if silent.is_set() and message[:1] == b"S":  # the end of the stalled statement
-                    through = self.let_go.is_set()
-        finally:
-            self.clients -= 1
-            if silent.is_set() and self.severed:
-                await rest
-            rest.cancel()
-            server.close()
-            await asyncio.gather(backwards, rest, return_exceptions=True)
-
-    async def _messages(self, client: asyncio.StreamReader) -> AsyncIterator[tuple[str, bytes]]:
-        """Each protocol message, with the SQL where it runs a statement; until the hang-up."""
-        prepared: dict[bytes, str] = {}
-        started = False
-        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
-            while True:
-                kind = await client.readexactly(1) if started else b""
-                size = await client.readexactly(4)
-                body = await client.readexactly(int.from_bytes(size) - 4)
-                started = started or body[:4] == b"\x00\x03\x00\x00"  # not a request for TLS
-                sql = ""
-                if kind == b"P":
-                    name, query, _ = body.split(b"\0", 2)
-                    prepared[name] = query.decode()
-                elif kind == b"B":
-                    sql = prepared[body.split(b"\0", 2)[1]]
-                yield sql, kind + size + body
-
-    async def _answers(
-        self, source: asyncio.StreamReader, sink: asyncio.StreamWriter, silent: asyncio.Event
-    ) -> None:
-        with contextlib.suppress(ConnectionError):
-            while data := await source.read(65536):
-                if silent.is_set():
-                    await self.let_go.wait()
-                sink.write(data)
-        sink.close()
-
-
 @asynccontextmanager
 async def _through_a_network(
     owner: Owner, poolclass: type[Pool] = NullPool
 ) -> AsyncIterator[Network]:
     direct = owner.engine
-    schema = isolated_test_schema(direct)
-    assert schema is not None and direct.url.host is not None
-    path = Network(direct.url.host, direct.url.port or 5432)
-    server = await asyncio.start_server(path.serve, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    url = direct.url.set(host="127.0.0.1", port=port).render_as_string(hide_password=False)
-    owner.engine = build_test_engine(url, schema, poolclass=poolclass)
-    try:
-        yield path
-    finally:
-        path.let_go.set()
-        await owner.engine.dispose()
-        owner.engine = direct
-        server.close()
+    async with through_a_network(direct, poolclass) as (path, owner.engine):
+        try:
+            yield path
+        finally:
+            owner.engine = direct
 
 
 async def _nothing_is_left(path: Network) -> None:

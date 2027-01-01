@@ -30,6 +30,7 @@ from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
+    names_used_after_archive,
     own_agent_names,
     record_agent_creator,
 )
@@ -426,16 +427,18 @@ async def archive_agent_and_cleanup(
         live = next((other for other in active if other.id == agent.id), None)
         if live is None or not set(own_agent_names("", live)).issubset(names):
             raise AgentArchiveChanged()
-        used = {
-            alias
-            for other in active
-            if other.id != agent.id
-            for alias in own_agent_names("", other)
-        }
         await refuse_archive_of_a_spaces_agent(
             client, spaces, live.id, tenant_id=tenant_id, records=records
         )
         await archive_agent(client, live.id, scope=scope, records=records)
+        used = await names_used_after_archive(
+            client,
+            names,
+            tenant_id=tenant_id,
+            archived_id=live.id,
+            records=records,
+            before=active,
+        )
         await _forget_archived_agent(
             session,
             tenant_id=tenant_id,

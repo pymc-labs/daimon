@@ -143,9 +143,9 @@ class AgentSpec(BaseModel):
       `Field(exclude=True)` keeps it out of `model_dump()`, exactly like
       `skills` and `skill_repos` above. Because it is excluded, `isolated`
       does not participate in `compute_spec_fingerprint` (which hashes
-      `dump_agent_spec(spec, mode="json")`) — that is correct rather than a
-      gap, since the flag's only observable effects (no `mcp_servers`, no
-      `mcp_toolset` tool) both participate in the hash directly.
+      `dump_agent_spec(spec, mode="json")`). Reconciliation compares the
+      isolation mark separately because the dumped spec can be identical in
+      both modes.
     - `template: bool` marks a file that is only a starting point for new agents
       in the web app. It is never provisioned, so it never reaches a payload.
     """

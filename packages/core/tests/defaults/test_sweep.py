@@ -426,7 +426,11 @@ async def test_what_an_archive_depends_on_is_read_on_the_connection_that_holds_t
     assert not report.is_failure()
     assert archived[-2:] == ["ag_old", "ag_gone"]
     [lock_connection] = locked
-    assert [kind for kind, _ in reads] == ["policy", "record", "policy", "record"]
+    assert [kind for kind, _ in reads] == [
+        *["policy", "record"],  # the duplicate, before the update
+        *["policy", "record"],  # and right before its archive
+        *["policy", "record"],  # the removed agent
+    ]
     assert all(connection == lock_connection for _, connection in reads)
 
 

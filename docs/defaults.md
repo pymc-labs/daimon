@@ -36,6 +36,10 @@ recognises what it owns. Declaring `mcp_servers` without a matching
 `{type: mcp_toolset, mcp_server_name: ...}` entry in `tools` is rejected at
 parse time.
 
+For Managed Agents, keep `isolated: true` in the file to retain isolation.
+Omitting it lifts isolation, ends existing agent-chat conversations and prevents
+starts with uploaded bundles.
+
 <!-- knowledge: web -->
 The web app offers a `template: true` file as a starting point for new agents.
 <!-- /knowledge -->
@@ -227,9 +231,10 @@ Registering a tenant fails when its id starts with the same 8 hex characters as
 an existing tenant's, because skill titles name a tenant by that prefix. The
 error names the workspace, and existing tenants carry on.
 
-**Apply is idempotent.** Agents and environments carry a spec fingerprint, and
-the reconciler skips the call when it matches. Skills use the fingerprint table
-below.
+**Apply is idempotent.** Agents and environments carry a spec fingerprint. The
+reconciler skips an unchanged environment, and can skip an unchanged agent when
+its isolation mark also matches and its built-in connection needs no repair.
+Skills use the fingerprint table below.
 
 **The sweep is asymmetric.** Daimon archives removed default agents and
 environments and deletes removed default skills. It leaves your own resources

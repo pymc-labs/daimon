@@ -64,6 +64,7 @@ from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
     list_response,
+    patch_agent_metadata,
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session, ma_session_agent
@@ -201,8 +202,10 @@ def _register_defaults_routes(router: MARouter, workspace: _Workspace) -> None:
     def update_agent(req: httpx.Request, m: re.Match[str]) -> httpx.Response:
         body: dict[str, Any] = json.loads(req.content)
         agent_id = m.group(1)
-        existing_metadata = workspace.agents[agent_id]["metadata"]
-        payload = _agent_json(agent_id, metadata=body.get("metadata", existing_metadata))
+        metadata = patch_agent_metadata(
+            workspace.agents[agent_id]["metadata"], body.get("metadata", {})
+        )
+        payload = _agent_json(agent_id, metadata=metadata)
         workspace.agents[agent_id] = payload
         return httpx.Response(200, json=payload)
 

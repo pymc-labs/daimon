@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from typing import cast
+from typing import Final, cast
 
 import jwt
 from daimon.core.content_free_logs import marked
 from daimon.core.mcp_auth import CONTENT_FREE_CLAIM
+from daimon.core.workflows.tool_declarations import CLOSED_TOOLS
 from starlette.applications import Starlette
 from starlette.datastructures import State
 from starlette.routing import Match, Mount, Route, WebSocketRoute
 from starlette.types import Receive, Scope, Send
 
 REPLY_MARK_SCOPE = "daimon.content_free_reply"
+
+#: The tools a content-free credential may call, by the name it calls them.
+CLOSED_TOOL_NAMES: Final = frozenset(tool.partition("/")[2] for tool in CLOSED_TOOLS)
+#: What a record calls any other tool such a credential asked for. Never a tool's own name.
+UNLISTED_TOOL: Final = "unlisted_tool"
 
 _NO_DECIDING_TOOL = (
     "The mail decision runs only on the managed-agents path, which offers only "
@@ -75,6 +81,15 @@ ROUTE_CREDENTIALS: dict[str, tuple[str, str]] = {
     "/.well-known/openid-configuration/discord": ("never", _NO_DECIDING_TOOL),
     "/.well-known/openid-configuration/slack": ("never", _NO_DECIDING_TOOL),
 }
+
+
+def kept_tool_name(name: str, *, method: str | None, content_free: bool) -> str:
+    """The tool name a record, log line or label may keep. The model chooses the name it
+    calls, and a content-free one has read the mail: its call keeps only a declared tool's.
+    A listing's name is Daimon's own."""
+    if not content_free or method == "tools/list" or name in CLOSED_TOOL_NAMES:
+        return name
+    return UNLISTED_TOOL
 
 
 class ContentFreeRequestError(Exception):

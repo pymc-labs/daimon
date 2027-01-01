@@ -376,12 +376,13 @@ without one. An operator token never changes issues.
 ## Audit security events
 
 Daimon queues events for authenticated MCP `tools/call` and `tools/list` requests.
-Queue overflow or a failed write can leave gaps.
+Queue overflow or failed writes can leave gaps.
 
-The event records tenant, account, platform user and agent identifiers,
-tool name, time, outcome and a reason code. A registered token adds its kind
+Events record tenant, account, platform user and agent identifiers,
+tool name, time, outcome and reason code. A registered token adds its kind
 and `jti`. Arguments, messages, credentials, response bodies and error text
 are never stored. Refusals from access rules record `authz:<reason>`.
+Mail-deciding steps' other calls record `unlisted_tool`.
 
 ```bash
 daimon audit list <tenant-uuid> --since 2026-09-28T00:00:00Z --json

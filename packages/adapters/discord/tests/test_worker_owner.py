@@ -107,7 +107,7 @@ async def test_transient_owner_connection_loss_does_not_cancel_worker(
     owner_probe,
 ) -> None:
     entered, stopped, ownership_lost = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    owner_engine = MagicMock(spec=AsyncEngine)
+    owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
     attempts = 0
 
     def connect() -> AsyncConnection:
@@ -156,7 +156,7 @@ async def test_one_timed_out_heartbeat_recovers_without_stopping(
     original_execute = AsyncConnection.execute
     updates = 0
     owner_connections: list[AsyncConnection] = []
-    owner_engine = MagicMock(spec=AsyncEngine)
+    owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
 
     def connect() -> AsyncConnection:
         connection = db_nullpool_engine.connect()
@@ -178,14 +178,6 @@ async def test_one_timed_out_heartbeat_recovers_without_stopping(
                 await release.wait()
         return await original_execute(self, statement, *args, **kwargs)
 
-    deadlines = []
-
-    def timeout(delay):
-        deadline = asyncio.timeout(delay)
-        deadlines.append(deadline)
-        return deadline
-
-    monkeypatch.setattr(runtime_module.asyncio, "timeout", timeout)
     async with hold_worker_owner(owner_engine, owner_key=owner_key, ownership_lost=lost):
         factory = async_sessionmaker(db_nullpool_engine)
         async with factory() as session:
@@ -196,9 +188,10 @@ async def test_one_timed_out_heartbeat_recovers_without_stopping(
         # Limit the stalled update to the known owner connection.
         monkeypatch.setattr(AsyncConnection, "execute", block_first_update)
         try:
-            (await owner_probe()).set()
-            await asyncio.wait_for(blocked.wait(), timeout=2)
-            deadlines[-1].reschedule(asyncio.get_running_loop().time())
+            with monkeypatch.context() as heartbeat_limit:
+                heartbeat_limit.setattr(runtime_module, "OWNER_PROBE_TIMEOUT_S", 0.05)
+                (await owner_probe()).set()
+                await asyncio.wait_for(blocked.wait(), timeout=2)
             heartbeat = await owner_probe()
             assert updates == 1 and len(owner_connections) == 2, "the timed-out owner was replaced"
             heartbeat.set()
@@ -229,7 +222,7 @@ async def test_reconnect_after_grace_fails_stop(
     db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe
 ) -> None:
     lost = asyncio.Event()
-    owner_engine = MagicMock(spec=AsyncEngine)
+    owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
     attempts = 0
     allow_reconnect = False
 
@@ -331,7 +324,7 @@ async def test_sustained_owner_loss_drains_without_cancellation(
     bot._drain_and_close = AsyncMock(side_effect=lambda: stopped.set())
     watcher = asyncio.create_task(drain_on_owner_loss(bot))
     owner_connection = db_nullpool_engine.connect()
-    owner_engine = MagicMock(spec=AsyncEngine)
+    owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
     owner_engine.connect.side_effect = lambda: owner_connection
     original_execute = AsyncConnection.execute
 
@@ -471,7 +464,7 @@ async def test_owner_teardown_frees_the_owner_key_even_when_a_step_fails(
     ) as lease:
         await owner_probe()
         await _assert_owner_lock(db_nullpool_engine, owner_key)
-        connection = lease._connection()
+        connection = lease._line.usable
         assert connection is not None, "teardown acts on the actual owner backend"
     assert unlocking and connection.closed, "teardown reached the unlock and let the backend go"
     assert not lost.is_set(), "a failed teardown step is not a lost owner"

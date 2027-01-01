@@ -185,9 +185,10 @@ and a routine do not. The operator CLI is the recovery path.
 The web app does not count as inside either, and shows such a channel read-only.
 <!-- /knowledge -->
 
-Archiving an agent or an environment clears every channel that picks it. So the
-archive is refused while a private channel picks it, unless you are inside that
-channel. Pick another one in the channel first.
+Archiving an environment clears every channel that picks it. Archiving an agent
+does the same, unless Daimon finds another agent using that name. Either archive
+is refused while a private channel picks the agent or environment, unless you
+are inside that channel. Pick another one in the channel first.
 
 ## Agents, forks and skills
 
