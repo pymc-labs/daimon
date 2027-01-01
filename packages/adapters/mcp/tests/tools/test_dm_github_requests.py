@@ -58,6 +58,7 @@ from daimon.core.stores.github_access_requests import (
     cancel_request,
     claim_due_expiry_group,
     get_delivery,
+    grant_wake_key,
     list_asker_requests,
     lookup_request,
     request_access,
@@ -67,7 +68,7 @@ from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.github_person_identity import pair, unpair_person
 from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
-from daimon.core.stores.task_continuations import get_continuation
+from daimon.core.stores.task_continuations import get_continuation, record_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, delete_origin, get_active_origin
 from daimon.core.turn_origin import turn_origin
@@ -2077,3 +2078,94 @@ async def test_a_sign_in_does_not_go_on_with_a_repo_the_agent_can_only_read(
     assert saved is not None and saved.status == "open" and queued is None
     assert "This GitHub account doesn't have access to what this request needs." in dm.words()
     assert dm.buttons() == {"Use another GitHub account": "link", "Cancel request": "cancel"}
+
+
+@pytest.mark.parametrize("old", ["pending", "claimed", "delivered", "cancelled", "skipped"])
+async def test_a_sign_in_keeps_to_the_work_the_release_before_queued(
+    person_dm: Dm, old: str
+) -> None:
+    """That release left an approved request open, and queued its work under another key."""
+    dm = person_dm
+    first = await dm.ask()
+    assert first.request_id is not None
+    await connect_for(dm, agent="write")
+    admin_id = await make_admin(dm)
+    old_key = grant_wake_key(first.request_id)
+    async with dm.runtime.session_factory.begin() as session:
+        await github_access.stage_grant(
+            session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=701,
+            baseline_access="write", ceiling_access="write", granted_by_account_id=admin_id,
+        )  # fmt: skip
+        await session.execute(
+            text("UPDATE github_access_requests SET approved_by_account_id = :admin"),
+            {"admin": admin_id},
+        )
+        await record_continuation(
+            session, tenant_id=dm.auth.tenant_id, platform="discord",
+            parent_channel_id=dm.origin.parent_channel_id, thread_id=dm.origin.thread_id,
+            requester_account_id=dm.auth.account_id, requester_external_user_id="42",
+            target_ma_agent_id=dm.origin.responder_ma_agent_id, target_name="Researcher",
+            reason="github_access_ready", idempotency_key=old_key, requested_work=WORK,
+            available_at=datetime.now(UTC),
+        )  # fmt: skip
+        await session.execute(text("UPDATE task_continuations SET status = :old"), {"old": old})
+
+    assert await sign_in(dm) == GOES_ON, "also when the work has run"
+    await scheduled_pass(dm)
+
+    assert await request_status(dm, first.request_id) == "ready"
+    dropped = old in ("cancelled", "skipped")
+    assert await queued_work(dm) == {
+        old_key: old,
+        **({first.request_id: "pending"} if dropped else {}),
+    }
+    assert await run_queue(dm) == ([WORK] if dropped or old == "pending" else [])
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["first call", "repeated call"])
+@pytest.mark.parametrize("newer", ["read-only", "writable"])
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_ready_is_only_said_for_a_repo_that_gets_a_token(
+    person_dm: Dm, mode: str, newer: str, saved: bool
+) -> None:
+    """Two GitHub accounts each hold a repo of this name, and one may only be read. With personal
+    access Off such a name gets no token at all; with it On the writable one does."""
+    dm = person_dm
+    await link(dm)
+    await set_mode(dm, mode)
+    first = await dm.ask() if saved else None
+    async with dm.runtime.session_factory.begin() as session:
+        for repo_id, level in ((701, "write"), (702, "read")):
+            await github_app_installations.upsert(
+                session, installation_id=repo_id, account_login="acme", repo_full_names=[SITE]
+            )
+            await make_tenant_github_repo(
+                session, tenant_id=dm.auth.tenant_id, repo_id=repo_id, full_name=SITE,
+                installation_id=repo_id,
+            )  # fmt: skip
+            await github_access.stage_grant(
+                session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=repo_id,
+                baseline_access="read", ceiling_access="write", granted_by_account_id=None,
+            )  # fmt: skip
+            is_newer = (level == "read") == (newer == "read-only")
+            await session.execute(
+                text(
+                    "UPDATE tenant_github_repos SET max_access = :level, "
+                    "authorized_at = now() - :age * interval '1 day' WHERE repo_id = :repo"
+                ),
+                {"level": level, "age": 1 if is_newer else 2, "repo": repo_id},
+            )
+    await maya_reaches(dm, 701, "write")
+    await maya_reaches(dm, 702, "write")
+
+    answer = await dm.ask()
+
+    if mode == "on":
+        assert answer.status == ("waiting" if saved else "ready")
+        assert len(await queued_work(dm)) == saved
+        return
+    assert answer.status == "no_admin", "the request is saved, and this server has no admin"
+    assert answer.request_id is not None
+    assert first is None or answer.request_id == first.request_id
+    assert await request_status(dm, answer.request_id) == "open"
+    assert await queued_work(dm) == {}

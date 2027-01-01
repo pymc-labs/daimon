@@ -495,9 +495,7 @@ async def handed_out_for_turn(
             name.casefold() for name in row.repo_names
         }:
             continue
-        entry = await get_continuation(session, idempotency_key=row.id)
-        # Work that was dropped, or never queued, starts in no later turn.
-        if entry is not None and entry.status not in ("cancelled", "skipped"):
+        if await has_queue_entry(session, row.id):
             return row.id
     return None
 
@@ -507,6 +505,16 @@ def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
 
     Nothing queues under it now. An approval of that release still can have such an entry."""
     return uuid.uuid5(request_id, "agent-grant")
+
+
+async def has_queue_entry(session: AsyncSession, request_id: uuid.UUID) -> bool:
+    """Whether the request's work is in the queue or has run, under its own key or the key of the
+    release before. Work that was dropped, or never queued, starts in no later turn."""
+    for key in (request_id, grant_wake_key(request_id)):
+        entry = await get_continuation(session, idempotency_key=key)
+        if entry is not None and entry.status not in ("cancelled", "skipped"):
+            return True
+    return False
 
 
 async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
@@ -669,7 +677,7 @@ async def ready_and_continue(
     request_id: uuid.UUID,
     now: datetime | None = None,
 ) -> bool:
-    """Close one pending request and enqueue its remaining work atomically.
+    """Close one pending request and enqueue its remaining work atomically, if it is not queued.
 
     `now` is when the caller judged the request. The work counts from the clock here, after the
     last lock: a message the person wrote while the decision waited does not replace it.
@@ -690,7 +698,7 @@ async def ready_and_continue(
         return False
     row.status = "ready"
     row.updated_at = current
-    if row.requested_work:
+    if row.requested_work and not await has_queue_entry(session, row.id):
         await record_continuation(
             session,
             tenant_id=row.tenant_id,

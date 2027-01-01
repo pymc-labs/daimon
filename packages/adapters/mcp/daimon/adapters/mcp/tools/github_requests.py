@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Callable
 from typing import Literal, cast
 
 import discord
-import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
@@ -32,7 +31,6 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.card_step import NotShown, as_notice
 from daimon.core.db_transient import sqlstate
 from daimon.core.features.staged import github_person_mode
-from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.github_person_decisions import PersonState, decide_request, settled_card_text
 from daimon.core.github_request_cards import (
@@ -343,41 +341,24 @@ async def _request_as_main(
     ready = False
     settled = SettledWait()
     if connected is not None and grant_covers and linked_login and runtime.fernet is not None:
-        try:
-            state = await effective_repo_state(
-                runtime.session_factory,
-                tenant_id=origin.tenant_id,
-                agent_id=agent_id,
-                account_id=origin.account_id,
-                config=runtime.settings.github_app,
-                fernet=runtime.fernet,
+        async with runtime.session_factory.begin() as session:
+            await acquire_github_locks(
+                session, tenant_id=origin.tenant_id, grants=True, workspace="share"
             )
-            if f"https://github.com/{connected.repo_full_name}" in state.urls and (
-                state.permissions.get(connected.repo_id, {}).get("contents") == "write"
-            ):
-                async with runtime.session_factory.begin() as session:
-                    await acquire_github_locks(
-                        session, tenant_id=origin.tenant_id, grants=True, workspace="share"
-                    )
-                    fresh = await _main_request_facts(
-                        session, origin=origin, agent_id=agent_id, repo_name=repo_name
-                    )
-                    if fresh != (connected, grant, linked_login, mode):
-                        return None
-                    settled = await _settle_wait(
-                        session,
-                        origin=origin,
-                        agent_id=agent_id,
-                        repo_name=repo_name,
-                        remaining_work=remaining_work,
-                        answer="ready",
-                    )
-                ready = True
-        except (ValueError, httpx.HTTPError):
-            if asker_is_admin:
-                return GitHubRequestResult(
-                    status="unavailable", message="GitHub didn't answer. Try again in a minute."
-                )
+            fresh = await _main_request_facts(
+                session, origin=origin, agent_id=agent_id, repo_name=repo_name
+            )
+            if fresh != (connected, grant, linked_login, mode):
+                return None
+            settled = await _settle_wait(
+                session,
+                origin=origin,
+                agent_id=agent_id,
+                repo_name=repo_name,
+                remaining_work=remaining_work,
+                answer="ready",
+            )
+        ready = settled.served
         # The answer for an unusable connected repo must not reveal whether it exists.
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
     if settled.handed_out is not None:
@@ -818,6 +799,8 @@ async def _request_as_person(
                 remaining_work=remaining_work,
                 answer=outcome if outcome in ("ready", "limit", "refused") else None,
             )
+            if not settled.served:
+                outcome = "admin_wait"
             if settled.handed_out is None and outcome not in ("ready", "limit", "refused"):
                 earlier = await _earlier_requests(session, origin)
                 request = await request_access(

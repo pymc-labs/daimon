@@ -163,6 +163,10 @@ class SettledWait:
     The card of `handed_out` or `ended` may change. Another turn's request that stays open is in
     neither, and its card stays as it is."""
 
+    served: bool = True
+    """False when the answer was `ready` and the repo gets no token: the call goes on as for an
+    agent without access."""
+
     handed_out: uuid.UUID | None = None
     """This turn's own request: its work is in the queue, so the turn must not do it."""
     now: bool = False
@@ -189,6 +193,9 @@ async def settle_wait_before_answer(
     of a request it saved: its session got its GitHub access when it was prepared and may have no
     token for a repo granted since. And it never ends another turn's admin wait, which is other
     work. `answer` is None when the call will save a request instead.
+
+    `ready` holds only for a repo that gets a token, which `granted_repositories` decides here,
+    under the caller's grant locks. Who granted it, and when, is another question.
     """
     handed_out = await handed_out_for_turn(
         session,
@@ -204,6 +211,16 @@ async def settle_wait_before_answer(
         return SettledWait(handed_out=handed_out)
     if answer is None:
         return SettledWait()
+    if answer == "ready":
+        served = await github_access.granted_repositories(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            ability="write",
+            mode=await github_person_mode(session, tenant_id, agent_id),
+        )
+        if repo_name.casefold() not in served:
+            return SettledWait(served=False)
     row = await lock_open_request(
         session,
         tenant_id=tenant_id,

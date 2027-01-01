@@ -538,7 +538,6 @@ async def test_a_ready_answer_settles_the_wait_in_the_lock_order(
         assert (await person_dm.ask()).status == ("waiting" if own else "ready")
     locks = _locks(recorder.events)
     assert [(lock.resource.partition(":")[0], lock.strength) for lock in locks] == [
-        ("github-agent-grants", "exclusive"),
         ("github-tenant-grants", "exclusive"),
         ("tenants", "SHARE"),
         # Whether this turn's work was queued meanwhile, the wait that is open, and its end: all
