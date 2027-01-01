@@ -34,7 +34,9 @@ daimon tenants funding-mode slack <team-id> prepaid
 daimon tenants list --json
 ```
 
-GPT and Gemini usage at a listed price is charged at the price of the UTC day Daimon first recorded it, even when it is charged or corrected later. The charge counts in that day's period, for the person and channel the usage was first recorded for. What is already charged keeps its person and channel. Usage an older version stored without them takes those of whoever settles it. If no listed price covers that day, the whole charge stays pending; a correction that the day's price cannot price also waits, and the earlier charge stands.
+GPT and Gemini usage at a listed price is charged at the price of the UTC day Daimon first recorded it, even when it is charged or corrected later. The charge counts in that day's period, for the person and channel the usage was first recorded for. Once usage is charged, a correction keeps that charge's date, person and channel, and is priced at that date. Usage an older version stored without them takes those of whoever settles it.
+
+If no listed price covers that day, the whole charge stays pending; a correction that the day's price cannot price also waits, and the earlier charge stands.
 
 Finish an upgrade to this version on all processes together: an older version running beside it, or a rollback after a price change, can leave a late correction waiting or a person's recorded spend different from the balance. After the upgrade, usage that was pending can be charged. Charges already made are not redone. A later correction to an old charge can move its recorded usage to another allowance period, while the charge keeps its date. A reply's shown cost and the daily limits can still use the price of a later day.
 

@@ -290,6 +290,51 @@ async def test_a_correction_redates_the_row_an_older_version_stored_late(sm):
     assert debited == Decimal("0.990000") and spend == pytest.approx(0.99)
 
 
+async def test_a_copy_of_a_redated_row_moves_with_it(sm):
+    """An eval's usage is copied to its workspace. An older version dated the first reading when
+    it stored it, after midnight; the correction moves the row, and the next copy follows."""
+    binding, workspace = await seed_binding(sm), await seed_binding(sm)
+    session, seen, stored = session_of(binding), at(12, 31, 23, 59), at(1, 1, 0, 2)
+    source, target = (UUID(each.thread.channel.tenant_id) for each in (binding, workspace))
+
+    async def copied() -> list[tuple[list[datetime], float]]:
+        """The dates and the spend read of the source and of its copy, after one more copy."""
+        async with sm.begin() as db:
+            await usage_events.copy_channel_events(
+                db,
+                tenant_id=source,
+                channel_id="channel",
+                to_tenant_id=target,
+                platform_user_id="starter",
+                prefix="eval:",
+            )
+        async with sm() as db:
+            return [
+                (
+                    [
+                        row.occurred_at
+                        for row in await usage_events.list_for_tenant(db, tenant_id=t)
+                    ],
+                    await usage_events.cost_for_tenant_since(
+                        db, tenant_id=t, since=datetime(2026, 1, 1, tzinfo=UTC)
+                    ),
+                )
+                for t in (source, target)
+            ]
+
+    half = observed(session, FLASH, seen, output_tokens=50_000, final=False)
+    january = pricing.provider_price_on(FLASH, date(2027, 1, 1))
+    assert await settle_live(sm, binding, half, january)
+    async with sm.begin() as db:
+        await db.execute(text("UPDATE usage_events SET occurred_at = :at"), {"at": stored})
+    # 800k x 1.50 + 200k x 0.15 + 50k x 7.50, per 1M: January's price, by the row's date
+    assert await copied() == [([stored], pytest.approx(1.605))] * 2
+
+    last = observed(session, FLASH, at(1, 1, 0, 3), revision=2)
+    assert await settle_live(sm, binding, last, january)
+    assert await copied() == [([seen], pytest.approx(0.99))] * 2, "one copy, at December's price"
+
+
 @pytest.mark.parametrize(
     ("seen", "usd"),
     [
@@ -828,22 +873,28 @@ async def settle_selfhosted(sm) -> datetime:
 
 
 async def test_a_price_the_list_does_not_have_stands_as_given(sm):
+    """Its row keeps no settled cost, as only an admitted price's does: the self-hosted daily
+    limit adds up every cost kept."""
     stored = await settle_selfhosted(sm)
     # 800k x 2 + 200k x 1 + 100k x 10, per 1M
     assert await ledger_by_period(sm) == {at(12, 31, 23, 59): Decimal("2.800000")}
     assert await row_times(sm) == [stored]
-
-
-async def test_a_price_the_list_does_not_have_reads_as_it_settled(sm):
-    """Not at the listed model's rates, which the row's model id alone would name."""
-    await settle_selfhosted(sm)
     async with sm() as db:
         kept = await db.scalars(text("SELECT settled_usd FROM usage_events"))
-        assert kept.all() == [Decimal("2.8")]
-        tenant_id = await db.scalar(text("SELECT tenant_id FROM usage_events"))
-        assert await usage_events.cost_for_tenant_since(
-            db, tenant_id=tenant_id, since=datetime(2026, 1, 1, tzinfo=UTC)
-        ) == pytest.approx(2.80)
+        assert kept.all() == [None]
+        assert await provider_spend_today(db, provider="selfhosted", now=stored) == 0
+
+
+async def test_cache_writes_an_admitted_price_has_no_rate_for_are_refused(sm):
+    """Only a listed tariff leaves them pending; any other price refuses the meter."""
+    binding = await seed_binding(sm)
+    listed = pricing.provider_price_on(FLASH, date(2027, 1, 1))
+    assert listed is not None
+    usage = observed(session_of(binding), FLASH, at(1, 1), input_cache_write_tokens=100_000)
+    with pytest.raises(ValueError, match="inapplicable cache-write stage"):
+        await settle_live(sm, binding, usage, replace(listed, admitted_on=date(2027, 1, 1)))
+    async with sm() as db:
+        assert await db.scalar(text("SELECT count(*) FROM accounting_outbox")) == 0
 
 
 async def test_a_daily_limit_counts_a_late_reading_as_before(sm):
@@ -974,7 +1025,7 @@ TODAY = {
 COSTED = {
     # The debit and the read, at the tariff `tariff_at` picked for the usage's day.
     "accounting_outbox.apply_usage_outbox: provider_cost_of(priced, provider_price)": 2,
-    "stores.usage_events.listed_bucket_cost: provider_cost_of_bucket(usage, price)": 1,
+    "stores.usage_events._bucket_cost: provider_cost_of_bucket(usage, price)": 1,
     # Admitted with the turn: no table prices it.
     "selfhosted_usage.record_selfhosted_usage: provider_cost_of(billing_observation, price)": 1,
     "selfhosted_usage.record_selfhosted_usage: provider_cost_of(estimate, shown_price)": 1,
@@ -1204,7 +1255,8 @@ def test_every_tariff_is_picked_for_the_usages_own_day():
 
 
 def test_one_predicate_says_whether_the_list_dates_a_price():
-    """`pricing.dated_by_list`. An admission date alone decides nothing outside `pricing`."""
+    """`pricing.dated_by_list`. Outside `pricing` an admission date alone decides only whether
+    the row keeps its settled cost."""
     asked: Counter[str] = Counter()
     for source, module in product_sources():
         if module == "pricing":
@@ -1214,7 +1266,10 @@ def test_one_predicate_says_whether_the_list_dates_a_price():
                 asked[f"{module}: {ast.unparse(node)}"] += 1
             if isinstance(node, ast.Attribute) and node.attr == "admitted_on":
                 asked[f"{module}: {ast.unparse(node)}"] += 1
-    assert asked == {"accounting_outbox: dated_by_list(provider_price)": 1}
+    assert asked == {
+        "accounting_outbox: dated_by_list(provider_price)": 1,
+        "accounting_outbox: provider_price.admitted_on": 1,
+    }
 
 
 def test_every_settlement_and_spend_read_uses_the_required_time():

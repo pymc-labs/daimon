@@ -41,9 +41,9 @@ from daimon.core.pricing import (
     ModelRates,
     ProviderPrice,
     UsageTokens,
+    awaits_cache_write_rate,
     cost_of,
     side_call_rates,
-    unpriced_cache_writes,
     usage_tokens,
 )
 from daimon.core.stores import tenant_ledger, usage_events, workflow_runs
@@ -404,7 +404,9 @@ async def record_provider_usage(
         )
     if (outcome := current_outcome.get()) is not None:
         # Left pending above, these writes have no cost; pricing them would fail the turn.
-        unpriced = provider_price is not None and unpriced_cache_writes(observation, provider_price)
+        unpriced = provider_price is not None and awaits_cache_write_rate(
+            observation, provider_price
+        )
         outcome.note_usage(
             observation,
             metered=True,

@@ -995,6 +995,12 @@ def dated_by_list(price: ProviderPrice) -> bool:
     )
 
 
+def awaits_cache_write_rate(usage: UsageObservation, price: ProviderPrice) -> bool:
+    """True when the listed tariff has no rate for the cache writes the meter counts: the usage
+    waits for a person. At any other price such a meter is refused, where it is priced."""
+    return dated_by_list(price) and unpriced_cache_writes(usage, price)
+
+
 def _priced_input_limits() -> Mapping[str, int | None]:
     limits: dict[str, int | None] = {}
     for rows in _PROVIDER_PRICING.values():

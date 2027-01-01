@@ -17,12 +17,12 @@ from typing import Literal
 from daimon.core.pricing import (
     ModelRates,
     ProviderPrice,
+    awaits_cache_write_rate,
     dated_by_list,
     provider_cost_of,
     provider_usage_tokens,
     tariff_at,
     uncached_input_tokens,
-    unpriced_cache_writes,
     unreported_cache_writes,
     usage_tokens,
 )
@@ -181,7 +181,7 @@ async def apply_usage_outbox(
     actual: Decimal | None = None
     settled = Decimal(0)
     exact_amount: Decimal | None = None
-    # No table can price another price's usage again: the row keeps what it settled at.
+    # A host-admitted tariff lives only in its receipt: the row keeps what it settled at.
     settled_usd: Decimal | None = None
     searches = usage_events.SearchTally()
     first_exact_settlement = False
@@ -189,7 +189,7 @@ async def apply_usage_outbox(
         not observation.covers
         and accounting_mode_for(observation.session.provider).settles_natively
     ):
-        if provider_price is None or unpriced_cache_writes(observation, provider_price):
+        if provider_price is None or awaits_cache_write_rate(observation, provider_price):
             return False  # persist unknown pricing for post-run reconciliation
         latest, settled = await accounting_outbox.settled_amount(
             session, row, tenant_id=tenant_id, channel_id=channel_id
@@ -223,7 +223,7 @@ async def apply_usage_outbox(
             paid_web_searches=searches.paid,
         )
         assert billed is not None
-        if listed_at is None:
+        if provider_price.admitted_on is not None:
             settled_usd = billed
         with localcontext() as context:
             context.prec = 80

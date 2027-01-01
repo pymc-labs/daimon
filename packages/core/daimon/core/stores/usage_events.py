@@ -27,7 +27,6 @@ from daimon.core.pricing import (
     MODEL_PRICING,
     PROVIDER_PRICED_INPUT_LIMITS,
     LegacyUsage,
-    ProviderPrice,
     UsageTokens,
     cost_of_bucket,
     provider_cost_of_bucket,
@@ -438,13 +437,6 @@ def _bucket_cost(
         tokens = cost_of_bucket(usage, MODEL_PRICING.get(model), long_prompt=long_prompt) or 0.0
         return tokens + float(paid_searches * AGENT_WEB_SEARCH_USD)
     price = tariff_at(model, datetime.combine(day, time.min, UTC))
-    return listed_bucket_cost(price, usage, long_prompt=long_prompt, paid_searches=paid_searches)
-
-
-def listed_bucket_cost(
-    price: ProviderPrice | None, usage: UsageTokens, *, long_prompt: bool, paid_searches: int
-) -> float:
-    """`_bucket_cost` at a listed tariff; None, for a day without one, prices nothing."""
     cost = None if price is None else provider_cost_of_bucket(usage, price, long_prompt=long_prompt)
     searches = (
         paid_searches * price.web_search.usd
@@ -814,7 +806,7 @@ async def copy_channel_events(
 ) -> None:
     """Copy the rows spent on this channel to another tenant under `platform_user_id`, as
     session `{prefix}{session}`, with no channel or agent. An upsert: a later revision of a row
-    (the outbox updates rows in place) updates its copy."""
+    (the outbox updates rows in place) updates its copy, its date too: a correction can move it."""
     counts = (
         "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
         "cache_creation_input_tokens", "observation_revision", "web_searches",
@@ -835,7 +827,7 @@ async def copy_channel_events(
     await session.execute(
         insert.on_conflict_do_update(
             index_elements=["managed_session_id", "event_id"],
-            set_={name: getattr(insert.excluded, name) for name in counts},
+            set_={name: getattr(insert.excluded, name) for name in ("occurred_at", *counts)},
         )
     )
 
