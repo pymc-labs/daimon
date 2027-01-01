@@ -7,6 +7,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 from daimon.adapters.discord.agent_setup import avatar as avatar_module
 from daimon.adapters.discord.agent_setup.avatar import reset_agent_avatar
@@ -23,10 +24,10 @@ def _png() -> bytes:
     return output.getvalue()
 
 
-def _interaction(user_id: int = 42) -> MagicMock:
-    interaction = MagicMock()
-    interaction.user.id = user_id
-    interaction.guild_id = 123
+def _interaction(user_id: int = 42, *, server_admin: bool = True) -> MagicMock:
+    interaction = MagicMock(extras={}, channel=None, guild_id=123)
+    interaction.user = MagicMock(spec=discord.Member, id=user_id, roles=[])
+    interaction.user.guild_permissions = discord.Permissions(administrator=server_admin)
     return interaction
 
 
@@ -76,9 +77,10 @@ async def test_reset_refuses_when_agent_pictures_are_off_or_guild_excluded(
 
 @pytest.mark.parametrize("is_admin", [False, True])
 async def test_reset_refuses_member_and_built_in(
-    monkeypatch: pytest.MonkeyPatch, is_admin: bool
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    is_admin: bool,
 ) -> None:
-    monkeypatch.setattr(avatar_module, "is_guild_admin", AsyncMock(return_value=is_admin))
     monkeypatch.setattr(
         avatar_module,
         "find_agent_by_daimon_tag",
@@ -87,8 +89,12 @@ async def test_reset_refuses_member_and_built_in(
     audit = AsyncMock()
     monkeypatch.setattr(avatar_module, "_audit", audit)
 
+    runtime = _runtime(db_session_factory)
+    interaction = _interaction(server_admin=is_admin)
+    interaction.client.runtime = runtime
+
     _message, result = await reset_agent_avatar(
-        _interaction(), _runtime(), tenant_id=uuid.uuid4(), agent_name="daimon"
+        interaction, runtime, tenant_id=uuid.uuid4(), agent_name="daimon"
     )
 
     assert result is None
@@ -104,7 +110,6 @@ async def test_use_default_replaces_an_existing_uploaded_picture(
             session, tenant_id=tenant.id, agent_name="analyst", png=_png(), source="upload"
         )
     runtime = _runtime(db_session_factory)
-    monkeypatch.setattr(avatar_module, "is_guild_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(
         avatar_module,
         "find_agent_by_daimon_tag",

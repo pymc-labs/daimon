@@ -26,7 +26,6 @@ from daimon.adapters.discord.agent_setup.state import (
     ThreadContext,
     WebhookBlock,
 )
-from daimon.adapters.discord.checks import event_roles
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import channel_backend
 from daimon.core.access_policy import TenantAccessPolicy
@@ -48,11 +47,9 @@ from daimon.core.roster import RosterAgent, load_roster
 from daimon.core.rule_views import RuleViewer, load_rule_viewer
 from daimon.core.scope import ChannelConfigRow
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.answering import resolve_asking_person
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.thread_agent_bindings import answers_here, get_binding
 from daimon.core.web_links import links_at, panel_links
-from daimon.core.who_answers import Person
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import discord
@@ -292,34 +289,6 @@ def panel_location(
     return str(channel.id), channel.name, thread_id
 
 
-async def panel_person(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    channel_id: str | None,
-    user: discord.User | discord.Member,
-    is_admin: bool,
-) -> Person | None:
-    """Who a member's panel is about, from the roles on this very click.
-
-    A member is shown the agent that answers them, which for someone from outside the
-    team is their Space's agent and not the room's. An admin sets up the room, so their
-    panel has no person and stays about the agent the room answers with.
-    """
-    if is_admin:
-        return None
-    return (
-        await resolve_asking_person(
-            session,
-            tenant_id=tenant_id,
-            platform="discord",
-            channel_id=channel_id,
-            user_id=str(user.id),
-            event_role_ids=event_roles(user),
-        )
-    ).person
-
-
 async def load_roster_state(
     runtime: DiscordRuntime,
     interaction: discord.Interaction,
@@ -430,7 +399,6 @@ async def load_roster_state(
         default_mcp_url=public_mcp_url(runtime),
         is_admin=is_admin,
         github_link_offered=github_link_offered,
-        can_manage_github_agents=is_admin,
         guild_id=interaction.guild_id,
         channel_id=int(channel_id),
         channel_name=channel_name,

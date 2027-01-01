@@ -409,9 +409,7 @@ class RosterView(PanelViewBase):
     async def _on_new(self, interaction: discord.Interaction) -> None:
         from daimon.adapters.discord.agent_setup.new_agent import NewAgentModal
 
-        await interaction.response.send_modal(
-            NewAgentModal(self.state, runtime=self.runtime, allowed_user_id=self.allowed_user_id)
-        )
+        await interaction.response.send_modal(NewAgentModal(self))
 
     async def _on_routing(self, interaction: discord.Interaction) -> None:
         from daimon.adapters.discord.agent_setup.routing_view import build_routing_view

@@ -206,7 +206,7 @@ GitHub repos for their own agent only:
 | Remove any repo from the agent | yes | yes | no |
 | Choose the agent's working repo | yes | yes | no |
 | Connect a repo for every agent on the server | yes | no | no |
-| Installation notices, GitHub home, new-repo cards, approvals | yes | no | no |
+| Installation notices, new-repo cards, approvals | yes | no | no |
 | Add or remove owners | yes | no | no |
 
 Owners cannot change what the whole workspace shares: the provider

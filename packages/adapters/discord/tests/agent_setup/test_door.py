@@ -9,6 +9,7 @@ import pkgutil
 import textwrap
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.discord import agent_setup
-from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView
+from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView, open_home
 from daimon.adapters.discord.agent_setup.github_new_repo import NewRepoCard
 from daimon.adapters.discord.agent_setup.mcp_access import (
     _McpAccessView,  # pyright: ignore[reportPrivateUsage]
@@ -34,6 +35,7 @@ from daimon.adapters.discord.commands.here import HereCog
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.config import Settings
 from daimon.core.discord_card import component_text
+from daimon.core.errors import UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.model_switch import ModelPicker
@@ -74,6 +76,9 @@ THREAD_ID = 730000000000000001
 USER_ID = 740000000000000001
 OUTSIDE = "Set-up is for this server's team.\n\nTo see which agent answers you here, use /here."
 NOT_KNOWN = "I couldn't check your access just now.\n\nTry again in a minute."
+MOVED_ON = "This panel has moved on. Use the controls currently shown."
+#: What the stored roles and the Daimon-admin grants are read with.
+MEMBERSHIP, GRANT = "SELECT workspace_members.role_ids", "SELECT daimon_admins.subject_id"
 ROOM_PANEL = ["## Agents in #acme-room", "**room-agent**", "-# answers here"]
 
 
@@ -226,7 +231,27 @@ class _Server:
                 role_ids=[str(role)],
             )
 
-    async def make_daimon_admin(self) -> None:
+    @contextmanager
+    def reads_of(
+        self, marker: str, *, then: str | None = None, **values: str
+    ) -> Iterator[list[str]]:
+        """The reads that hold `marker`; `then` changes the database right after the first."""
+        reads: list[str] = []
+
+        def seen(connection: Any, _cursor: Any, statement: str, *_rest: object) -> None:
+            if marker in statement:
+                reads.append(statement)
+                if then is not None and len(reads) == 1:
+                    connection.execute(text(then), values)
+
+        connection = self.sessions.kw["bind"].sync_connection
+        event.listen(connection, "after_cursor_execute", seen)
+        try:
+            yield reads
+        finally:
+            event.remove(connection, "after_cursor_execute", seen)
+
+    async def make_daimon_admin(self, *, user: int = USER_ID, revoke: bool = False) -> None:
         """Give the person the Daimon-admin grant, which is not a server admin's standing."""
         async with self.sessions.begin() as session:
             await change_grant(
@@ -234,9 +259,10 @@ class _Server:
                 tenant_id=self.tenant_id,
                 platform="discord",
                 subject_kind="user",
-                subject_id=str(USER_ID),
+                subject_id=str(user),
                 actor_user_id="1",
                 is_platform_admin=True,
+                revoke=revoke,
             )
 
 
@@ -439,7 +465,7 @@ async def test_every_control_of_a_panel_still_open_shows_an_outside_person_the_c
                 pressed += 1
     assert pressed >= 60
 
-    form = NewAgentModal(roster.state, runtime=here.runtime, allowed_user_id=USER_ID)
+    form = NewAgentModal(roster)
     sent = here.click(guest)
     await form._scheduled_task(sent, [], {})  # pyright: ignore[reportPrivateUsage]
     assert _told(sent) == [OUTSIDE]
@@ -533,13 +559,177 @@ async def test_back_from_github_gives_a_daimon_admin_the_panel_the_command_gives
         assert "⚙️ Set up room-agent" in _labels(panel)
 
 
-async def test_github_on_an_open_panel_is_about_who_presses_it_now(server: Build) -> None:
-    """Staff opened the panel. Since then they hold the guest role and a
-    Daimon-admin grant, so set-up stays open to them and GitHub is about their Space's agent."""
+BOTH_AGENTS, ROOM_ONLY = ["room-agent", "space-agent"], ["room-agent"]
+
+
+@pytest.mark.parametrize("way_in", ["command", "back"])
+@pytest.mark.parametrize("grant", ["disappears", "appears"])
+async def test_a_grant_that_changes_during_a_press_never_gives_a_guest_the_teams_roster(
+    server: Build, way_in: str, grant: str
+) -> None:
+    """One read of the grant settles both the door and the roster behind it."""
     here = await server()
+    home = _shown(await here.run(GitHubCog, "home", _member(TEAM_ROLE)))
+    now, then = (USER_ID, 1) if grant == "disappears" else (1, USER_ID)
+    await here.make_daimon_admin(user=now)
+    guest = _member(GUEST_ROLE)
+
+    with here.reads_of(
+        GRANT, then="UPDATE daimon_admins SET subject_id = :now", now=str(then)
+    ) as reads:
+        if way_in == "command":
+            pressed = await here.run(AgentSetupCog, "agent_setup", guest)
+        else:
+            pressed = await here.press(home, _button(home, "◀ Back"), guest)
+
+    assert len(reads) == 1
+    if grant == "disappears":
+        panel = _shown(pressed)
+        assert [agent.name for agent in panel.state.roster_agents] == BOTH_AGENTS
+        assert panel.state.is_admin is True
+    else:
+        assert _told(pressed) == [OUTSIDE]
+        pressed.edit_original_response.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "label", ["🔍 Details", "📍 Who answers where", "➕ New agent", "🐙 GitHub"]
+)
+@pytest.mark.parametrize(
+    ("opened_as", "drawn", "now"),
+    [("admin", BOTH_AGENTS, ROOM_ONLY), ("staff", ROOM_ONLY, BOTH_AGENTS)],
+    ids=["demoted", "promoted"],
+)
+async def test_an_open_panel_is_drawn_again_when_the_persons_authority_has_changed(
+    server: Build, label: str, opened_as: str, drawn: list[str], now: list[str]
+) -> None:
+    """They stay on the team, so the door is open to them before and after."""
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.make_daimon_admin(revoke=opened_as == "staff")
+    panel = await here.open(staff)
+    assert [agent.name for agent in panel.state.roster_agents] == drawn
+    await here.make_daimon_admin(revoke=opened_as == "admin")
+
+    pressed = await here.press(panel, _button(panel, label), staff)
+
+    shown = _shown(pressed)
+    assert isinstance(shown, RosterView) and _told(pressed) == []
+    assert [agent.name for agent in shown.state.roster_agents] == now
+    assert shown.state.is_admin is (opened_as == "staff")
+    pressed.response.send_modal.assert_not_awaited()
+    assert _told(await here.press(panel, _button(panel, label), staff)) == [MOVED_ON]
+    again = await here.press(shown, _button(shown, label), staff)
+    assert _told(again) == [] and not isinstance(
+        again.edit_original_response.call_args and _shown(again), RosterView
+    )
+
+
+async def test_a_form_sent_after_a_demotion_makes_nothing_and_shows_the_roster(
+    server: Build,
+) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.make_daimon_admin()
+    panel = await here.open(staff)
+    opened = await here.press(panel, _button(panel, "➕ New agent"), staff)
+    form = opened.response.send_modal.await_args.args[0]
+    await here.make_daimon_admin(revoke=True)
+    here.provider_reads.clear()
+
+    sent = here.click(staff)
+    await form._scheduled_task(sent, [], {})  # pyright: ignore[reportPrivateUsage]
+
+    assert "POST /v1/agents" not in here.provider_reads
+    assert _text(_shown(sent)).splitlines() == ROOM_PANEL
+
+
+async def test_a_panel_that_cannot_be_drawn_again_stays_shut_until_it_can(server: Build) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.make_daimon_admin()
+    panel = await here.open(staff)
+    await here.make_daimon_admin(revoke=True)
+
+    here.provider_refuses = True
+    refused = await here.press(panel, _button(panel, "📍 Who answers where"), staff)
+    here.provider_refuses = False
+    shown = _shown(await here.press(panel, _button(panel, "📍 Who answers where"), staff))
+
+    [told] = _told(refused)
+    assert told.splitlines()[0] == "Daimon's AI service couldn't accept the request."
+    refused.edit_original_response.assert_not_awaited()
+    assert _text(shown).splitlines() == ROOM_PANEL
+
+
+@pytest.mark.parametrize("marker", [MEMBERSHIP, GRANT], ids=["membership", "grant"])
+@pytest.mark.parametrize(
+    "press",
+    ["command", "🔍 Details", "📍 Who answers where", "➕ New agent", "🐙 GitHub", "◀ Back"],
+)
+async def test_one_press_reads_who_it_is_once(server: Build, press: str, marker: str) -> None:
+    """Without roles on the click the stored ones are read; only a server member has a grant.
+
+    Who answers where reads the grant once more, for another right: picking environments.
+    """
+    here = await server()
+    await here.store_role(TEAM_ROLE)
+    person = _member(None) if marker == MEMBERSHIP else _member(TEAM_ROLE)
+    page = await here.open(person)
+    if press == "◀ Back":
+        page = _shown(await here.press(page, _button(page, "🐙 GitHub"), person))
+
+    with here.reads_of(marker) as reads:
+        if press == "command":
+            await here.run(AgentSetupCog, "agent_setup", person)
+        else:
+            await here.press(page, _button(page, press), person)
+
+    assert len(reads) == (2 if (press, marker) == ("📍 Who answers where", GRANT) else 1)
+
+
+@pytest.mark.parametrize("opened_from", ["/github home", "the set-up panel"])
+async def test_an_expired_github_page_names_the_command_that_opens_it_for_everyone(
+    server: Build, opened_from: str
+) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    if opened_from == "/github home":
+        opened = await here.run(GitHubCog, "home", staff)
+    else:
+        panel = await here.open(staff)
+        opened = await here.press(panel, _button(panel, "🐙 GitHub"), staff)
+    home = _shown(opened)
+
+    await home.on_timeout()
+
+    sent = opened.edit_original_response
+    edit = sent.return_value.edit if opened_from == "/github home" else sent
+    assert _text(edit.await_args.kwargs["view"]) == (
+        "### GitHub panel expired\nRun `/github home` to continue."
+    )
+
+
+async def test_github_home_in_a_place_without_a_channel_names_its_own_command(
+    server: Build,
+) -> None:
+    here = await server()
+    click = here.click(_member(GUEST_ROLE))
+    click.channel = None
+
+    with pytest.raises(UserFacingError) as refused:
+        await open_home(click, runtime=here.runtime, tenant_id=here.tenant_id)
+
+    assert str(refused.value) == "Run `/github home` in a server channel."
+
+
+async def test_github_on_an_open_panel_is_about_who_presses_it_now(server: Build) -> None:
+    """A Daimon admin of the team opened the panel. Since then they hold the guest role, so
+    set-up stays open to them and GitHub is about their Space's agent."""
+    here = await server()
+    await here.make_daimon_admin()
     panel = await here.open(_member(TEAM_ROLE))
     shown_before = panel.state.roster_agents
-    await here.make_daimon_admin()
     person = _member(GUEST_ROLE)
 
     command = _shown(await here.run(GitHubCog, "home", person))
@@ -696,23 +886,13 @@ async def test_one_read_of_the_membership_decides_the_agents_and_back(
     """Discord sent no roles, and the stored ones change as soon as they have been read."""
     here = await server()
     await here.store_role(stored)
-    reads: list[str] = []
 
-    def change_after_the_read(connection: Any, _cur: Any, statement: str, *_rest: object) -> None:
-        if "SELECT workspace_members.role_ids" in statement:
-            reads.append(statement)
-            if len(reads) == 1:
-                connection.execute(
-                    text("UPDATE workspace_members SET role_ids = ARRAY[:role]"),
-                    {"role": str(then)},
-                )
-
-    connection = here.sessions.kw["bind"].sync_connection
-    event.listen(connection, "after_cursor_execute", change_after_the_read)
-    try:
+    with here.reads_of(
+        MEMBERSHIP,
+        then="UPDATE workspace_members SET role_ids = ARRAY[:now]",
+        now=str(then),
+    ) as reads:
         home = _shown(await here.run(GitHubCog, "home", _member(None)))
-    finally:
-        event.remove(connection, "after_cursor_execute", change_after_the_read)
 
     assert len(reads) == 1
     assert _text(home).splitlines()[1] == line
@@ -794,7 +974,7 @@ async def test_here_is_open_to_an_outside_person_and_names_their_agent(server: B
 # No control of the panel stands outside the door
 # ---------------------------------------------------------------------------
 
-DOOR = "refuse_at_setup_door"
+DOOR = "ask_setup_door"
 #: A screen or form of this folder that asks elsewhere, and where.
 ASKS_ELSEWHERE: dict[type, str] = {
     GitHubHomeView: "`/github home` opens it for everyone; its Back button asks the door",
@@ -848,14 +1028,21 @@ def test_every_screen_and_form_of_the_panel_asks_the_door_before_it_acts() -> No
     assert not stands_behind_the_door(NewForm), "a plain form is what this test must catch"
 
 
+def _made(screen: type, panel: RosterView) -> Any:
+    """`screen` with only what its check reads, standing on `panel`."""
+    made = screen.__new__(screen)
+    made.allowed_user_id, made.state, made.runtime = USER_ID, panel.state, panel.runtime
+    made.page = panel
+    return made
+
+
 @pytest.mark.parametrize("screen", _screens(), ids=lambda screen: screen.__name__)
 async def test_a_guests_press_on_any_screen_or_form_tells_only_the_card(
     server: Build, screen: type
 ) -> None:
     """Each class's own check runs, on an instance with only what a check reads."""
     here = await server()
-    made = screen.__new__(screen)
-    made.allowed_user_id = USER_ID
+    made = _made(screen, await here.open(_member(TEAM_ROLE)))
 
     fresh, answered = (here.click(_member(GUEST_ROLE), answered=done) for done in (False, True))
     assert [await made.interaction_check(click) for click in (fresh, answered)] == [False, False]
@@ -864,6 +1051,28 @@ async def test_a_guests_press_on_any_screen_or_form_tells_only_the_card(
     fresh.response.send_message.assert_awaited_once()
     answered.followup.send.assert_awaited_once()
     assert await made.interaction_check(here.click(_member(TEAM_ROLE))) is True
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [screen for screen in _screens() if not issubclass(screen, discord.ui.DynamicItem)],
+    ids=lambda screen: screen.__name__,
+)
+async def test_a_press_on_any_screen_or_form_after_a_demotion_only_shows_the_roster(
+    server: Build, screen: type
+) -> None:
+    here = await server()
+    await here.make_daimon_admin()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    assert [agent.name for agent in panel.state.roster_agents] == ["room-agent", "space-agent"]
+    await here.make_daimon_admin(revoke=True)
+    click = here.click(staff)
+
+    assert await _made(screen, panel).interaction_check(click) is False
+
+    assert _text(_shown(click)).splitlines() == ROOM_PANEL
+    assert panel.state.is_admin is False and _told(click) == []
 
 
 def test_every_control_of_the_panel_sits_on_a_screen_this_test_sees() -> None:

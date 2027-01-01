@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-import anthropic
-from daimon.adapters.discord.agent_setup.door import refuse_at_setup_door, setup_words_for
+from daimon.adapters.discord.agent_setup.door import ask_setup_door, setup_standing
 from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_screen import (
     CardActionRow,
@@ -13,19 +12,13 @@ from daimon.adapters.discord.agent_setup.github_screen import (
 from daimon.adapters.discord.agent_setup.github_screen import (
     GitHubScreen as PanelViewBase,
 )
-from daimon.adapters.discord.agent_setup.hydrate import (
-    load_roster_state,
-    panel_location,
-    panel_person,
-)
-from daimon.adapters.discord.agent_setup.roster_view import RosterView
+from daimon.adapters.discord.agent_setup.hydrate import panel_location
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_rows, notice_card
-from daimon.adapters.discord.checks import is_guild_admin, is_platform_admin
+from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_ownership import owns_agent
-from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.errors import UserFacingError
 from daimon.core.features.staged import personal_link_offered
 from daimon.core.github_connect_cards import (
     CONNECT_GITHUB_EMOJI,
@@ -44,7 +37,6 @@ from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.identity import get_or_create_platform_principal
-from sqlalchemy.exc import SQLAlchemyError
 
 import discord
 
@@ -133,38 +125,10 @@ class GitHubHomeView(PanelViewBase):
                 view=notice_card("This panel is private."), ephemeral=True
             )
             return
-        if await refuse_at_setup_door(interaction):
-            return
-        await interaction.response.defer()
-        try:
-            # This page may list the agent that answers the person; set-up is about the
-            # place, with the authority `/agent-setup` itself asks for.
-            fresh = await load_roster_state(
-                self.runtime,
-                interaction,
-                tenant_id=derive_tenant_uuid(
-                    platform="discord", workspace_id=str(self.state.guild_id)
-                ),
-                is_admin=await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS),
-            )
-        except (
-            DaimonError,
-            anthropic.APIError,
-            discord.HTTPException,
-            SQLAlchemyError,
-        ) as error:
-            await self.say_not_loaded(interaction, error)
-            return
-        if not self._is_superseded():
-            self.state.take_roster(fresh)
-        await self.swap_to(
-            interaction,
-            RosterView(
-                self.state,
-                runtime=self.runtime,
-                allowed_user_id=self.allowed_user_id,
-            ),
-        )
+        standing = await ask_setup_door(interaction)
+        if standing is not None:
+            # This page may list the agent that answers the person; set-up is about the place.
+            await self.show_roster(interaction, is_admin=standing.is_admin)
 
     async def _on_personal_link(self, interaction: discord.Interaction) -> None:
         if (
@@ -268,7 +232,7 @@ async def open_home(
     assert interaction.guild_id is not None, "`/github home` is guild-only"
     channel_id, channel_name, thread_id = panel_location(interaction)
     if channel_id is None:
-        raise UserFacingError("Run `/agent-setup` in a server channel.")
+        raise UserFacingError("Run `/github home` in a server channel.")
     async with runtime.sessionmaker.begin() as session:
         principal = await get_or_create_platform_principal(
             session,
@@ -299,19 +263,14 @@ async def load_home(
 
     `state` is the panel the page sits in. Its roster is about set-up, so nothing is listed
     from it. Back leads to set-up, so it is drawn only where the door is open. One read of the
-    person decides both, so the list and Back cannot disagree.
+    person for the whole press decides both, so the list and Back cannot disagree.
     """
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(state.guild_id))
     platform_admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
+    standing = await setup_standing(interaction)
+    person = standing.person
     counts: list[tuple[RosterAgent, int]] = []
     async with runtime.sessionmaker() as session:
-        person = await panel_person(
-            session,
-            tenant_id=tenant_id,
-            channel_id=str(state.channel_id),
-            user=interaction.user,
-            is_admin=platform_admin,
-        )
         roster = await load_roster(
             session,
             runtime.anthropic,
@@ -361,7 +320,6 @@ async def load_home(
         own_waiting = await list_asker_requests(
             session, tenant_id=tenant_id, account_id=state.account_id
         )
-    setup_open = person is None or await setup_words_for(interaction, person) is None
     return GitHubHomeView(
         state,
         runtime=runtime,
@@ -370,5 +328,5 @@ async def load_home(
         linked_login=linked_login,
         own_waiting_count=len(own_waiting),
         platform_admin=platform_admin,
-        setup_open=setup_open,
+        setup_open=standing.refusal is None,
     )

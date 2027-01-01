@@ -119,10 +119,10 @@ class PanelState:
     # Set by the hydrate callers from runtime settings; display-only.
     last_sync_error: str | None = None
     default_mcp_url: str | None = None
-    # Setup-panel authority. The GitHub page keeps its live platform-admin fact on the page.
+    # Setup-panel authority. A press by someone whose authority has changed since loads the
+    # roster again (`PanelViewBase.show_roster`), so no page outlives it.
     is_admin: bool = False
     github_link_offered: bool = False
-    can_manage_github_agents: bool = False
     # MA ids of the agents the panel's user owned when their Details last loaded. Shows
     # an owner the buttons only owners get; each click reads ownership again.
     owned_agent_ids: set[str] = dataclasses.field(default_factory=set[str])

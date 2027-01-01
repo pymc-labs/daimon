@@ -17,14 +17,12 @@ import uuid
 import anthropic
 import structlog
 from daimon.adapters.discord.agent_setup.details_view import DetailsView
-from daimon.adapters.discord.agent_setup.door import SetupModal
 from daimon.adapters.discord.agent_setup.hydrate import load_details_for, panel_viewer
-from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.tenant import resolve_tenant_for_panel
 from daimon.adapters.discord.agent_setup.write import create_blank_agent, validate_model_id
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.errors import DaimonError, UserFacingError
@@ -65,18 +63,12 @@ def _capture_new_agent_exception(
 class NewAgentModal(SetupModal, title="New agent"):
     """Three fields: name, what it should help with, model. No turn fires."""
 
-    def __init__(
-        self,
-        state: PanelState,
-        *,
-        runtime: DiscordRuntime,
-        allowed_user_id: int,
-    ) -> None:
-        super().__init__()
-        self.state = state
-        self.runtime = runtime
-        self.allowed_user_id = allowed_user_id
-        self._panel_render_seq = state.render_seq
+    def __init__(self, page: PanelViewBase) -> None:
+        super().__init__(page)
+        self.state = page.state
+        self.runtime = page.runtime
+        self.allowed_user_id = page.allowed_user_id
+        self._panel_render_seq = page.state.render_seq
         # The wrapping Label names each input. Discord rejects the whole modal
         # (400 "Cannot set label on a TextInput in a Label component") when
         # the TextInput carries its own `label=` too.

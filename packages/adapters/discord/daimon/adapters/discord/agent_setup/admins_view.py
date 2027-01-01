@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from daimon.adapters.discord.agent_setup.door import SetupModal
-from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
+from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.layout import header
@@ -26,7 +25,7 @@ class AdminGrantModal(SetupModal, title="Daimon admins"):
     )
 
     def __init__(self, view: AdminsView) -> None:
-        super().__init__()
+        super().__init__(view)
         self.view = view
 
     async def on_submit(self, interaction: discord.Interaction) -> None:

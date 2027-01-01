@@ -17,9 +17,8 @@ from typing import TYPE_CHECKING, Final, cast
 import anthropic
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.adapters.discord.agent_setup.door import SetupModal
 from daimon.adapters.discord.agent_setup.hydrate import load_details_for
-from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
+from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import ADMIN_NOUN, admin_caller
@@ -190,7 +189,7 @@ class AddSkillModal(SetupModal):
     """Paste a SKILL.md, or upload a SKILL.md or a .zip of one skill's folder."""
 
     def __init__(self, view: DetailsView, agent: RosterAgent) -> None:
-        super().__init__(title=f"Add a skill to {agent.name}"[:45])
+        super().__init__(view, title=f"Add a skill to {agent.name}"[:45])
         self._view, self._agent = view, agent
         self.add_item(
             discord.ui.TextDisplay(

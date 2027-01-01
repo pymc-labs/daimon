@@ -34,18 +34,17 @@ from daimon.adapters.discord.agent_setup.coding_keys_view import (
     load_coding_keys_view,
 )
 from daimon.adapters.discord.agent_setup.conversations import open_setup_conversation
+from daimon.adapters.discord.agent_setup.door import setup_standing
 from daimon.adapters.discord.agent_setup.mcp_access import send_coding_tools_access
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_container, notice_card
-from daimon.adapters.discord.checks import is_guild_admin
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.layout import hairline, static_view
 from daimon.adapters.discord.model_search import search_button
 from daimon.adapters.discord.origin import interaction_origin
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import backend_capture, channel_backend
-from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_detail_lists import (
     DETAIL_LIST_COLLAPSED_COUNT,
     DetailListName,
@@ -588,8 +587,8 @@ class DetailsView(PanelViewBase):
     async def _model_deps(
         self, interaction: discord.Interaction
     ) -> tuple[channel_backend.AgentBackendService, AgentEditDeps, AgentActor, bool]:
-        """What a model write needs, as the clicking person: admin or owner decided now."""
-        admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)  # pyright: ignore[reportArgumentType]
+        """What a model write needs, as the clicking person: admin as this press settled it."""
+        admin = (await setup_standing(interaction)).is_admin
         subject = build_subject(
             is_admin=admin,
             platform_user_id=str(interaction.user.id),

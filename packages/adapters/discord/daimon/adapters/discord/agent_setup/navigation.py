@@ -12,17 +12,22 @@ live view instance, within the panel's ten-minute life.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import ClassVar, Final, Self
+from typing import Any, ClassVar, Final, Self
 
+import anthropic
 import structlog
-from daimon.adapters.discord.agent_setup.door import refuse_at_setup_door
+from daimon.adapters.discord.agent_setup.door import ask_setup_door
 from daimon.adapters.discord.agent_setup.expiry import ExpiringView
+from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.roster import Page
+from sqlalchemy.exc import SQLAlchemyError
 
 import discord
 
@@ -60,21 +65,50 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         """Refuse everyone but the person who ran the command, and them if the door is shut.
 
         The panel is ephemeral, so nobody else should see it at all; this is the
-        guard for the case where they somehow do.
+        guard for the case where they somehow do. If their authority is no longer the
+        one the panel was drawn with, the press only shows them the roster again.
         """
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
                 view=notice_card(INVOKER_ONLY_MESSAGE), ephemeral=True
             )
             return False
-        if self.behind_door and await refuse_at_setup_door(interaction):
+        standing = await ask_setup_door(interaction) if self.behind_door else None
+        if self.behind_door and standing is None:
             return False
         if self._is_superseded():
             await interaction.response.send_message(
                 view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
             )
             return False
+        if standing is not None and standing.is_admin != self.state.is_admin:
+            await self.show_roster(interaction, is_admin=standing.is_admin)
+            return False
         return True
+
+    async def show_roster(self, interaction: discord.Interaction, *, is_admin: bool) -> None:
+        """Load the panel's first page again, for the authority this press settled."""
+        from daimon.adapters.discord.agent_setup.roster_view import RosterView
+
+        await interaction.response.defer()
+        try:
+            fresh = await load_roster_state(
+                self.runtime,
+                interaction,
+                tenant_id=derive_tenant_uuid(
+                    platform="discord", workspace_id=str(self.state.guild_id)
+                ),
+                is_admin=is_admin,
+            )
+        except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as error:
+            await self.say_not_loaded(interaction, error)
+            return
+        if not self._is_superseded():
+            self.state.take_roster(fresh)
+        await self.swap_to(
+            interaction,
+            RosterView(self.state, runtime=self.runtime, allowed_user_id=self.allowed_user_id),
+        )
 
     async def swap_to(self, interaction: discord.Interaction, view: PanelViewBase) -> None:
         """Replace what the panel's one message shows with ``view``.
@@ -165,3 +199,21 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         row.add_item(previous)
         row.add_item(following)
         return row
+
+
+class SetupModal(discord.ui.Modal):
+    """A form of the set-up panel, opened from `page`: its submit asks the door, as every
+    button does, and writes nothing once the person's authority is not the page's any more."""
+
+    def __init__(self, page: PanelViewBase, *, title: str = discord.utils.MISSING) -> None:
+        super().__init__(title=title)
+        self.page = page
+
+    async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
+        standing = await ask_setup_door(interaction)
+        if standing is None:
+            return False
+        if standing.is_admin != self.page.state.is_admin:
+            await self.page.show_roster(interaction, is_admin=standing.is_admin)
+            return False
+        return True
