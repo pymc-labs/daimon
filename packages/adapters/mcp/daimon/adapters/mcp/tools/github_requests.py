@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Literal, cast
 
 import discord
-import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
@@ -32,13 +32,13 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.card_step import NotShown, as_notice
 from daimon.core.db_transient import sqlstate
 from daimon.core.features.staged import github_person_mode
-from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.github_person_decisions import PersonState, decide_request, settled_card_text
 from daimon.core.github_request_cards import (
     NO_ADMIN_TEXT,
     RequestCard,
     admin_step,
+    continuation_card_text,
     dm_admin_step_card,
     requester_card,
 )
@@ -56,19 +56,19 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     AdminRecipient,
+    added_by_admin,
     get_request,
-    is_person_wait,
     list_asker_requests,
     list_server_admin_recipients,
     request_access,
     resume_settled,
-    retire_open_request,
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_links import account_link_is_broken, account_link_status
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_personal_links import mint_link
+from daimon.core.stores.github_request_actions import SettledWait, settle_wait_before_answer
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
@@ -252,6 +252,56 @@ async def _main_request_facts(
     return connected, grant, linked_login, mode
 
 
+async def _settle_wait(
+    session: AsyncSession,
+    *,
+    origin: TurnOriginRow,
+    agent_id: uuid.UUID,
+    repo_name: str,
+    remaining_work: str,
+    answer: Literal["ready", "limit", "refused"] | None,
+) -> SettledWait:
+    assert origin.platform in ("discord", "slack")
+    return await settle_wait_before_answer(
+        session,
+        tenant_id=origin.tenant_id,
+        platform=origin.platform,
+        thread_id=origin.thread_id,
+        requester_account_id=origin.account_id,
+        agent_id=agent_id,
+        repo_name=repo_name,
+        requested_work=remaining_work,
+        turn_origin_id=origin.id,
+        answer=answer,
+    )
+
+
+async def _starts_in_its_own_reply(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, settled: SettledWait
+) -> GitHubRequestResult:
+    """The answer when this turn's request is in the queue: the turn must not do its work."""
+    request_id = settled.handed_out
+    assert request_id is not None
+    # A direct message's card changes when the work starts. Nothing else changes a thread's.
+    if settled.now and not origin.thread_id.startswith(DM_SCOPE_PREFIX):
+
+        async def continuing_card() -> RequestCard:
+            async with runtime.session_factory() as session:
+                request = await get_request(
+                    session, tenant_id=origin.tenant_id, request_id=request_id
+                )
+                assert request is not None
+                by_admin = await added_by_admin(session, request)
+            return RequestCard(continuation_card_text(request, added_by_admin=by_admin), None)
+
+        await _show_asker_card(runtime, auth, origin, continuing_card, on=request_id, new=False)
+    return GitHubRequestResult(
+        status="waiting",
+        message="This request went through. The work starts in its own reply here.",
+        request_id=request_id,
+    )
+
+
 async def _earlier_requests(session: AsyncSession, origin: TurnOriginRow) -> list[AccessRequest]:
     """The asker's waits before this request ends them, for the cards they have already.
 
@@ -290,63 +340,32 @@ async def _request_as_main(
     grant_covers = grant is not None and grant.ceiling_access == "write"
     personal_case = grant_covers and not linked_login
     ready = False
-    finished: AccessRequest | None = None
+    settled = SettledWait()
     if connected is not None and grant_covers and linked_login and runtime.fernet is not None:
-        try:
-            state = await effective_repo_state(
-                runtime.session_factory,
-                tenant_id=origin.tenant_id,
-                agent_id=agent_id,
-                account_id=origin.account_id,
-                config=runtime.settings.github_app,
-                fernet=runtime.fernet,
+        async with runtime.session_factory.begin() as session:
+            await acquire_github_locks(
+                session, tenant_id=origin.tenant_id, grants=True, workspace="share"
             )
-            if f"https://github.com/{connected.repo_full_name}" in state.urls and (
-                state.permissions.get(connected.repo_id, {}).get("contents") == "write"
-            ):
-                async with runtime.session_factory.begin() as session:
-                    await acquire_github_locks(
-                        session, tenant_id=origin.tenant_id, grants=True, workspace="share"
-                    )
-                    fresh = await _main_request_facts(
-                        session, origin=origin, agent_id=agent_id, repo_name=repo_name
-                    )
-                    if fresh != (connected, grant, linked_login, mode):
-                        return None
-                    # Saved while personal access was on. This turn does that work now.
-                    answered = next(
-                        (
-                            old
-                            for old in await list_asker_requests(
-                                session, tenant_id=origin.tenant_id, account_id=origin.account_id
-                            )
-                            if is_person_wait(old)
-                            and (old.platform, old.thread_id, old.agent_id)
-                            == (origin.platform, origin.thread_id, agent_id)
-                            and repo_name.casefold() in {name.casefold() for name in old.repo_names}
-                        ),
-                        None,
-                    )
-                    if answered is not None and await retire_open_request(
-                        session,
-                        tenant_id=origin.tenant_id,
-                        platform=origin.platform,
-                        thread_id=origin.thread_id,
-                        requester_account_id=origin.account_id,
-                        agent_id=agent_id,
-                        only=answered.id,
-                    ):
-                        finished = answered
-                ready = True
-        except (ValueError, httpx.HTTPError):
-            if asker_is_admin:
-                return GitHubRequestResult(
-                    status="unavailable", message="GitHub didn't answer. Try again in a minute."
-                )
+            fresh = await _main_request_facts(
+                session, origin=origin, agent_id=agent_id, repo_name=repo_name
+            )
+            if fresh != (connected, grant, linked_login, mode):
+                return None
+            settled = await _settle_wait(
+                session,
+                origin=origin,
+                agent_id=agent_id,
+                repo_name=repo_name,
+                remaining_work=remaining_work,
+                answer="ready",
+            )
+        ready = settled.served
         # The answer for an unusable connected repo must not reveal whether it exists.
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
+    if settled.handed_out is not None:
+        return await _starts_in_its_own_reply(runtime, auth, origin, settled)
     if ready:
-        if finished is not None:
+        if settled.ended is not None:
 
             def finished_card() -> RequestCard:
                 return RequestCard(
@@ -354,10 +373,14 @@ async def _request_as_main(
                     None,
                 )
 
-            await _show_asker_card(runtime, auth, origin, finished_card, on=finished.id, new=False)
+            await _show_asker_card(
+                runtime, auth, origin, finished_card, on=settled.ended.id, new=False
+            )
         return GitHubRequestResult(
             status="ready", message="GitHub access is ready. Continue the request."
         )
+    request: AccessRequest | None = None
+    earlier: list[AccessRequest] = []
     try:
         async with runtime.session_factory.begin() as session:
             await acquire_github_locks(
@@ -368,23 +391,33 @@ async def _request_as_main(
             )
             if fresh != (connected, grant, linked_login, mode):
                 return None
-            earlier = await _earlier_requests(session, origin)
-            request = await request_access(
+            settled = await _settle_wait(
                 session,
-                tenant_id=origin.tenant_id,
-                requester_account_id=origin.account_id,
-                requester_platform_user_id=auth.platform_user_id,
-                platform=origin.platform,
-                parent_channel_id=origin.parent_channel_id,
-                thread_id=origin.thread_id,
+                origin=origin,
                 agent_id=agent_id,
-                ma_agent_id=origin.responder_ma_agent_id,
-                agent_name=origin.responder_name,
                 repo_name=repo_name,
-                requested_work=remaining_work,
-                required_ability="write",
-                is_admin=asker_is_admin,
+                remaining_work=remaining_work,
+                answer=None,
             )
+            if settled.handed_out is None:
+                earlier = await _earlier_requests(session, origin)
+                request = await request_access(
+                    session,
+                    tenant_id=origin.tenant_id,
+                    requester_account_id=origin.account_id,
+                    requester_platform_user_id=auth.platform_user_id,
+                    platform=origin.platform,
+                    parent_channel_id=origin.parent_channel_id,
+                    thread_id=origin.thread_id,
+                    agent_id=agent_id,
+                    ma_agent_id=origin.responder_ma_agent_id,
+                    agent_name=origin.responder_name,
+                    repo_name=repo_name,
+                    requested_work=remaining_work,
+                    required_ability="write",
+                    is_admin=asker_is_admin,
+                    turn_origin_id=origin.id,
+                )
     except DBAPIError as error:
         if sqlstate(error) in ("40001", "40P01"):
             return None
@@ -398,6 +431,8 @@ async def _request_as_main(
                 else str(error),
             )
         raise ToolError(str(error)) from error
+    if request is None:
+        return await _starts_in_its_own_reply(runtime, auth, origin, settled)
     if origin.platform in ("discord", "slack"):
         for old in earlier:
             if old.id != request.id and (old.thread_id, old.agent_id) == (
@@ -408,7 +443,13 @@ async def _request_as_main(
                     runtime,
                     auth,
                     origin,
-                    lambda: RequestCard("You asked for another repo instead.", None),
+                    functools.partial(
+                        RequestCard,
+                        "This request is finished."
+                        if repo_name.casefold() in {name.casefold() for name in old.repo_names}
+                        else "You asked for another repo instead.",
+                        None,
+                    ),
                     on=old.id,
                 )
     if in_dm and origin.platform == "discord" and request.status == "waiting_github":
@@ -739,7 +780,7 @@ async def _request_as_person(
     )
     assert origin.platform in ("discord", "slack") and auth.platform_user_id is not None
     request: AccessRequest | None = None
-    ended = False
+    settled = SettledWait()
     earlier: list[AccessRequest] = []
     try:
         async with runtime.session_factory.begin() as session:
@@ -757,17 +798,18 @@ async def _request_as_person(
             )
             if current_facts != facts:
                 return None
-            earlier = await _earlier_requests(session, origin)
-            if outcome in ("ready", "limit", "refused"):
-                ended = await retire_open_request(
-                    session,
-                    tenant_id=origin.tenant_id,
-                    platform=origin.platform,
-                    thread_id=origin.thread_id,
-                    requester_account_id=origin.account_id,
-                    agent_id=agent_id,
-                )
-            else:
+            settled = await _settle_wait(
+                session,
+                origin=origin,
+                agent_id=agent_id,
+                repo_name=repo_name,
+                remaining_work=remaining_work,
+                answer=outcome if outcome in ("ready", "limit", "refused") else None,
+            )
+            if not settled.served:
+                outcome = "admin_wait"
+            if settled.handed_out is None and outcome not in ("ready", "limit", "refused"):
+                earlier = await _earlier_requests(session, origin)
                 request = await request_access(
                     session,
                     tenant_id=origin.tenant_id,
@@ -784,6 +826,7 @@ async def _request_as_person(
                     required_ability="write",
                     is_admin=auth.admin_for(),
                     waits_for="person" if outcome == "person_wait" else None,
+                    turn_origin_id=origin.id,
                 )
     except DBAPIError as error:
         if sqlstate(error) in ("40001", "40P01"):
@@ -798,16 +841,10 @@ async def _request_as_person(
                 else str(error),
             )
         raise ToolError(str(error)) from error
+    if settled.handed_out is not None:
+        return await _starts_in_its_own_reply(runtime, auth, origin, settled)
     if outcome in ("ready", "limit", "refused"):
-        retired = next(
-            (
-                old
-                for old in earlier
-                # A wait that ended another way meanwhile keeps what its card says.
-                if ended and (old.thread_id, old.agent_id) == (origin.thread_id, agent_id)
-            ),
-            None,
-        )
+        retired = settled.ended
         same_repo = retired is not None and repo_name.casefold() in {
             name.casefold() for name in retired.repo_names
         }
@@ -936,6 +973,7 @@ def register_github_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Never pass a repo name found in a private chat or by the agent to another person.
         Return the message verbatim only when it is nonempty. A private card
         handles the admin's own request without a public status line.
+        Status `waiting` means: do not do that work in this turn.
         """
         return await request_github_access_impl(
             runtime,

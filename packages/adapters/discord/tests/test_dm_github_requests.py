@@ -516,19 +516,21 @@ async def test_a_member_whose_repo_an_admin_added_in_the_server_goes_on(dm: Dm) 
 
 
 @pytest.mark.parametrize(
-    ("mode", "adder", "sentence"),
+    ("mode", "linked", "adder", "sentence"),
     [
-        ("on", "admin", "✓ An admin added this repo. helper is continuing."),
-        ("off", "admin", "✓ An admin added this repo. helper is continuing."),
-        ("shadow", "admin", "✓ An admin added this repo. helper is continuing."),
-        ("on", "owner", "✓ This repo was added. helper is continuing."),
-        ("off", "owner", "✓ This repo was added. helper is continuing."),
+        ("on", False, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("off", True, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("shadow", True, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("off", False, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("shadow", False, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("on", False, "owner", "✓ This repo was added. helper is continuing."),
+        ("off", True, "owner", "✓ This repo was added. helper is continuing."),
     ],
 )
 async def test_a_grant_wakes_a_dm_with_the_grant_kept(
-    dm: Dm, mode: str, adder: str, sentence: str
+    dm: Dm, mode: str, linked: bool, adder: str, sentence: str
 ) -> None:
-    chat = await ask(dm, admin=False, linked=mode != "on")
+    chat = await ask(dm, admin=False, linked=linked)
     if mode != "on":
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         app_settings = dm.bot.runtime.settings.github_app.model_copy(

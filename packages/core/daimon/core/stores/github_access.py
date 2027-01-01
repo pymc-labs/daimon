@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -299,6 +300,22 @@ def admissible_grant_rows(
             continue
         accepted = candidate
     return tuple(accepted), tuple(sorted(refused))
+
+
+def rows_given_a_token(
+    accepted: AdmissibleGrantRows, refused_urls: Collection[str]
+) -> AdmissibleGrantRows:
+    """The accepted rows that get a token, each at its profile.
+
+    A repo whose address was refused gets none, even when another row with that address was
+    accepted: two GitHub accounts can each hold a repo of one name.
+    """
+    if not refused_urls:
+        return accepted
+    refused = frozenset(refused_urls)
+    return tuple(
+        row for row in accepted if f"https://github.com/{row[1].repo_full_name}" not in refused
+    )
 
 
 async def lock_agent_grants(
@@ -619,6 +636,55 @@ async def agent_repository_inventory(
         (AgentGrant.model_validate(grant), AuthorizedRepo.model_validate(authorized))
         for grant, authorized in rows
     ]
+
+
+async def granted_repositories(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    ability: Literal["read", "write"],
+    mode: Literal["off", "shadow", "on"],
+    granted_since: datetime | None = None,
+) -> dict[str, AgentGrant]:
+    """The grants that can give this agent `ability` now, by lower-case repository name.
+
+    Each level comes from the connection this agent uses (its own, else the server-wide one)
+    and the grant's ceiling. No person's own access is looked up. With `mode` "on" the answer
+    is for a person with write access everywhere: a read-only repo gives way when the agent
+    has several installations, and the limits on installations and credentials are left to the
+    person's own turn, because a person who can use fewer repos stays within them.
+    """
+    rows = await agent_repository_inventory(session, tenant_id=tenant_id, agent_id=agent_id)
+    accepted: AdmissibleGrantRows
+    refused: tuple[str, ...] = ()
+    if mode == "on":
+        multi = len({repo.installation_id for _, repo in rows}) > 1
+        accepted = tuple(
+            (grant, repo, level)
+            for grant, repo in rows
+            if (
+                level := person_level(
+                    repo.max_access, grant.ceiling_access, "write", False, multi, "on"
+                )
+            )
+            != "none"
+        )
+    else:
+        accepted, refused = admissible_grant_rows(
+            tuple((grant, repo, _grant_profile(grant, repo)) for grant, repo in rows)
+        )
+    granted: dict[str, AgentGrant] = {}
+    for grant, repo, level in rows_given_a_token(accepted, refused):
+        if ability == "write" and level != "write":
+            continue
+        if granted_since is not None and grant.granted_at < granted_since:
+            continue
+        # Two repos can share a name: a grant that names its approver goes first.
+        name = repo.repo_full_name.casefold()
+        if name not in granted or grant.granted_by_account_id is not None:
+            granted[name] = grant
+    return granted
 
 
 async def request_repositories(

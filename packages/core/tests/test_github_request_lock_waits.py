@@ -458,7 +458,7 @@ async def test_real_feature_change_and_approval_wait_in_both_orders(
         status = await session.scalar(
             text("SELECT status FROM github_access_requests WHERE id = :id"), {"id": request.id}
         )
-    assert status == ("ready" if first == "mode" else "open")
+    assert status == "ready", "an approval closes the request under either mode"
 
 
 @pytest.mark.parametrize("first", ["approval", "removal"])
@@ -617,7 +617,8 @@ async def test_removal_and_two_approvals_finish_in_both_orders(
             )
             for request in requests
         }
-    assert set(statuses.values()) == {"cancelled"}
+    # An approval closes its requests, so a removal after it has none left to cancel.
+    assert set(statuses.values()) == {"ready" if first == "approval" else "cancelled"}
 
 
 async def _two_installations(

@@ -324,8 +324,9 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     async def rest_client(_token: str):  # type: ignore[no-untyped-def]
         yield client
 
-    monkeypatch.setattr(delivery_module.discord, "Thread", Thread)
-    monkeypatch.setattr(delivery_module, "rest_client", rest_client)
+    if agent_only is None:
+        monkeypatch.setattr(delivery_module.discord, "Thread", Thread)
+        monkeypatch.setattr(delivery_module, "rest_client", rest_client)
     runtime = SimpleNamespace(
         session_factory=committing_sessionmaker,
         settings=SimpleNamespace(
@@ -362,7 +363,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
         settings=settings,
         sessionmaker=callback_sessions,  # type: ignore[arg-type]
         fernet=build_multifernet((key,)),
-        runtime=runtime,  # type: ignore[arg-type]
+        runtime=runtime if agent_only is None else None,  # type: ignore[arg-type]
         client_factory=factory,
     )
     app = Starlette(
@@ -471,9 +472,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                     "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
                 )
         assert linked.status_code == 200
-        if agent_only is not None:
-            page = "This GitHub account doesn't have access to what this request needs."
-        elif flip_requested and wait_kind == "person":
+        if flip_requested and wait_kind == "person":
             page = (
                 "checking your access"
                 if decision_is_on and not stored_access
@@ -492,8 +491,8 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             for name, row_id in saved.items()
         }
         if agent_only is not None:
-            assert statuses == {agent_only: "open"}
-            assert await get_continuation(session, idempotency_key=saved[agent_only]) is None
+            assert statuses == {agent_only: "ready"}
+            assert await get_continuation(session, idempotency_key=saved[agent_only]) is not None
             return
         if flip_requested and decision_is_on and wait_kind is None:
             assert statuses == {"off-agent": "open"}
@@ -540,7 +539,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "shadow"])
-async def test_legacy_sign_in_leaves_agent_only_write_request_open(
+async def test_sign_in_resumes_a_write_request_for_a_repo_connected_to_one_agent(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,

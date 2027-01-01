@@ -211,11 +211,11 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
         await _maya_signs_in(world)
     sams = await review(world, request, by=SAM)
     adas = await review(world, request)
-    # An approval waits as `open` for a requester who has not signed in to GitHub, and a request
-    # past its deadline keeps its status until the expiry poller runs: both are over all the same.
+    # A request past its deadline keeps its status until the expiry poller runs: it is over all
+    # the same.
     over = {
         "approves": "ready",
-        "approves unlinked": "open",
+        "approves unlinked": "ready",
         "declines": "declined",
         "cancels": "cancelled",
         "expires": "expired",

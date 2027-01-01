@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -154,10 +153,7 @@ async def test_real_approval_handler_wakes_once_then_person_rule_decides(
         approved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
         assert approved is not None and approved.status == "ready"
         assert await get_continuation(session, idempotency_key=request.id) is not None
-        assert (
-            await get_continuation(session, idempotency_key=uuid.uuid5(request.id, "agent-grant"))
-            is None
-        )
+        assert await session.scalar(text("SELECT count(*) FROM task_continuations")) == 1
     now = datetime.now(UTC)
     async with committing_sessionmaker.begin() as session:
         if case in ("ready", "unsettled", "limit", "refused"):

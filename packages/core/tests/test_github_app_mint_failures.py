@@ -33,6 +33,7 @@ from daimon.core.github_app_session import (
     AppSessionAccess,
     AppToken,
     GitHubTokenMintUnavailable,
+    effective_app_grant_view,
     effective_repo_plan,
     effective_repo_url_sets,
     finish_app_delivery,
@@ -1647,6 +1648,27 @@ async def test_inadmissible_second_installation_does_not_rotate_legacy_token(
             await session_installations_needing_rotation(session, session_id="legacy-admitted-live")
             == ()
         )
+
+
+async def test_rotation_wants_tokens_only_for_addresses_github_did_not_refuse(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """With no token held, every installation that should have one is due."""
+    tenant_id, agent_id = await _seed_multi_installation_grants(
+        db_session_factory, repos=((771, 101, False), (772, 201, False))
+    )
+    rows, _, _, _ = await effective_app_grant_view(
+        db_session_factory, tenant_id=tenant_id, agent_id=agent_id,
+        fernet=build_multifernet((Fernet.generate_key().decode(),)),
+        asker=github_access.AskerNotKnown.HEADLESS_SESSION,
+    )  # fmt: skip
+    due = github_issued_tokens._legacy_differing_installations  # pyright: ignore[reportPrivateUsage]
+    assert {
+        refused: due([], None, rows, {f"https://github.com/{refused}"})
+        for refused in ("owner773/repo301", "owner771/repo101", "owner772/repo201")
+    } == {
+        "owner773/repo301": {771, 772}, "owner771/repo101": {772}, "owner772/repo201": {771},
+    }  # fmt: skip
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -21,12 +22,15 @@ from daimon.core.stores.github_access import (
     SessionVaultBudgetError,
 )
 from daimon.core.stores.github_access_requests import (
+    AccessRequest,
     continue_or_abort,
-    grant_wake_key,
+    finished_by_release_before,
+    handed_out_for_turn,
     is_person_wait,
+    lock_open_request,
     require_admin_wait,
+    retire_open_request,
 )
-from daimon.core.stores.github_links import account_link_status
 from daimon.core.stores.github_lock_order import WorkspaceLock, acquire_github_locks
 from daimon.core.stores.github_panel_grants import (
     activate_grants,
@@ -34,7 +38,6 @@ from daimon.core.stores.github_panel_grants import (
     stage_panel_grant,
 )
 from daimon.core.stores.security_audit import append_event
-from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -97,35 +100,6 @@ async def lock_confirmed_request_repos(
     return tuple(request.id for request in requests)
 
 
-async def _go_on_with_grant(
-    session: AsyncSession, request: GitHubAccessRequest, *, now: datetime
-) -> None:
-    """Queue the waiting work of an agent that has its repo now."""
-    if await account_link_status(session, account_id=request.requester_account_id):
-        await continue_or_abort(
-            session, tenant_id=request.tenant_id, request_id=request.id, now=now
-        )
-    elif request.requested_work:
-        # Continue the same request once so it can show the personal link card.
-        # The request stays open; linking later queues its final continuation.
-        await record_continuation(
-            session,
-            tenant_id=request.tenant_id,
-            platform=request.platform,
-            parent_channel_id=request.parent_channel_id,
-            thread_id=request.thread_id,
-            requester_account_id=request.requester_account_id,
-            requester_external_user_id=request.requester_platform_user_id,
-            target_ma_agent_id=request.ma_agent_id,
-            target_name=request.agent_name,
-            reason="github_access_ready",
-            attended=True,
-            idempotency_key=grant_wake_key(request.id),
-            requested_work=request.requested_work,
-            available_at=now,
-        )
-
-
 async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
     """Go on with each request in a direct message whose repo an admin has added since.
 
@@ -155,27 +129,144 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
     for request in locked.requests:
         if request.expires_at <= now or is_person_wait(request):
             continue
-        granted = {
-            repo.repo_full_name.casefold(): grant
-            for grant, repo in await github_access.agent_repository_inventory(
-                session, tenant_id=request.tenant_id, agent_id=request.agent_id
-            )
-            if grant.ceiling_access == "write" and grant.granted_at >= request.created_at
-        }
-        added = [granted.get(name.casefold()) for name in request.repo_names]
-        by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
-        if None in added or by is None:
+        if await finished_by_release_before(session, request, now=now):
+            continue  # Seen here only when its approver's account is gone.
+        if not await _credit_new_grant(session, request):
             continue
-        mode_on = await github_person_mode(session, request.tenant_id, request.agent_id) == "on"
-        request.approved_by_account_id = by
-        if mode_on:
-            await continue_or_abort(
-                session, tenant_id=request.tenant_id, request_id=request.id, now=now
-            )
-        else:
-            await _go_on_with_grant(session, request, now=now)
+        await continue_or_abort(
+            session, tenant_id=request.tenant_id, request_id=request.id, now=now
+        )
         count += 1
     return count
+
+
+async def _credit_new_grant(session: AsyncSession, request: GitHubAccessRequest) -> bool:
+    """Record who gave the agent the request's repos since it was made, if someone did."""
+    mode = await github_person_mode(session, request.tenant_id, request.agent_id)
+    granted = await github_access.granted_repositories(
+        session,
+        tenant_id=request.tenant_id,
+        agent_id=request.agent_id,
+        ability="write" if request.required_ability == "write" else "read",
+        mode=mode,
+        granted_since=request.created_at,
+    )
+    added = [granted.get(name.casefold()) for name in request.repo_names]
+    by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
+    if None in added or by is None:
+        return False
+    request.approved_by_account_id = by
+    return True
+
+
+@dataclass(frozen=True)
+class SettledWait:
+    """What a turn's call did with the request its person had waiting.
+
+    The card of `handed_out` or `ended` may change. Another turn's request that stays open is in
+    neither, and its card stays as it is."""
+
+    served: bool = True
+    """False when the answer was `ready` and the repo gets no token: the call goes on as for an
+    agent without access."""
+
+    handed_out: uuid.UUID | None = None
+    """This turn's own request: its work is in the queue, so the turn must not do it."""
+    now: bool = False
+    """Whether this call queued it."""
+    ended: AccessRequest | None = None
+
+
+async def settle_wait_before_answer(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: Literal["discord", "slack"],
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    repo_name: str,
+    requested_work: str | None,
+    turn_origin_id: uuid.UUID,
+    answer: Literal["ready", "limit", "refused"] | None,
+) -> SettledWait:
+    """Settle the saved request before a turn's call for `repo_name` is answered with `answer`.
+
+    The work of a saved request is started only by its own queue entry. A turn never does the work
+    of a request it saved: its session got its GitHub access when it was prepared and may have no
+    token for a repo granted since. And it never ends another turn's admin wait, which is other
+    work. `answer` is None when the call will save a request instead.
+
+    `ready` holds only for a repo that gets a token in this person's turns, by the same selection
+    as their token preparation, under the caller's grant locks. The scheduled pass has no person
+    to ask about (`granted_repositories`).
+    """
+    handed_out = await handed_out_for_turn(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        requester_account_id=requester_account_id,
+        agent_id=agent_id,
+        repo_name=repo_name,
+        turn_origin_id=turn_origin_id,
+    )
+    if handed_out is not None:
+        return SettledWait(handed_out=handed_out)
+    if answer is None:
+        return SettledWait()
+    if answer == "ready":
+        # The person is known here, so this asks what their own tokens cover.
+        reach = await github_access.request_repositories(
+            session, tenant_id=tenant_id, agent_id=agent_id, asker=requester_account_id
+        )
+        tokens = github_access.rows_given_a_token(*github_access.admissible_grant_rows(reach.rows))
+        if not any(
+            level == "write" and repo.repo_full_name.casefold() == repo_name.casefold()
+            for _, repo, level in tokens
+        ):
+            return SettledWait(served=False)
+    row = await lock_open_request(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        requester_account_id=requester_account_id,
+        agent_id=agent_id,
+    )
+    now = datetime.now(UTC)
+    if row is None or row.expires_at <= now:
+        return SettledWait()
+    same_repo = repo_name.casefold() in {name.casefold() for name in row.repo_names}
+    own = row.turn_origin_id == turn_origin_id
+    if own and same_repo and answer == "ready":
+        if requested_work:
+            row.requested_work = requested_work[:500]
+        if row.approved_by_account_id is None and not is_person_wait(row):
+            await _credit_new_grant(session, row)
+        await continue_or_abort(session, tenant_id=tenant_id, request_id=row.id, now=now)
+        return SettledWait(handed_out=row.id, now=True)
+    if not (own and same_repo) and (
+        not is_person_wait(row)
+        or (own and answer == "ready")
+        or (not same_repo and await github_person_mode(session, tenant_id, agent_id) != "on")
+    ):
+        return SettledWait()
+    # An earlier turn's personal wait ends here: the person's next turn with access goes on for
+    # them ("linked it, go on"), and leaving the wait open would start its work twice. The limit:
+    # other work asked for at that moment replaces the work that waited.
+    ended = AccessRequest.model_validate(row)
+    await retire_open_request(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        requester_account_id=requester_account_id,
+        agent_id=agent_id,
+        only=row.id,
+        now=now,
+    )
+    return SettledWait(ended=ended)
 
 
 async def _lock_approval_admin(
@@ -271,6 +362,8 @@ async def approve_connected_request(
     require_admin_wait(request)
     if not still_admin:
         raise ValueError("Only an admin can approve this request.")
+    if await finished_by_release_before(session, request, now=current):
+        return False
     for repo in selected:
         assert repo is not None
         ceiling: Literal["write"] = "write"
@@ -292,10 +385,8 @@ async def approve_connected_request(
         agent_name=request.agent_name,
     )
     request.approved_by_account_id = account_id
-    if await github_person_mode(session, tenant_id, request.agent_id) == "on":
-        await continue_or_abort(session, tenant_id=tenant_id, request_id=request_id, now=current)
-    else:
-        await _go_on_with_grant(session, request, now=current)
+    # Linked or not: the turn itself applies what the asker may reach.
+    await continue_or_abort(session, tenant_id=tenant_id, request_id=request_id, now=current)
     await append_event(
         session,
         tenant_id=tenant_id,
@@ -348,6 +439,8 @@ async def approve_connection_request(
         return False
     if not still_admin:
         raise ValueError("Only an admin can connect repos.")
+    if await finished_by_release_before(session, request, now=current):
+        return False
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
     request.updated_at = current

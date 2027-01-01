@@ -190,17 +190,19 @@ async def test_an_admin_adds_the_repo_and_reads_it_in_the_direct_message(scene: 
 
 
 @pytest.mark.parametrize(
-    ("mode", "adder", "sentence"),
+    ("mode", "linked", "adder", "sentence"),
     [
-        ("on", "admin", "✓ An admin added this repo. helper is continuing."),
-        ("off", "admin", "✓ An admin added this repo. helper is continuing."),
-        ("shadow", "admin", "✓ An admin added this repo. helper is continuing."),
-        ("on", "owner", "✓ This repo was added. helper is continuing."),
-        ("off", "owner", "✓ This repo was added. helper is continuing."),
+        ("on", False, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("off", True, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("shadow", True, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("off", False, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("shadow", False, "admin", "✓ An admin added this repo. helper is continuing."),
+        ("on", False, "owner", "✓ This repo was added. helper is continuing."),
+        ("off", True, "owner", "✓ This repo was added. helper is continuing."),
     ],
 )
 async def test_granted_dm_wake_card_says_only_what_the_wake_did(
-    scene: Scene, mode: str, adder: str, sentence: str
+    scene: Scene, mode: str, linked: bool, adder: str, sentence: str
 ) -> None:
     chat = await _Private.of(scene)
     if mode != "on":
@@ -220,7 +222,7 @@ async def test_granted_dm_wake_card_says_only_what_the_wake_did(
         scene.runtime = replace(scene.runtime, settings=settings, turn_deps=turns)
         chat.app.runtime = scene.runtime
     request = await ask(chat, "member")
-    if mode != "on":
+    if linked:
         async with scene.runtime.sessionmaker.begin() as session:
             await save_verified_link(
                 session, intent_account_id=request.requester_account_id,

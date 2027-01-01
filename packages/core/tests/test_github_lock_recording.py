@@ -65,7 +65,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from packages.adapters.mcp.tests.test_oauth_github_personal_saved_requests import (
     test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait as exercise_sign_in_callback,
 )
-from packages.adapters.mcp.tests.tools.test_dm_github_requests import Dm, wait_then_switch
+from packages.adapters.mcp.tests.tools.test_dm_github_requests import (
+    Dm,
+    next_turn,
+    wait_then_switch,
+)
 from packages.adapters.mcp.tests.tools.test_dm_github_requests import chat as chat
 from packages.adapters.mcp.tests.tools.test_dm_github_requests import person_dm as person_dm
 from packages.core.tests.test_github_follow_org import TWO, _org
@@ -521,22 +525,28 @@ async def test_real_request_tool_records_its_commit_locks(person_dm: Dm) -> None
 
 
 @pytest.mark.asyncio
-async def test_a_ready_answer_retires_the_old_wait_in_the_lock_order(
-    person_dm: Dm, chat: Any
+@pytest.mark.parametrize("own", [True, False], ids=["its own wait", "an earlier turn's wait"])
+async def test_a_ready_answer_settles_the_wait_in_the_lock_order(
+    person_dm: Dm, chat: Any, own: bool
 ) -> None:
     await wait_then_switch(person_dm, chat, mode="off", room=False)
+    if not own:
+        await next_turn(person_dm)
     engine = person_dm.runtime.session_factory.kw["bind"]
     assert isinstance(engine, AsyncEngine)
     with SqlRecorder(engine) as recorder:
-        assert (await person_dm.ask()).status == "ready"
+        assert (await person_dm.ask()).status == ("waiting" if own else "ready")
     locks = _locks(recorder.events)
     assert [(lock.resource.partition(":")[0], lock.strength) for lock in locks] == [
-        ("github-agent-grants", "exclusive"),
         ("github-tenant-grants", "exclusive"),
         ("tenants", "SHARE"),
-        ("github-access", "exclusive"),
-        ("github_access_requests", "UPDATE"),
-        ("github-request-card", "exclusive"),  # its own transaction, after the commit
+        # Whether this turn's work was queued meanwhile, the wait that is open, and its end: all
+        # take the same two locks, in the same order, in one transaction.
+        *[("github-access", "exclusive"), ("github_access_requests", "UPDATE")] * (2 if own else 3),
+        # Its queue entry names the workspace, which this transaction already holds.
+        *([("github_access_requests", "UPDATE"), ("tenants", "KEY SHARE")] if own else []),
+        # Its own transaction, after the commit. Queued work changes the card when it starts.
+        *([] if own else [("github-request-card", "exclusive")]),
     ]
 
 

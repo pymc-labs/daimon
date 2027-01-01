@@ -8,7 +8,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -54,6 +54,7 @@ from daimon.testing.stopped_clock import stopped_clock
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 NOW = datetime.now(UTC).replace(microsecond=0)
 INSTALLATION = 4401
@@ -1201,6 +1202,96 @@ async def test_one_fill_counts_a_conditional_refresh_and_a_cold_answer_separatel
         )
     assert measured is not None and measured.complete
     assert (measured.answers_fetched, measured.answers_refreshed) == (1, 1)
+
+
+async def test_a_failed_fill_is_the_same_answer_joined_or_over(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    asked, fail = asyncio.Event(), asyncio.Event()
+
+    async def broken(request: httpx.Request) -> httpx.Response:
+        asked.set()
+        await fail.wait()
+        raise TypeError("an error the fill does not expect")
+
+    async def reach(sessions: async_sessionmaker[AsyncSession]) -> tuple[str, bool]:
+        got = await reach_for_request(
+            sessions, _settings(), None, tenant, agent, person, None, evaluate="on", http=http
+        )
+        return got.state, got.settled
+
+    second = _NotifyingIdentitySessions(committing_sessionmaker)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(broken)) as http:
+        with capture_logs() as logs:
+            async with hang_limit("the failed fill"):
+                starts = asyncio.create_task(reach(committing_sessionmaker))
+                await asked.wait()
+                joins = asyncio.create_task(reach(cast(Any, second)))
+                # From here to the join it holds the pair's lock, which the fill needs to end.
+                await second.entered.wait()
+                fail.set()
+                assert await asyncio.gather(starts, joins, return_exceptions=True) == [
+                    ("waiting", False),
+                    ("waiting", False),
+                ]
+                assert await reach(committing_sessionmaker) == ("waiting", False), "it is over"
+    failures = [log for log in logs if log["event"] == "github_person.fill_failed"]
+    assert [(log["log_level"], log["error_type"]) for log in failures] == [("error", "TypeError")]
+
+
+async def test_a_failed_fill_is_measured_as_incomplete(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise TypeError("an error the fill does not expect")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(broken)) as http:
+        measured = await ensure(
+            committing_sessionmaker, _settings(), None, tenant, agent, person,
+            mode="on", wait=None, http=http,
+        )  # fmt: skip
+    assert measured is not None
+    assert (measured.answers_fetched, measured.complete) == (0, False)
+
+
+async def test_a_cancelled_fill_stays_cancelled(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    asked = asyncio.Event()
+
+    async def hangs(request: httpx.Request) -> httpx.Response:
+        asked.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never answers")
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(hangs)) as http,
+        hang_limit("the cancelled fill"),
+    ):
+        waits = asyncio.create_task(
+            ensure(
+                committing_sessionmaker,
+                _settings(),
+                None,
+                tenant,
+                agent,
+                person,
+                mode="on",
+                wait=None,
+                http=http,
+            )
+        )
+        await asked.wait()
+        [fill] = [
+            task for (pair, _), task in github_person_answers._fills.items() if pair[3] == person
+        ]
+        fill.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waits
 
 
 async def test_reach_uses_held_answers_and_marks_each_switch_on(

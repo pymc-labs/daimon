@@ -24,7 +24,11 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.github_lock_order import acquire_github_locks
-from daimon.core.stores.task_continuations import cancel_wake_row, record_continuation
+from daimon.core.stores.task_continuations import (
+    cancel_wake_row,
+    get_continuation,
+    record_continuation,
+)
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, or_, select, text
@@ -92,6 +96,7 @@ class AccessRequest(BaseModel):
     admin_card_message_id: str | None = None
     resumed_at: datetime | None
     expiry_notice_sent_at: datetime | None = None
+    turn_origin_id: uuid.UUID | None = None
 
 
 class RequestDelivery(BaseModel):
@@ -156,9 +161,13 @@ async def request_access(
     is_admin: bool,
     required_ability: Literal["read", "write"] = "read",
     waits_for: Literal["person"] | None = None,
+    turn_origin_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> AccessRequest:
-    """Keep each approval card limited to one repo and its own ability."""
+    """Keep each approval card limited to one repo and its own ability.
+
+    `turn_origin_id` is the turn that asks: only its own work counts as handed out for it.
+    """
     current = now or datetime.now(UTC)
     if not _REPO_NAME.fullmatch(repo_name) or len(repo_name) > 255:
         raise ValueError("Name one GitHub repo as owner/repo.")
@@ -192,10 +201,17 @@ async def request_access(
         row.updated_at = current
         await session.flush()
         row = None
+    same_repo = row is not None and repo_name.casefold() in {
+        name.casefold() for name in row.repo_names
+    }
+    if (
+        row is not None
+        and same_repo
+        and await finished_by_release_before(session, row, now=current)
+    ):
+        row = None  # New work gets a request of its own.
     if row is not None and (
-        repo_name.casefold() not in {name.casefold() for name in row.repo_names}
-        or row.required_ability != required_ability
-        or row.waits_for != waits_for
+        not same_repo or row.required_ability != required_ability or row.waits_for != waits_for
     ):
         # Only one live card is allowed per thread. Supersede the old decision
         # so the new card cannot inherit its write access or approve its repo.
@@ -238,6 +254,7 @@ async def request_access(
     row.required_ability = required_ability
     row.agent_name = agent_name
     row.ma_agent_id = ma_agent_id
+    row.turn_origin_id = turn_origin_id
     row.updated_at = current
     await session.flush()
     return AccessRequest.model_validate(row)
@@ -447,14 +464,86 @@ async def list_waiting(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
+async def handed_out_for_turn(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: Literal["discord", "slack"],
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    repo_name: str,
+    turn_origin_id: uuid.UUID,
+) -> uuid.UUID | None:
+    """The request this turn saved for this repo whose work is in the queue, if any.
+
+    The turn must not do that work, nor ask for it again. Another turn's request is other work,
+    even for the same repo. Waits for a decision being written on the request.
+    """
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)},
+    )
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.thread_id == thread_id,
+            GitHubAccessRequest.requester_account_id == requester_account_id,
+            GitHubAccessRequest.agent_id == agent_id,
+            GitHubAccessRequest.turn_origin_id == turn_origin_id,
+            GitHubAccessRequest.status.in_((*_ACTIVE, "ready")),
+        ),
+    )
+    for row in locked.requests:
+        await finished_by_release_before(session, row, now=datetime.now(UTC))
+        if row.status != "ready" or repo_name.casefold() not in {
+            name.casefold() for name in row.repo_names
+        }:
+            continue
+        # A worker of the release before can have queued it while this turn ran.
+        for key in (row.id, grant_wake_key(row.id)):
+            if await has_queue_entry(session, key):
+                return row.id
+    return None
+
+
 def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
-    """The work queued while a request stays open: its agent has the repo, and the asker still
-    has to link GitHub."""
+    """The key of work that the release before this one queued while its request stayed open.
+
+    Nothing queues under it now. An approval of that release still can have such an entry."""
     return uuid.uuid5(request_id, "agent-grant")
 
 
+async def has_queue_entry(session: AsyncSession, key: uuid.UUID) -> bool:
+    """Whether work under `key` is in the queue or has run, and was not dropped."""
+    entry = await get_continuation(session, idempotency_key=key)
+    return entry is not None and entry.status not in ("cancelled", "skipped")
+
+
+async def finished_by_release_before(
+    session: AsyncSession, row: GitHubAccessRequest, *, now: datetime
+) -> bool:
+    """Close a locked request whose work the release before this one queued; whether it was one.
+
+    That release left the request open. Its entry stands, whatever became of it: work that waits
+    runs on its own, and work that started, or that a newer message replaced, must not start
+    again. So nothing more is queued for the request, and no later work is saved on it."""
+    if (
+        row.status not in _ACTIVE
+        or await get_continuation(session, idempotency_key=grant_wake_key(row.id)) is None
+    ):
+        return False
+    row.status = "ready"
+    row.updated_at = now
+    await session.flush()
+    return True
+
+
 async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
-    """End a request, with any work queued for it that has not started."""
+    """End a request, with any work the release before this one queued for it and not started."""
     row.status = "cancelled"
     row.updated_at = now
     await cancel_wake_row(session, tenant_id=row.tenant_id, idempotency_key=grant_wake_key(row.id))
@@ -533,6 +622,7 @@ async def decline_admin_request(
         or row.status not in _ACTIVE
         or row.expires_at <= current
         or (row.status == "open" and row.approved_by_account_id is not None)
+        or await finished_by_release_before(session, row, now=current)
     ):
         return False
     require_admin_wait(row)
@@ -546,7 +636,7 @@ async def decline_admin_request(
     )
 
 
-async def retire_open_request(
+async def lock_open_request(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
@@ -554,13 +644,10 @@ async def retire_open_request(
     thread_id: str,
     requester_account_id: uuid.UUID,
     agent_id: uuid.UUID,
-    only: uuid.UUID | None = None,
-    now: datetime | None = None,
-) -> bool:
-    """Cancel an old wait when this turn has already answered the request.
+) -> GitHubAccessRequest | None:
+    """The one request a person can have open with an agent in a conversation, locked.
 
-    `only` is the wait that was answered: another one that took its place is left alone."""
-    current = now or datetime.now(UTC)
+    None for one that the release before this one finished (`finished_by_release_before`)."""
     key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
@@ -580,6 +667,34 @@ async def retire_open_request(
         ),
     )
     row = locked.requests[0] if locked.requests else None
+    if row is None or await finished_by_release_before(session, row, now=datetime.now(UTC)):
+        return None
+    return row
+
+
+async def retire_open_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: Literal["discord", "slack"],
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    only: uuid.UUID | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Cancel an old wait when this turn has already answered the request.
+
+    `only` is the wait that was answered: another one that took its place is left alone."""
+    current = now or datetime.now(UTC)
+    row = await lock_open_request(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        requester_account_id=requester_account_id,
+        agent_id=agent_id,
+    )
     if row is None or only not in (None, row.id):
         return False
     await _cancel(session, row, now=current)
@@ -593,15 +708,25 @@ async def ready_and_continue(
     request_id: uuid.UUID,
     now: datetime | None = None,
 ) -> bool:
-    """Close one pending request and enqueue its remaining work atomically."""
-    current = now or datetime.now(UTC)
+    """Close one pending request and enqueue its remaining work atomically.
+
+    False when the request was over already, or the release before this one finished it
+    (`finished_by_release_before`).
+
+    `now` is when the caller judged the request. The work counts from the clock here, after the
+    last lock: a message the person wrote while the decision waited does not replace it.
+    """
     locked = await acquire_github_locks(
         session,
         tenant_id=tenant_id,
         request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
     )
+    decided = datetime.now(UTC)
+    current = now or decided
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
+        return False
+    if await finished_by_release_before(session, row, now=current):
         return False
     if row.expires_at <= current:
         row.status = "expired"
@@ -625,6 +750,7 @@ async def ready_and_continue(
             idempotency_key=row.id,
             requested_work=row.requested_work,
             available_at=current,
+            counts_from=decided,
         )
     return True
 
@@ -692,7 +818,11 @@ async def claim_due_expiry_group(
         )
         .order_by(GitHubAccessRequest.expires_at, GitHubAccessRequest.id),
     )
-    group = list(locked.requests)
+    group = [
+        row
+        for row in locked.requests
+        if not await finished_by_release_before(session, row, now=now)
+    ]
     for row in group:
         row.status = "expired"
         row.updated_at = now

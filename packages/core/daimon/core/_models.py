@@ -4104,6 +4104,9 @@ class GitHubAccessRequest(Base):
     admin_card_message_id: Mapped[str | None]
     resumed_at: Mapped[datetime | None]
     expiry_notice_sent_at: Mapped[datetime | None]
+    # The `turn_origins` id of the turn that last saved this request. That row is deleted when
+    # its turn ends, so this is no foreign key.
+    turn_origin_id: Mapped[uuid.UUID | None]
 
 
 class GitHubGrantProposal(Base):
