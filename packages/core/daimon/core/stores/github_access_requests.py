@@ -24,7 +24,11 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.github_lock_order import acquire_github_locks
-from daimon.core.stores.task_continuations import get_continuation, record_continuation
+from daimon.core.stores.task_continuations import (
+    cancel_wake_row,
+    get_continuation,
+    record_continuation,
+)
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, or_, select, text
@@ -498,9 +502,18 @@ async def handed_out_for_turn(
     return None
 
 
+def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
+    """The key of work that the release before this one queued while its request stayed open.
+
+    Nothing queues under it now. An approval of that release still can have such an entry."""
+    return uuid.uuid5(request_id, "agent-grant")
+
+
 async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
+    """End a request, with any work the release before this one queued for it and not started."""
     row.status = "cancelled"
     row.updated_at = now
+    await cancel_wake_row(session, tenant_id=row.tenant_id, idempotency_key=grant_wake_key(row.id))
 
 
 async def cancel_request(
@@ -589,7 +602,7 @@ async def decline_admin_request(
     )
 
 
-async def retire_open_request(
+async def lock_open_request(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
@@ -597,13 +610,8 @@ async def retire_open_request(
     thread_id: str,
     requester_account_id: uuid.UUID,
     agent_id: uuid.UUID,
-    only: uuid.UUID | None = None,
-    now: datetime | None = None,
-) -> bool:
-    """Cancel an old wait when this turn has already answered the request.
-
-    `only` is the wait that was answered: another one that took its place is left alone."""
-    current = now or datetime.now(UTC)
+) -> GitHubAccessRequest | None:
+    """The one request a person can have open with an agent in a conversation, locked."""
     key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
@@ -622,7 +630,32 @@ async def retire_open_request(
             )
         ),
     )
-    row = locked.requests[0] if locked.requests else None
+    return locked.requests[0] if locked.requests else None
+
+
+async def retire_open_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: Literal["discord", "slack"],
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    only: uuid.UUID | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Cancel an old wait when this turn has already answered the request.
+
+    `only` is the wait that was answered: another one that took its place is left alone."""
+    current = now or datetime.now(UTC)
+    row = await lock_open_request(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        requester_account_id=requester_account_id,
+        agent_id=agent_id,
+    )
     if row is None or only not in (None, row.id):
         return False
     await _cancel(session, row, now=current)

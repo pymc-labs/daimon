@@ -17,6 +17,7 @@ from daimon.core._models import (
     CredentialRequest,
     GitHubAccessRequest,
     GitHubConnectInvitation,
+    TaskContinuation,
     Tenant,
     TenantGitHubRepo,
 )
@@ -33,11 +34,13 @@ from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
+    AccessRequest,
     cancel_request,
     claim_due_expiry_group,
     dismiss_delivery,
     get_delivery,
     get_request,
+    grant_wake_key,
     list_asker_requests,
     list_waiting,
     mark_expiry_notice_sent,
@@ -57,7 +60,7 @@ from daimon.core.stores.github_request_actions import (
     go_on_with_granted_dms,
     lock_confirmed_request_repos,
 )
-from daimon.core.stores.task_continuations import get_continuation
+from daimon.core.stores.task_continuations import get_continuation, record_continuation
 from daimon.testing.factories import (
     make_account,
     make_github_account_access,
@@ -1217,6 +1220,50 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
     saved = await get_request(db_session, tenant_id=tenant.id, request_id=request.id)
     assert saved is not None
     assert (saved.status, saved.approved_by_account_id) == ("ready", admin.id)
+
+
+@pytest.mark.parametrize("ended", ["cancelled", "replaced"])
+@pytest.mark.parametrize("started", [False, True], ids=["not started", "done"])
+async def test_ending_a_request_withdraws_work_the_release_before_queued_for_it(
+    db_session: AsyncSession, ended: str, started: bool
+) -> None:
+    """That release left an approved request open and queued its work under a key of its own."""
+    tenant = await make_tenant(db_session)
+    asker = await make_account(db_session, tenant=tenant)
+    place: dict[str, Any] = {
+        "tenant_id": tenant.id, "requester_account_id": asker.id, "platform": "discord",
+        "parent_channel_id": "channel", "thread_id": "dm:1b4e",
+    }  # fmt: skip
+    agent_id = uuid.uuid4()
+
+    async def ask(repo_name: str) -> AccessRequest:
+        return await request_access(
+            db_session, **place, requester_platform_user_id="person", agent_id=agent_id,
+            ma_agent_id="ag_helper", agent_name="Helper", repo_name=repo_name,
+            requested_work="Fix the footer", is_admin=False, required_ability="write",
+        )  # fmt: skip
+
+    request = await ask("example/repo")
+    key = grant_wake_key(request.id)
+    await record_continuation(
+        db_session, **place, requester_external_user_id="person", target_ma_agent_id="ag_helper",
+        target_name="Helper", reason="github_access_ready", idempotency_key=key,
+        requested_work="Fix the footer",
+    )  # fmt: skip
+    if started:
+        await db_session.execute(
+            update(TaskContinuation)
+            .where(TaskContinuation.idempotency_key == key)
+            .values(status="delivered")
+        )
+    if ended == "replaced":
+        await ask("example/other")
+    else:
+        assert await cancel_request(
+            db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
+        )
+    work = await get_continuation(db_session, idempotency_key=key)
+    assert work is not None and work.status == ("delivered" if started else "cancelled")
 
 
 @pytest.mark.parametrize("own_level", ["write", "read"])

@@ -624,7 +624,6 @@ def _unread() -> Iterator[Any]:
         for place, module, read in (
             (admin_step, github_requests, asker),
             (person_link, github_requests, asker),
-            (denial, github_requests, asker),
             (main_link, github_requests, link),
         ):
             yield pytest.param(platform, place, module, read, id=f"{platform}-{place.__name__}")

@@ -29,7 +29,6 @@ from aioresponses import CallbackResult, aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools import github_requests
 from daimon.adapters.mcp.tools.github_request_delivery import (
     deliver_private_request_card,
     deliver_shared_admin_card,
@@ -49,7 +48,7 @@ from daimon.core.github_request_cards import RequestCard
 from daimon.core.github_request_decisions import approve_connected
 from daimon.core.integration_views import load_github_overview
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores import github_access, github_app_installations, github_request_actions
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role, TaskContinuationRow, TurnOriginRow
@@ -631,6 +630,7 @@ async def test_settled_row_replaces_the_requesters_existing_dm_card(
             repo_id=701, level="read" if own_level == "read" else "write", checked_at=now,
             fresh_until=now + timedelta(hours=1),
         )  # fmt: skip
+    await next_turn(dm)
     result = await dm.ask()
     assert result.status == expected_status and result.request_id is None
     assert list(dm.cards) == ["9101"], "the one card is changed in place"
@@ -672,6 +672,12 @@ async def test_another_repo_retires_the_old_card_without_stamping_its_outcome(
                 ),
                 {"tenant": dm.auth.tenant_id},
             )
+    if outcome == "ready":
+        card = dm.cards["9101"]
+        assert (await dm.ask()).status == "ready"
+        assert await request_status(dm, old.request_id) == "open", "this turn's other work waits"
+        assert dm.cards == {"9101": card}
+        await next_turn(dm)
     result = await dm.ask()
     assert result.status == ("ready" if outcome == "ready" else "unavailable")
     assert "Repo: acme/other" in dm.words()
@@ -718,6 +724,7 @@ async def test_a_thread_card_is_retired_when_a_person_wait_ends(
                 ),
                 {"tenant": dm.auth.tenant_id},
             )
+    await next_turn(dm)
     second = await dm.ask()
     assert second.status == ("ready" if outcome == "ready" else "unavailable")
     assert dm.words().endswith("This request is finished.")
@@ -1208,7 +1215,9 @@ async def test_slack_person_rows_reach_a_direct_message(
                     {"tenant": tenant.id},
                 )
         with slack_posts():
-            second = await Dm(runtime, auth, origin).ask()
+            later = Dm(runtime, auth, origin)
+            await next_turn(later)
+            second = await later.ask()
         assert second.status == ("ready" if settled_outcome == "ready" else "unavailable")
         expected = (
             "GitHub access is ready"
@@ -1252,13 +1261,14 @@ async def wait_then_switch(dm: Dm, chat: Any, *, mode: str, room: bool) -> GitHu
 
 @pytest.mark.parametrize("room", [False, True], ids=["direct message", "thread"])
 @pytest.mark.parametrize("mode", ["off", "shadow"])
-async def test_a_retry_answered_ready_leaves_nothing_to_continue(
+async def test_a_later_turn_with_access_goes_on_for_a_personal_wait(
     person_dm: Dm, chat: Any, mode: str, room: bool
 ) -> None:
-    """The same ask, answered ready after the switch, does the work; the old wait does not."""
+    """ "Linked it, go on": the next turn does the work, and the old wait does not."""
     dm = person_dm
     first = await wait_then_switch(dm, chat, mode=mode, room=room)
     assert first.request_id is not None
+    await next_turn(dm)
     second = await dm.ask()
     assert (second.status, second.message) == (
         "ready",
@@ -1268,7 +1278,7 @@ async def test_a_retry_answered_ready_leaves_nothing_to_continue(
     async with dm.runtime.session_factory() as session:
         queued = await session.scalar(text("SELECT count(*) FROM task_continuations"))
         saved = await lookup_request(session, request_id=first.request_id)
-    assert queued == 0, "the turn that asked does the work, and nothing repeats it"
+    assert queued == 0, "the later turn does the work, and nothing repeats it"
     assert saved is not None and saved.status == "cancelled"
     assert list(dm.cards) == ["9101"] and dm.buttons() == {}
     if room:
@@ -1297,7 +1307,7 @@ async def test_a_wait_cancelled_meanwhile_keeps_its_card(
             )  # fmt: skip
     assert first.request_id is not None
     request_id, words = first.request_id, dm.words()
-    look = github_requests.handed_out_for_turn
+    look = github_request_actions.handed_out_for_turn
 
     async def cancelled_first(session: AsyncSession, **kwargs: Any) -> uuid.UUID | None:
         async with dm.runtime.session_factory.begin() as other:
@@ -1308,7 +1318,7 @@ async def test_a_wait_cancelled_meanwhile_keeps_its_card(
         return await look(session, **kwargs)
 
     monkeypatch.setattr(  # patch-ok: the real call runs, after what another press did
-        github_requests, "handed_out_for_turn", cancelled_first
+        github_request_actions, "handed_out_for_turn", cancelled_first
     )
     second = await dm.ask()
     assert (second.status, second.message) == (
@@ -1476,15 +1486,20 @@ async def next_turn(dm: Dm) -> None:
     """The turn that asked is over, and another one runs in the same conversation."""
     now = datetime.now(UTC)
     async with dm.runtime.session_factory.begin() as session:
+        place = await session.execute(
+            text("SELECT tenant_id, account_id, platform FROM turn_origins WHERE id = :id"),
+            {"id": dm.origin.id},
+        )
+        tenant_id, account_id, platform = place.one()
         over = await get_active_origin(
-            session, origin_id=dm.origin.id, tenant_id=dm.auth.tenant_id,
-            account_id=dm.auth.account_id, platform="discord", now=now,
+            session, origin_id=dm.origin.id, tenant_id=tenant_id, account_id=account_id,
+            platform=platform, now=now,
         )  # fmt: skip
         assert over is not None
         await delete_origin(session, origin_id=over.id)
         dm.origin = await create_origin(
-            session, tenant_id=over.tenant_id, account_id=over.account_id, platform="discord",
-            parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
+            session, tenant_id=over.tenant_id, account_id=over.account_id,
+            platform=over.platform, parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
             responder_ma_agent_id=over.responder_ma_agent_id, responder_name=over.responder_name,
             configuration_target_ma_agent_id=None, configuration_target_name=None, role=Role.USER,
             expires_at=now + timedelta(minutes=10), now=now, sender_foreign=False,
@@ -1701,7 +1716,7 @@ async def test_a_request_that_a_later_turn_saved_again_is_that_turns_own(
     assert await run_queue(dm) == [HEADER]
 
 
-async def granted_in_the_server(dm: Dm) -> None:
+async def granted_in_the_server(dm: Dm) -> uuid.UUID:
     """An admin gives the agent the repo without answering the request."""
     await connect_for(dm, agent="write")
     admin_id = await make_admin(dm)
@@ -1710,73 +1725,170 @@ async def granted_in_the_server(dm: Dm) -> None:
             session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=701,
             baseline_access="write", ceiling_access="write", granted_by_account_id=admin_id,
         )  # fmt: skip
+    return admin_id
 
 
 async def scheduled_pass(dm: Dm) -> None:
     await resume_github_requests(dm.runtime.session_factory, dm.runtime.settings, None)
 
 
+async def set_mode(dm: Dm, mode: str) -> None:
+    async with dm.runtime.session_factory.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+
+
+async def maya_reaches(dm: Dm, repo_id: int, level: str, *, checked: bool = False) -> None:
+    """GitHub has confirmed what Maya herself may do in this repo."""
+    now = datetime.now(UTC)
+    async with dm.runtime.session_factory.begin() as session:
+        if not checked:
+            await make_github_repo_facts(
+                session, tenant_id=dm.auth.tenant_id, repo_id=repo_id, checked_at=now
+            )
+        await make_github_account_access(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id, repo_id=repo_id,
+            level=level, checked_at=now, fresh_until=now + timedelta(hours=1),
+        )  # fmt: skip
+
+
+async def in_a_thread(dm: Dm, chat: Any) -> None:
+    chat.type = 11
+    async with dm.runtime.session_factory.begin() as session:
+        await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
+    dm.origin = dm.origin.model_copy(update={"thread_id": "555"})
+
+
 @pytest.mark.parametrize("room", [False, True], ids=["direct message", "thread"])
-@pytest.mark.parametrize("mode", ["off", "shadow"])
 @pytest.mark.parametrize("pass_first", [False, True], ids=["repeat first", "pass first"])
-async def test_work_an_admin_opened_up_in_the_server_is_done_once(
-    person_dm: Dm, chat: Any, mode: str, room: bool, pass_first: bool
+@pytest.mark.parametrize(
+    ("waits_for", "mode"),
+    [
+        ("admin", "off"), ("admin", "shadow"), ("admin", "on"),
+        ("person", "off"), ("person", "shadow"), ("person", "on"),
+    ],
+)  # fmt: skip
+async def test_work_a_turn_saved_is_started_by_the_queue_alone(
+    person_dm: Dm, chat: Any, waits_for: str, mode: str, pass_first: bool, room: bool
 ) -> None:
-    """The turn asks again, before or after the scheduled pass sees the admin's grant."""
+    """Access arrives while the turn runs, and it asks again, before or after the scheduled pass.
+    Its session may have no token for the repo, so the work starts in its own reply."""
     dm = person_dm
-    if room:
-        chat.type = 11
-        async with dm.runtime.session_factory.begin() as session:
-            await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
-    await link(dm)
-    if mode == "shadow":
-        async with dm.runtime.session_factory.begin() as session:
-            await set_feature_value(
-                session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
-                key="github_user_access", value="shadow", set_by=None, surface="cli",
-            )  # fmt: skip
-    first = await dm.ask()
-    assert first.status == "no_admin" and first.request_id is not None
-    await granted_in_the_server(dm)
+    admin_id = None
+    if waits_for == "person":
+        first = await wait_then_switch(dm, chat, mode=mode, room=room)
+        await maya_reaches(dm, 701, "write", checked=True)
+        if room:
+            dm.origin = dm.origin.model_copy(update={"thread_id": "555"})
+    else:
+        if room:
+            await in_a_thread(dm, chat)
+        await link(dm)
+        await set_mode(dm, mode)
+        first = await dm.ask()
+        admin_id = await granted_in_the_server(dm)
+        await maya_reaches(dm, 701, "write")
+    assert first.request_id is not None
+    cards = dict(dm.cards)
     if pass_first:
         await scheduled_pass(dm)
 
     again = await dm.ask()
     await scheduled_pass(dm)
 
-    if pass_first and not room:
-        assert (again.status, again.message) == ("waiting", IN_ITS_OWN_REPLY)
-        assert await queued_work(dm) == {first.request_id: "pending"}
-        return
-    assert again.status == "ready" and await queued_work(dm) == {}
-    assert await request_status(dm, first.request_id) == "cancelled"
-    assert await shown_to_admins(dm) == []
+    assert (again.status, again.message) == ("waiting", IN_ITS_OWN_REPLY)
+    async with dm.runtime.session_factory() as session:
+        saved = await lookup_request(session, request_id=first.request_id)
+    assert saved is not None and (saved.status, saved.approved_by_account_id) == ("ready", admin_id)
+    assert await queued_work(dm) == {first.request_id: "pending"}
+    assert await run_queue(dm) == [WORK]
+    # The queued turn changes a direct message's card when it starts.
+    if room and not (pass_first and waits_for == "person"):
+        who = "✓ An admin added this repo. " if admin_id is not None else "✓ "
+        mine = max(dm.cards)
+        assert (dm.words(mine), dm.buttons(mine)) == (f"### {who}Researcher is continuing.", {})
+        del dm.cards[mine], cards[mine]
+    assert dm.cards == cards
+
+
+#: The repo of a request the call answers: the saved request's own, or another one.
+OTHER = "acme/other"
+
+
+@pytest.mark.parametrize("room", [False, True], ids=["direct message", "thread"])
+@pytest.mark.parametrize(
+    ("later", "repo"), [(True, SITE), (True, OTHER), (False, OTHER)],
+    ids=["later turn, same repo", "later turn, other repo", "same turn, other repo"],
+)  # fmt: skip
+@pytest.mark.parametrize(
+    ("mode", "answer"),
+    [("off", "ready"), ("shadow", "ready"), ("on", "ready"), ("on", "limit"), ("on", "refused")],
+)
+async def test_an_answer_leaves_other_work_that_waits_for_an_admin(
+    person_dm: Dm, chat: Any, mode: str, answer: str, later: bool, repo: str, room: bool
+) -> None:
+    dm = person_dm
     if room:
-        # The admins' card stays, as after a cancelled request; approving from it does nothing.
-        assert dm.words("9101") == "### Researcher needs GitHub access to continue."
-        assert (dm.words("9102"), dm.buttons("9102")) == ("### This request is finished.", {})
-    else:
-        assert dm.buttons() == {} and dm.words() == (
-            "### ✓ GitHub access is ready. Researcher is continuing.\nServer: Acme\nRepo: acme/site"
-        )
-    assert not await approve_connected(
-        dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
-    )  # fmt: skip
+        await in_a_thread(dm, chat)
+    await link(dm)
+    await set_mode(dm, mode)
+    first = await dm.ask()
+    assert first.request_id is not None
+    cards = dict(dm.cards)
+    await granted_in_the_server(dm)
+    if repo == OTHER:
+        async with dm.runtime.session_factory.begin() as session:
+            await github_app_installations.upsert(
+                session, installation_id=701, account_login="acme", repo_full_names=[SITE, OTHER]
+            )
+            await make_tenant_github_repo(
+                session, tenant_id=dm.auth.tenant_id, repo_id=702, full_name=OTHER,
+                installation_id=701,
+            )  # fmt: skip
+            await github_access.stage_grant(
+                session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=702,
+                baseline_access="write", ceiling_access="write", granted_by_account_id=None,
+            )  # fmt: skip
+    if answer == "limit":
+        async with dm.runtime.session_factory.begin() as session:
+            await session.execute(text("UPDATE tenant_github_repos SET max_access = 'read'"))
+    await maya_reaches(dm, 701 if repo == SITE else 702, "read" if answer == "refused" else "write")
+    if repo == OTHER:
+        await maya_reaches(dm, 701, "write")
+    if later:
+        await next_turn(dm)
+
+    second = await dm.ask(repo, work=HEADER)
+
+    assert second.status == ("ready" if answer == "ready" else "unavailable"), second.message
+    assert await request_status(dm, first.request_id) == "open"
+    assert {number: dm.cards[number] for number in cards} == cards
+    assert await queued_work(dm) == {}
+    if answer == "ready" and not room:
+        await scheduled_pass(dm)
+        assert await run_queue(dm) == [WORK]
 
 
-async def test_a_turn_answered_ready_leaves_an_earlier_turns_admin_request(person_dm: Dm) -> None:
+@pytest.mark.parametrize("answer", ["limit", "refused"])
+async def test_an_answer_that_refuses_ends_the_turns_own_wait_for_that_repo(
+    person_dm: Dm, answer: str
+) -> None:
     dm = person_dm
     await link(dm)
+    await set_mode(dm, "on")
     first = await dm.ask()
     assert first.request_id is not None
     await granted_in_the_server(dm)
-    await next_turn(dm)
-    assert (await dm.ask(work=HEADER)).status == "ready"
-    assert await request_status(dm, first.request_id) == "open"
+    if answer == "limit":
+        async with dm.runtime.session_factory.begin() as session:
+            await session.execute(text("UPDATE tenant_github_repos SET max_access = 'read'"))
+    await maya_reaches(dm, 701, "read" if answer == "refused" else "write")
+    assert (await dm.ask()).status == "unavailable"
+    assert await request_status(dm, first.request_id) == "cancelled"
     await scheduled_pass(dm)
-    assert await queued_work(dm) == {first.request_id: "pending"}
-    assert await run_queue(dm) == [WORK]
+    assert await queued_work(dm) == {}
 
 
 async def test_the_turn_that_asked_does_not_repeat_work_queued_when_a_wait_settled(

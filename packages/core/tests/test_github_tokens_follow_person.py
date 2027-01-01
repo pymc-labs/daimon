@@ -57,13 +57,15 @@ from daimon.core.stores import (
     github_issued_tokens,
     github_router_sessions,
 )
-from daimon.core.stores.domain import AccountRow, FeatureTarget, TenantRow
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import AccountRow, FeatureTarget, Role, TenantRow
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access import (
     NoPerson,
     admissible_grant_rows,
     request_repositories,
+    stage_grant,
 )
 from daimon.core.stores.github_connect import RepoConfirmation, write_repo_confirmation
 from daimon.core.stores.github_issued_tokens import (
@@ -1936,6 +1938,42 @@ async def test_scheduler_renews_only_narrowed_access(
     assert await world.due(session_id) == ((), False)
     if repo == R3:
         assert {key for key in world.secrets() if key.startswith("GH_TOKEN")} == {"GH_TOKEN"}
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize(
+    "held",
+    [[], [(I1, R1, "read")], [(I1, R2, "write")], [(I2, R3, "write")]],
+    ids=["no repo", "the repo to read", "another repo", "a repo of another installation"],
+)
+async def test_the_next_turn_has_a_repo_an_admin_added_since_the_session_was_prepared(
+    world: World, held: list[tuple[int, int, str]], mode: str
+) -> None:
+    """Queued work for a GitHub request starts as that next turn."""
+    await world.seed(held)
+    await link_person(world)
+    for repo in (R1, R2, R3):
+        await set_level(world, repo, "write")
+    await world.switch(mode)
+    before = await world.current((await world.turn()).ma_session_id)
+    assert (I1, "write") not in {
+        (row.installation_id, row.permissions["contents"]) for row in before if R1 in row.repo_ids
+    }
+
+    async with world.sm.begin() as db:
+        admin = await make_account(db, tenant=world.tenant)
+        await set_role(db, admin.id, Role.ADMIN)
+        if R1 not in {repo for _, repo, _ in held}:
+            world.connect(db, I1, R1)
+            await db.flush()
+            await world.installation(db, I1)
+        await stage_grant(
+            db, tenant_id=world.tenant.id, agent_id=world.agent_id, repo_id=R1,
+            baseline_access="write", ceiling_access="write", granted_by_account_id=admin.id,
+        )  # fmt: skip
+
+    after = await world.current((await world.turn()).ma_session_id)
+    assert [row.permissions["contents"] for row in after if R1 in row.repo_ids] == ["write"]
 
 
 @pytest.mark.parametrize("mcp", [False, True], ids=["mapped", "mcp"])

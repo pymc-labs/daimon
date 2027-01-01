@@ -39,6 +39,7 @@ from daimon.core.github_request_cards import (
     NO_ADMIN_TEXT,
     RequestCard,
     admin_step,
+    continuation_card_text,
     dm_admin_step_card,
     requester_card,
 )
@@ -56,20 +57,19 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     AdminRecipient,
+    added_by_admin,
     get_request,
-    handed_out_for_turn,
-    is_person_wait,
     list_asker_requests,
     list_server_admin_recipients,
     request_access,
     resume_settled,
-    retire_open_request,
 )
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_links import account_link_is_broken, account_link_status
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_personal_links import mint_link
+from daimon.core.stores.github_request_actions import SettledWait, settle_wait_before_answer
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
@@ -253,12 +253,17 @@ async def _main_request_facts(
     return connected, grant, linked_login, mode
 
 
-async def _queued_for_a_later_turn(
-    session: AsyncSession, *, origin: TurnOriginRow, agent_id: uuid.UUID, repo_name: str
-) -> GitHubRequestResult | None:
-    """The answer when the work this turn asked for is in the queue: the call saves nothing."""
+async def _settle_wait(
+    session: AsyncSession,
+    *,
+    origin: TurnOriginRow,
+    agent_id: uuid.UUID,
+    repo_name: str,
+    remaining_work: str,
+    answer: Literal["ready", "limit", "refused"] | None,
+) -> SettledWait:
     assert origin.platform in ("discord", "slack")
-    request_id = await handed_out_for_turn(
+    return await settle_wait_before_answer(
         session,
         tenant_id=origin.tenant_id,
         platform=origin.platform,
@@ -266,10 +271,31 @@ async def _queued_for_a_later_turn(
         requester_account_id=origin.account_id,
         agent_id=agent_id,
         repo_name=repo_name,
+        requested_work=remaining_work,
         turn_origin_id=origin.id,
+        answer=answer,
     )
-    if request_id is None:
-        return None
+
+
+async def _starts_in_its_own_reply(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, settled: SettledWait
+) -> GitHubRequestResult:
+    """The answer when this turn's request is in the queue: the turn must not do its work."""
+    request_id = settled.handed_out
+    assert request_id is not None
+    # A direct message's card changes when the work starts. Nothing else changes a thread's.
+    if settled.now and not origin.thread_id.startswith(DM_SCOPE_PREFIX):
+
+        async def continuing_card() -> RequestCard:
+            async with runtime.session_factory() as session:
+                request = await get_request(
+                    session, tenant_id=origin.tenant_id, request_id=request_id
+                )
+                assert request is not None
+                by_admin = await added_by_admin(session, request)
+            return RequestCard(continuation_card_text(request, added_by_admin=by_admin), None)
+
+        await _show_asker_card(runtime, auth, origin, continuing_card, on=request_id, new=False)
     return GitHubRequestResult(
         status="waiting",
         message="This request went through. The work starts in its own reply here.",
@@ -315,7 +341,7 @@ async def _request_as_main(
     grant_covers = grant is not None and grant.ceiling_access == "write"
     personal_case = grant_covers and not linked_login
     ready = False
-    finished: AccessRequest | None = None
+    settled = SettledWait()
     if connected is not None and grant_covers and linked_login and runtime.fernet is not None:
         try:
             state = await effective_repo_state(
@@ -338,36 +364,14 @@ async def _request_as_main(
                     )
                     if fresh != (connected, grant, linked_login, mode):
                         return None
-                    queued = await _queued_for_a_later_turn(
-                        session, origin=origin, agent_id=agent_id, repo_name=repo_name
-                    )
-                    if queued is not None:
-                        return queued
-                    # This turn does the work now: of a wait saved while personal access was on,
-                    # or of one it asked for itself. An earlier turn's admin wait is other work.
-                    answered = next(
-                        (
-                            old
-                            for old in await list_asker_requests(
-                                session, tenant_id=origin.tenant_id, account_id=origin.account_id
-                            )
-                            if (is_person_wait(old) or old.turn_origin_id == origin.id)
-                            and (old.platform, old.thread_id, old.agent_id)
-                            == (origin.platform, origin.thread_id, agent_id)
-                            and repo_name.casefold() in {name.casefold() for name in old.repo_names}
-                        ),
-                        None,
-                    )
-                    if answered is not None and await retire_open_request(
+                    settled = await _settle_wait(
                         session,
-                        tenant_id=origin.tenant_id,
-                        platform=origin.platform,
-                        thread_id=origin.thread_id,
-                        requester_account_id=origin.account_id,
+                        origin=origin,
                         agent_id=agent_id,
-                        only=answered.id,
-                    ):
-                        finished = answered
+                        repo_name=repo_name,
+                        remaining_work=remaining_work,
+                        answer="ready",
+                    )
                 ready = True
         except (ValueError, httpx.HTTPError):
             if asker_is_admin:
@@ -376,8 +380,10 @@ async def _request_as_main(
                 )
         # The answer for an unusable connected repo must not reveal whether it exists.
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
+    if settled.handed_out is not None:
+        return await _starts_in_its_own_reply(runtime, auth, origin, settled)
     if ready:
-        if finished is not None:
+        if settled.ended is not None:
 
             def finished_card() -> RequestCard:
                 return RequestCard(
@@ -385,10 +391,14 @@ async def _request_as_main(
                     None,
                 )
 
-            await _show_asker_card(runtime, auth, origin, finished_card, on=finished.id, new=False)
+            await _show_asker_card(
+                runtime, auth, origin, finished_card, on=settled.ended.id, new=False
+            )
         return GitHubRequestResult(
             status="ready", message="GitHub access is ready. Continue the request."
         )
+    request: AccessRequest | None = None
+    earlier: list[AccessRequest] = []
     try:
         async with runtime.session_factory.begin() as session:
             await acquire_github_locks(
@@ -399,29 +409,33 @@ async def _request_as_main(
             )
             if fresh != (connected, grant, linked_login, mode):
                 return None
-            queued = await _queued_for_a_later_turn(
-                session, origin=origin, agent_id=agent_id, repo_name=repo_name
-            )
-            if queued is not None:
-                return queued
-            earlier = await _earlier_requests(session, origin)
-            request = await request_access(
+            settled = await _settle_wait(
                 session,
-                tenant_id=origin.tenant_id,
-                requester_account_id=origin.account_id,
-                requester_platform_user_id=auth.platform_user_id,
-                platform=origin.platform,
-                parent_channel_id=origin.parent_channel_id,
-                thread_id=origin.thread_id,
+                origin=origin,
                 agent_id=agent_id,
-                ma_agent_id=origin.responder_ma_agent_id,
-                agent_name=origin.responder_name,
                 repo_name=repo_name,
-                requested_work=remaining_work,
-                required_ability="write",
-                is_admin=asker_is_admin,
-                turn_origin_id=origin.id,
+                remaining_work=remaining_work,
+                answer=None,
             )
+            if settled.handed_out is None:
+                earlier = await _earlier_requests(session, origin)
+                request = await request_access(
+                    session,
+                    tenant_id=origin.tenant_id,
+                    requester_account_id=origin.account_id,
+                    requester_platform_user_id=auth.platform_user_id,
+                    platform=origin.platform,
+                    parent_channel_id=origin.parent_channel_id,
+                    thread_id=origin.thread_id,
+                    agent_id=agent_id,
+                    ma_agent_id=origin.responder_ma_agent_id,
+                    agent_name=origin.responder_name,
+                    repo_name=repo_name,
+                    requested_work=remaining_work,
+                    required_ability="write",
+                    is_admin=asker_is_admin,
+                    turn_origin_id=origin.id,
+                )
     except DBAPIError as error:
         if sqlstate(error) in ("40001", "40P01"):
             return None
@@ -435,6 +449,8 @@ async def _request_as_main(
                 else str(error),
             )
         raise ToolError(str(error)) from error
+    if request is None:
+        return await _starts_in_its_own_reply(runtime, auth, origin, settled)
     if origin.platform in ("discord", "slack"):
         for old in earlier:
             if old.id != request.id and (old.thread_id, old.agent_id) == (
@@ -776,7 +792,7 @@ async def _request_as_person(
     )
     assert origin.platform in ("discord", "slack") and auth.platform_user_id is not None
     request: AccessRequest | None = None
-    ended = False
+    settled = SettledWait()
     earlier: list[AccessRequest] = []
     try:
         async with runtime.session_factory.begin() as session:
@@ -794,22 +810,16 @@ async def _request_as_person(
             )
             if current_facts != facts:
                 return None
-            queued = await _queued_for_a_later_turn(
-                session, origin=origin, agent_id=agent_id, repo_name=repo_name
+            settled = await _settle_wait(
+                session,
+                origin=origin,
+                agent_id=agent_id,
+                repo_name=repo_name,
+                remaining_work=remaining_work,
+                answer=outcome if outcome in ("ready", "limit", "refused") else None,
             )
-            if queued is not None:
-                return queued
-            earlier = await _earlier_requests(session, origin)
-            if outcome in ("ready", "limit", "refused"):
-                ended = await retire_open_request(
-                    session,
-                    tenant_id=origin.tenant_id,
-                    platform=origin.platform,
-                    thread_id=origin.thread_id,
-                    requester_account_id=origin.account_id,
-                    agent_id=agent_id,
-                )
-            else:
+            if settled.handed_out is None and outcome not in ("ready", "limit", "refused"):
+                earlier = await _earlier_requests(session, origin)
                 request = await request_access(
                     session,
                     tenant_id=origin.tenant_id,
@@ -841,16 +851,10 @@ async def _request_as_person(
                 else str(error),
             )
         raise ToolError(str(error)) from error
+    if settled.handed_out is not None:
+        return await _starts_in_its_own_reply(runtime, auth, origin, settled)
     if outcome in ("ready", "limit", "refused"):
-        retired = next(
-            (
-                old
-                for old in earlier
-                # A wait that ended another way meanwhile keeps what its card says.
-                if ended and (old.thread_id, old.agent_id) == (origin.thread_id, agent_id)
-            ),
-            None,
-        )
+        retired = settled.ended
         same_repo = retired is not None and repo_name.casefold() in {
             name.casefold() for name in retired.repo_names
         }
