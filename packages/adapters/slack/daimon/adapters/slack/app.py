@@ -292,6 +292,7 @@ from daimon.core.continuity.messages import (
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.credential_requests import SLACK_ACTION_ID as SLACK_CREDENTIAL_ACTION_ID
+from daimon.core.db_transient import suppress_database_failure
 from daimon.core.defaults.provisioning import teardown_slack_install
 from daimon.core.dm_access import CHAT_OVER, private_chat_over
 from daimon.core.errors import DaimonError, UserFacingError
@@ -327,9 +328,7 @@ from daimon.core.stores.slack_turn_contexts import (
 from daimon.core.stores.tenants import get_tenant, get_tenant_liveness, get_turn_cap
 from daimon.core.stores.thread_agent_bindings import get_binding as get_setup_binding
 from daimon.core.stores.thread_sessions import (
-    clear_active_turn,
     get_live_thread_session,
-    mark_turn_active,
     update_watermark,
 )
 from daimon.core.stores.turn_card_intents import (
@@ -346,7 +345,7 @@ from daimon.core.turn.admission import (
     admit,
     backend_facts,
 )
-from daimon.core.turn.bookkeeping import release_turn_markers
+from daimon.core.turn.bookkeeping import TurnMarker, release_turn_marker, write_turn_marker
 from daimon.core.turn.errors import (
     SessionAgentMismatch,
     SessionBusyError,
@@ -2989,13 +2988,9 @@ class SlackApp:
                 self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
             raise
 
-        # Mapping-row ids the turn marker has been written against, tracked
-        # from here rather than built inline in the finally below: unlike
-        # Discord (whose try opens after bind_session, so `prepared` is bound
-        # on every path that reaches its finally), this outer try opens BEFORE
-        # bind_session, so neither `prepared` nor `outcome` is guaranteed bound
-        # at the finally. The accumulator is bound on every path instead.
-        _marker_mapping_ids: set[uuid.UUID] = set()
+        # Created once the session is bound, and bound here because the `finally`
+        # below also runs when the bind itself fails.
+        marker: TurnMarker | None = None
 
         # The outer try exists because post_initial() runs before bind_session:
         # a raise from the bind, the history replay, the image download, or the
@@ -3003,13 +2998,10 @@ class SlackApp:
         # its Cancel registry entry and a turn marker. Its except turns the card
         # into the failure's notice, as Discord does, and re-raises; the caller
         # logs it and posts the notice only if the card could not be edited. The
-        # finally is registry and marker hygiene. The marker clear
-        # runs on any exception, not just the happy path, and covers BOTH
-        # prepared.mapping_id and outcome.mapping_id because recovery moves
-        # the turn to a new mapping row and leaves the marker on the old
-        # one -- sufficient because
-        # _recovery_lifecycle adopts the pre-recovery card, so the marker left
-        # on the old mapping row still addresses the card being rendered into.
+        # finally is registry, card-intent and marker hygiene. The marker is
+        # released on any exception, not just the happy path, on every record it
+        # was written on: a dead-session recovery moves it to the replacement
+        # record and notes that record on it.
         # A ceiling breach is not a special case here either:
         # run_prepared_turn already marked the active mapping dead and returns
         # a normal RunOutcome, so it takes this same path. _deregister_cancel
@@ -3017,9 +3009,8 @@ class SlackApp:
         # finally is harmless; the observable effect is that a Cancel click on
         # a card left behind by a bind-phase failure now gets the honest
         # "already finished" ephemeral instead of silently setting a dead
-        # Event. A marker-clear failure must not mask the turn's own outcome,
-        # which is why each clear below is individually suppressed on
-        # SQLAlchemyError -- a missed clear is recovered by the next boot sweep.
+        # Event. A failed release must not mask the turn's own outcome, so a
+        # database failure there is dropped: the next boot sweep recovers it.
         intent_terminal = False
         try:
             # Over the cap the turn waits here, behind its ordinary card: the
@@ -3190,17 +3181,15 @@ class SlackApp:
             # addressed by (channel, ts), so a boot sweep cannot repair a wedged
             # card without the channel to address the update call.
             if prepared.mapping_id is not None and lifecycle.status_ts is not None:
-                async with self.runtime.sessionmaker() as _at_session:
-                    await mark_turn_active(
-                        _at_session,
-                        id=prepared.mapping_id,
-                        active_turn_message_id=lifecycle.status_ts,
-                        active_turn_channel_id=channel,
-                        now=datetime.now(UTC),
-                        deadline=turn_deadline_at,
-                    )
-                    await _at_session.commit()
-                _marker_mapping_ids.add(prepared.mapping_id)
+                marker = TurnMarker(lifecycle.status_ts)
+                await write_turn_marker(
+                    self.runtime.sessionmaker,
+                    marker,
+                    prepared.mapping_id,
+                    channel_id=channel,
+                    now=datetime.now(UTC),
+                    deadline=turn_deadline_at,
+                )
 
             log.info(
                 "slack.session.ready",
@@ -3480,6 +3469,8 @@ class SlackApp:
                         ),
                         render_interval_s=2.0,
                         deadline=turn_deadline_at,
+                        # A dead-session recovery moves this turn's marker to the replacement.
+                        marker=marker,
                         confirm_write=self._confirmations.hook(
                             web_client,
                             team_id=team_id,
@@ -3511,9 +3502,6 @@ class SlackApp:
                     async with self.runtime.sessionmaker() as s:
                         await delete_slack_turn_context(s, id=turn_context.id)
                         await s.commit()
-
-            if outcome.mapping_id is not None:
-                _marker_mapping_ids.add(outcome.mapping_id)
 
             mapping_id = outcome.mapping_id
             final_lifecycle = lifecycle_holder[0]
@@ -3556,13 +3544,15 @@ class SlackApp:
             # running -- which is the OUTGOING agent's. Dispatching first
             # therefore ran the handoff's first turn inside the source agent's
             # workspace while the card credited the destination. The `finally`
-            # below still clears every id; `clear_active_turn` is idempotent,
-            # and a clear failure there is recovered by the next boot sweep.
-            for _marker_id in _marker_mapping_ids:
-                with contextlib.suppress(SQLAlchemyError):
-                    async with self.runtime.sessionmaker() as _clear_session:
-                        await clear_active_turn(_clear_session, id=_marker_id)
-                        await _clear_session.commit()
+            # below releases it again, which changes nothing once it is gone,
+            # and a failure there is recovered by the next boot sweep.
+            with suppress_database_failure():
+                await release_turn_marker(
+                    self.runtime.sessionmaker,
+                    self.runtime.turn_deps.running_turns,
+                    marker,
+                    turn_finished=lifecycle_holder[0].turn_finished,
+                )
 
             # Flush any task-continuation queued for this thread (e.g. by a
             # handoff tool call earlier in THIS turn). The common case is an
@@ -3601,36 +3591,35 @@ class SlackApp:
                     failure.shown = intent_terminal = True
             raise
         finally:
-            # Bookkeeping only -- see the comment above the try. Deregister
-            # first (idempotent pop), then clear the marker on every mapping
-            # row it could be stranded on, each id suppressed independently
-            # so one failed clear cannot skip the other row.
-            if lifecycle.status_ts is not None:
-                self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
-            # A card whose notice was shown is as final as one with an answer.
-            intent_terminal = intent_terminal or lifecycle_holder[0].told
-            if intent_terminal and lifecycle_holder[0].status_ts is not None:
-                try:
-                    async with self.runtime.sessionmaker() as intent_session:
-                        await retire_turn_card_intent(
-                            intent_session,
-                            id=card_intent.id,
-                            expected_message_id=lifecycle_holder[0].status_ts,
+            # Bookkeeping only -- see the comment above the try.
+            try:
+                if lifecycle.status_ts is not None:
+                    self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
+                # A card whose notice was shown is as final as one with an answer.
+                intent_terminal = intent_terminal or lifecycle_holder[0].told
+                if intent_terminal and lifecycle_holder[0].status_ts is not None:
+                    try:
+                        async with self.runtime.sessionmaker() as intent_session:
+                            await retire_turn_card_intent(
+                                intent_session,
+                                id=card_intent.id,
+                                expected_message_id=lifecycle_holder[0].status_ts,
+                            )
+                            await intent_session.commit()
+                    except SQLAlchemyError:
+                        log.exception(
+                            "slack.turn_card_intent.retire_failed",
+                            intent_id=str(card_intent.id),
                         )
-                        await intent_session.commit()
-                except SQLAlchemyError:
-                    log.exception(
-                        "slack.turn_card_intent.retire_failed",
-                        intent_id=str(card_intent.id),
-                    )
-            # A turn the shutdown drain cancelled keeps its marker: the next
-            # process reads the card and the provider's result through it.
-            for _marker_id in _marker_mapping_ids:
-                with contextlib.suppress(SQLAlchemyError):
-                    await release_turn_markers(
+            finally:
+                # A turn the ending process cut short keeps its marker: the next
+                # process reads the card and the provider's result through it.
+                with suppress_database_failure():
+                    await release_turn_marker(
                         self.runtime.sessionmaker,
                         self.runtime.turn_deps.running_turns,
-                        {_marker_id: None},
+                        marker,
+                        turn_finished=lifecycle_holder[0].turn_finished,
                     )
 
     def _reply_people_cap(self, admission: Admission, attended: bool = True) -> int | None:
@@ -3923,18 +3912,6 @@ class SlackApp:
                     follow_lifecycle.status_ts, team_id=team_id, channel=channel
                 )
             raise
-        if follow_prepared.mapping_id is not None and follow_lifecycle.status_ts is not None:
-            async with self.runtime.sessionmaker() as _at_session:
-                await mark_turn_active(
-                    _at_session,
-                    id=follow_prepared.mapping_id,
-                    active_turn_message_id=follow_lifecycle.status_ts,
-                    active_turn_channel_id=channel,
-                    now=datetime.now(UTC),
-                    deadline=follow_deadline,
-                )
-                await _at_session.commit()
-
         handoff_notice = (
             build_handoff_notice(
                 from_name=from_name,
@@ -4027,7 +4004,19 @@ class SlackApp:
                 )
             return new_lifecycle
 
+        marker: TurnMarker | None = None
         try:
+            if follow_prepared.mapping_id is not None and follow_lifecycle.status_ts is not None:
+                marker = TurnMarker(follow_lifecycle.status_ts)
+                await write_turn_marker(
+                    self.runtime.sessionmaker,
+                    marker,
+                    follow_prepared.mapping_id,
+                    channel_id=channel,
+                    now=datetime.now(UTC),
+                    deadline=follow_deadline,
+                )
+
             async with (
                 turn_origin(
                     self.runtime.sessionmaker,
@@ -4093,6 +4082,8 @@ class SlackApp:
                     recovery_lifecycle=_follow_up_recovery_lifecycle,
                     render_interval_s=2.0,
                     deadline=follow_deadline,
+                    # A dead-session recovery moves this turn's marker to the replacement.
+                    marker=marker,
                     confirm_write=self._confirmations.hook(
                         web_client,
                         team_id=team_id,
@@ -4126,28 +4117,32 @@ class SlackApp:
             raise
         finally:
             final_lifecycle = lifecycle_holder[0]
-            if final_lifecycle.status_ts is not None:
-                self._deregister_cancel(final_lifecycle.status_ts, team_id=team_id, channel=channel)
-            if final_lifecycle.told and final_lifecycle.status_ts is not None:
-                try:
-                    async with self.runtime.sessionmaker() as intent_session:
-                        await retire_turn_card_intent(
-                            intent_session,
-                            id=card_intent.id,
-                            expected_message_id=final_lifecycle.status_ts,
-                        )
-                        await intent_session.commit()
-                except SQLAlchemyError:
-                    log.exception(
-                        "slack.turn_card_intent.retire_failed",
-                        intent_id=str(card_intent.id),
+            try:
+                if final_lifecycle.status_ts is not None:
+                    self._deregister_cancel(
+                        final_lifecycle.status_ts, team_id=team_id, channel=channel
                     )
-            if follow_prepared.mapping_id is not None:
-                with contextlib.suppress(SQLAlchemyError):
-                    await release_turn_markers(
+                if final_lifecycle.told and final_lifecycle.status_ts is not None:
+                    try:
+                        async with self.runtime.sessionmaker() as intent_session:
+                            await retire_turn_card_intent(
+                                intent_session,
+                                id=card_intent.id,
+                                expected_message_id=final_lifecycle.status_ts,
+                            )
+                            await intent_session.commit()
+                    except SQLAlchemyError:
+                        log.exception(
+                            "slack.turn_card_intent.retire_failed",
+                            intent_id=str(card_intent.id),
+                        )
+            finally:
+                with suppress_database_failure():
+                    await release_turn_marker(
                         self.runtime.sessionmaker,
                         self.runtime.turn_deps.running_turns,
-                        {follow_prepared.mapping_id: None},
+                        marker,
+                        turn_finished=lifecycle_holder[0].turn_finished,
                     )
 
     async def _dispatch_continuations(
@@ -4315,6 +4310,7 @@ class SlackApp:
         elapse), then closes the WebSocket client. Cancels what still runs
         and waits for it to unwind, all within the deployment's 90s stop grace.
         """
+        self.runtime.turn_deps.running_turns.begin_shutdown()
         self.draining = True
         self.runtime.dm_bursts.stop()
         log.info(

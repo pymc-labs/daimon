@@ -888,19 +888,31 @@ async def test_the_turn_marker_is_cleared_before_continuations_are_dispatched(
 
     observed: dict[str, Any] = {}
 
-    async def _recording_dispatch(*_args: Any, **kwargs: Any) -> None:
+    async def _marker() -> str | None:
         async with db_session_factory() as s:
-            at_dispatch = await get_thread_session_by_id(s, id=row.id)
-        observed["marker_at_dispatch"] = (
-            None if at_dispatch is None else at_dispatch.active_turn_message_id
-        )
+            stored = await get_thread_session_by_id(s, id=row.id)
+        assert stored is not None
+        return stored.active_turn_message_id
+
+    async def _recording_dispatch(*_args: Any, **kwargs: Any) -> None:
+        observed["marker_at_dispatch"] = await _marker()
         observed["active_turn"] = kwargs["active_turn"]
 
-    async def _recording_mark_turn_active(*args: Any, **kwargs: Any) -> None:
+    answer = _run_turn_revealing_answer(
+        RunOutcome(
+            state=TurnState(),
+            ma_session_id=prepared.ma_session_id,
+            mapping_id=row.id,
+            recovered=False,
+            continuity=prepared.continuity,
+        )
+    )
+
+    async def _recording_turn(*args: Any, **kwargs: Any) -> RunOutcome:
         # Non-vacuity: a marker that was never written would make the
         # "cleared before dispatch" assertion below pass for free.
-        observed["marked"] = kwargs["id"]
-        await mark_turn_active(*args, **kwargs)
+        observed["marker_in_turn"] = await _marker()
+        return await answer(*args, **kwargs)
 
     with (
         patch(
@@ -922,28 +934,16 @@ async def test_the_turn_marker_is_cleared_before_continuations_are_dispatched(
             "daimon.adapters.slack.app.dispatch_pending_continuations",
             new=_recording_dispatch,
         ),
-        patch(
-            "daimon.adapters.slack.app.mark_turn_active",
-            new=_recording_mark_turn_active,
-        ),
     ):
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
         mock_bind_session.return_value = prepared
-        mock_run_prepared_turn.side_effect = _run_turn_revealing_answer(
-            RunOutcome(
-                state=TurnState(),
-                ma_session_id=prepared.ma_session_id,
-                mapping_id=row.id,
-                recovered=False,
-                continuity=prepared.continuity,
-            )
-        )
+        mock_run_prepared_turn.side_effect = _recording_turn
 
         await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
 
-    assert observed.get("marked") == row.id, "the turn must have marked this row active"
+    assert observed.get("marker_in_turn"), "the turn must have marked this row active"
     assert "marker_at_dispatch" in observed, "the dispatcher must have been reached"
     assert observed["marker_at_dispatch"] is None, (
         "this turn's active-turn marker must be cleared BEFORE the dispatcher runs"

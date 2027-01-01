@@ -47,6 +47,39 @@ async def test_concurrent_turns_are_counted_separately_and_finished_ones_are_not
     assert running.count() == 0
 
 
+async def test_closing_cancels_running_turns_as_the_ending_process_and_leaves_unwinding_ones() -> (
+    None
+):
+    running = RunningTurns()
+    entered, unwinding, go_on = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    ended: list[tuple[str, bool]] = []
+
+    async def turn(name: str) -> None:
+        with running.track():
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                if name == "unwinding":
+                    unwinding.set()
+                    await go_on.wait()
+                ended.append((name, running.is_drain_cancel()))
+
+    first = asyncio.create_task(turn("unwinding"))
+    await entered.wait()
+    first.cancel()
+    await unwinding.wait()
+    entered.clear()
+    second = asyncio.create_task(turn("running"))
+    await entered.wait()
+
+    await running.close()
+    assert ended == [("running", True)]
+    assert not first.done() and first.cancelling() == 1
+    go_on.set()
+    await asyncio.wait({first, second})
+
+
 async def test_a_loop_callback_outside_any_task_is_not_counted() -> None:
     running = RunningTurns()
     counts: list[int] = []

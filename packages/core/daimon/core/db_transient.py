@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import re
 import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
 from ipaddress import ip_address
 from typing import Final, cast
 
@@ -148,6 +150,16 @@ def is_database_io_failure(error: BaseException) -> bool:
         elif sqlstate(item) is None:
             return False
     return True
+
+
+@contextmanager
+def suppress_database_failure() -> Iterator[None]:
+    """Drop a database failure of a step whose sole I/O is database I/O."""
+    try:
+        yield
+    except Exception as error:
+        if not is_database_io_failure(error):
+            raise
 
 
 def database_failure_fields(error: BaseException) -> dict[str, object]:

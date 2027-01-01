@@ -330,6 +330,7 @@ async def build_runtime(
                 )
         finally:
             await finish_cleanup(
+                turn_deps.running_turns.close,
                 turn_deps.context_providers.aclose,
                 turn_deps.provider_clients.aclose,
                 drain_outcomes,

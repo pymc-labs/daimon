@@ -58,7 +58,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared
 from daimon.core.stores.thread_models import set_thread_model
-from daimon.core.stores.thread_sessions import get_live_thread_session
+from daimon.core.stores.thread_sessions import get_live_thread_session, list_orphaned_turns
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.admission import admit
 from daimon.core.turn.approvals import admitted_page_publish
@@ -75,7 +75,7 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ProviderError
 from mux.profiles import backend_selection
-from mux.testing.drivers.anthropic.ma import MARouter, json_body, sse_response
+from mux.testing.drivers.anthropic.ma import MARouter, json_body, not_found_response, sse_response
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_model_usage, ma_session
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -741,7 +741,7 @@ async def test_stop_saves_the_reply_as_stopped(
         await kw["lifecycle"].on_render(TurnState(content=[TextBlock(kind="text", text="Half")]))
         started.set()
         await kw["cancel"].wait()
-        return SimpleNamespace(state=TurnState())
+        return SimpleNamespace(state=TurnState(), mapping_id=None)
 
     with one_session(), patch("daimon.adapters.web.turns.run_prepared_turn", run_until_stopped):
         thread, message = await new_thread(db_session_factory, ws)
@@ -985,7 +985,9 @@ async def test_a_turn_that_ends_in_an_error_is_recorded_as_failed(
 
     async def errors(*_args: object, **_kw: Any) -> SimpleNamespace:
         return SimpleNamespace(
-            state=TurnState(error=TurnError(kind="upstream", message="boom")), ma_session_id="s"
+            state=TurnState(error=TurnError(kind="upstream", message="boom")),
+            ma_session_id="s",
+            mapping_id=None,
         )
 
     with one_session(), patch("daimon.adapters.web.turns.run_prepared_turn", errors):
@@ -995,6 +997,49 @@ async def test_a_turn_that_ends_in_an_error_is_recorded_as_failed(
     assert await _reasons(db_session_factory, ws.tenant_id) == [TerminationReason.UPSTREAM], (
         "the turn is recorded as an upstream failure, not a quiet success"
     )
+
+
+async def test_a_chat_that_moved_to_a_new_session_is_free_once_it_has_answered(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """The first session is gone when the question reaches it: the turn answers on another."""
+    ws = await funded_workspace(db_session_factory)
+    hits: list[str] = []
+    router = MARouter()
+    router.add(
+        "GET", r"/v1/sessions/sess_web_1/events/stream", lambda _r, _m: not_found_response("gone")
+    )
+    build_turn_router(str(ws.tenant_id), stream_hits=hits, router=router)
+    created: list[str] = []
+
+    def create(request: httpx.Request, _: Any) -> httpx.Response:
+        created.append(f"sess_web_{len(created) + 1}")
+        body = json_body(request)
+        session = ma_session(
+            id=created[-1], agent_id=AGENT_ID, environment_id=ENV_ID, metadata=body["metadata"]
+        )
+        return httpx.Response(200, json=session.model_dump(mode="json"))
+
+    router.add("POST", "/v1/sessions", create)
+    turns = build_turns(db_session_factory, router, tmp_path)
+    assert turns.deps.settings is not None
+    turns.deps.settings.anthropic.api_key = SecretStr("test")
+
+    thread, events = await _run(turns, db_session_factory, ws)
+
+    assert events[-1]["message"]["content"] == AGENT_TEXT
+    assert (created, hits) == (["sess_web_1", "sess_web_2"], ["sess_web_2"])
+    async with db_session_factory() as session:
+        live = await get_live_thread_session(
+            session,
+            tenant_id=ws.tenant_id,
+            platform="web",
+            thread_id=thread_key(thread.id),
+            account_id=ws.person.account_id,
+        )
+        marked = await list_orphaned_turns(session, platform="web")
+    assert live is not None and live.ma_session_id == "sess_web_2"
+    assert [(row.ma_session_id, row.active_turn_message_id) for row in marked] == []
 
 
 @pytest.mark.parametrize("answering", [False, True], ids=["before the reply", "during it"])
@@ -1025,7 +1070,9 @@ async def test_a_turn_the_ai_service_refuses_says_why(
     ws = await funded_workspace(db_session_factory)
     turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     ended = SimpleNamespace(
-        state=TurnState(error=TurnError(kind="upstream", cause=error)), ma_session_id="s"
+        state=TurnState(error=TurnError(kind="upstream", cause=error)),
+        ma_session_id="s",
+        mapping_id=None,
     )
     failing = (
         patch("daimon.adapters.web.turns.run_prepared_turn", AsyncMock(return_value=ended))

@@ -271,7 +271,6 @@ from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
     lock_orphaned_turn,
     mark_dead,
-    mark_turn_active,
     record_model_marks,
     update_watermark,
 )
@@ -301,7 +300,12 @@ from daimon.core.turn.admission import (
     is_direct_mention_admission,
 )
 from daimon.core.turn.approvals import RoomWriteHost
-from daimon.core.turn.bookkeeping import orphan_scope, release_turn_markers
+from daimon.core.turn.bookkeeping import (
+    TurnMarker,
+    orphan_scope,
+    release_turn_marker,
+    write_turn_marker,
+)
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.driver import cancel_and_drain
 from daimon.core.turn.errors import (
@@ -1448,6 +1452,7 @@ class DaimonBot(commands.Bot):
         closes the client. A cancelled turn's provider session is left for
         recovery, not abandoned: see `docs/architecture.md`.
         """
+        self.runtime.turn_deps.running_turns.begin_shutdown()
         self.draining = True
         self._named_hold_stop.set()
         self._stop_write_card_refreshes()
@@ -2247,8 +2252,25 @@ class DaimonBot(commands.Bot):
                     # snapshot after its heartbeat grace instead of losing it.
                     self._orphan_retry_rows.append(row)
                     return
-                if locked.active_turn_message_id is None:
+                marked_message_id = locked.active_turn_message_id
+                if marked_message_id is None:
                     return
+
+                async def release(*, interrupt: bool) -> None:
+                    """Clear the marker if it is still this turn's, and stop its session."""
+                    cleared = await clear_active_turn_if_message_id(
+                        session, id=locked.id, expected_message_id=marked_message_id
+                    )
+                    if cleared and interrupt:
+                        interrupted = await interrupt_orphaned_session(
+                            self.runtime.anthropic,
+                            session_id=locked.ma_session_id,
+                            scope=orphan_scope(locked, platform="discord"),
+                        )
+                        if not interrupted:
+                            await mark_dead(session, id=locked.id)
+                    await session.commit()
+
                 delivered = False
                 orphan_turn_id = next(
                     (
@@ -2264,9 +2286,7 @@ class DaimonBot(commands.Bot):
                             int(locked.thread_id)
                         ) or await self.fetch_channel(int(locked.thread_id))
                         if isinstance(channel, discord.abc.Messageable):
-                            message = await channel.fetch_message(
-                                int(locked.active_turn_message_id)
-                            )
+                            message = await channel.fetch_message(int(marked_message_id))
                             decision = await decide_orphan_card(
                                 session,
                                 locked,
@@ -2278,12 +2298,10 @@ class DaimonBot(commands.Bot):
                             if decision.action == "leave":
                                 # Delivery can precede marker cleanup. Preserve
                                 # the final answer, attachments and feedback UI.
-                                await clear_active_turn_if_message_id(
-                                    session,
-                                    id=locked.id,
-                                    expected_message_id=locked.active_turn_message_id,
-                                )
-                                await session.commit()
+                                # Behind a failure notice, as at the time limit,
+                                # the session may still run: it is stopped.
+                                turn = await read_orphan_turn(self.runtime.anthropic, locked)
+                                await release(interrupt=turn.known and not turn.finished)
                                 return
                             result = decision.text
                             transport = DiscordPostTransport(
@@ -2379,18 +2397,7 @@ class DaimonBot(commands.Bot):
                     ):
                         self._orphan_retry_rows.append(row)
                         return
-                cleared = await clear_active_turn_if_message_id(
-                    session, id=locked.id, expected_message_id=locked.active_turn_message_id
-                )
-                if cleared and not delivered:
-                    interrupted = await interrupt_orphaned_session(
-                        self.runtime.anthropic,
-                        session_id=locked.ma_session_id,
-                        scope=orphan_scope(locked, platform="discord"),
-                    )
-                    if not interrupted:
-                        await mark_dead(session, id=locked.id)
-                await session.commit()
+                await release(interrupt=not delivered)
 
         # Four rows progress independently; a slow provider or unreachable
         # thread cannot hold every restart notice behind it.
@@ -5844,20 +5851,6 @@ class DaimonBot(commands.Bot):
 
         work_left_out = not handoff_work_may_cross(row, destination=prepared.space_binding)
 
-        marked_message_id: str | None = None
-        if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
-            marked_message_id = lifecycle.final_message_id
-            async with self.runtime.sessionmaker() as session:
-                await mark_turn_active(
-                    session,
-                    id=prepared.mapping_id,
-                    active_turn_message_id=lifecycle.final_message_id,
-                    now=datetime.now(UTC),
-                    owner_key=self.runtime.owner_key,
-                    deadline=turn_deadline_at,
-                )
-                await session.commit()
-
         transfer_kind = prepared.continuity.transfer_kind
         workspace: Literal["transferred", "transcript_only", "history_only"] = (
             "transferred"
@@ -5963,9 +5956,21 @@ class DaimonBot(commands.Bot):
             return new_lifecycle
 
         outcome: RunOutcome | None = None
+        marker: TurnMarker | None = None
         archive_after = False
         watch.phase = "running"
         try:
+            if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
+                marker = TurnMarker(lifecycle.final_message_id)
+                await write_turn_marker(
+                    self.runtime.sessionmaker,
+                    marker,
+                    prepared.mapping_id,
+                    now=datetime.now(UTC),
+                    owner_key=self.runtime.owner_key,
+                    deadline=turn_deadline_at,
+                )
+
             async with contextlib.AsyncExitStack() as running_origin:
                 if prepared_origin is None:
                     origin = await running_origin.enter_async_context(origin_context)
@@ -6018,7 +6023,7 @@ class DaimonBot(commands.Bot):
                         admission=admission,
                         client=self,
                     ),
-                    active_turn_message_id=marked_message_id,
+                    marker=marker,
                     before_send=(
                         watch_binding
                         if row.reason in ("watch_fired", "watch_report", "job_finished")
@@ -6039,18 +6044,21 @@ class DaimonBot(commands.Bot):
                 surface.discard_card_for_retry = None
                 archive_after = await self._archive_requested(origin.id)
         finally:
-            await self._interrupt_stopped_turn(
-                thread.id,
-                tenant_id,
-                prepared,
-                prepared.ma_session_id,
-                outcome.ma_session_id if outcome is not None else None,
-            )
-            await release_turn_markers(
-                self.runtime.sessionmaker,
-                self.runtime.turn_deps.running_turns,
-                {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i},
-            )
+            try:
+                await self._interrupt_stopped_turn(
+                    thread.id,
+                    tenant_id,
+                    prepared,
+                    prepared.ma_session_id,
+                    outcome.ma_session_id if outcome is not None else None,
+                )
+            finally:
+                await release_turn_marker(
+                    self.runtime.sessionmaker,
+                    self.runtime.turn_deps.running_turns,
+                    marker,
+                    turn_finished=lifecycle_holder[0].turn_finished,
+                )
             if outcome is not None and not lifecycle_holder[0].card_discard_failed:
                 await retire_terminal_turn_card(
                     self.runtime.sessionmaker,
@@ -7405,335 +7413,346 @@ class DaimonBot(commands.Bot):
             else prepared.continuity.session_state()
         )
 
-        # Flag the turn as in flight. The render loop lives in THIS process, so
-        # if the container is recreated mid-turn the embed freezes forever while
-        # MA completes and bills the answer server-side. Recording the embed's
-        # id is what lets the next boot find it and say so.
-        marked_message_id: str | None = None
-        if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
-            marked_message_id = lifecycle.final_message_id
-            async with self.runtime.sessionmaker() as _at_session:
-                await mark_turn_active(
-                    _at_session,
-                    id=prepared.mapping_id,
-                    active_turn_message_id=lifecycle.final_message_id,
+        outcome: RunOutcome | None = None
+        marker: TurnMarker | None = None
+        archive_after = False
+        try:
+            # Flag the turn as in flight. The render loop lives in THIS process, so
+            # if the container is recreated mid-turn the embed freezes forever while
+            # MA completes and bills the answer server-side. Recording the embed's
+            # id is what lets the next boot find it and say so.
+            if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
+                marker = TurnMarker(lifecycle.final_message_id)
+                await write_turn_marker(
+                    self.runtime.sessionmaker,
+                    marker,
+                    prepared.mapping_id,
                     now=datetime.now(UTC),
                     owner_key=self.runtime.owner_key,
                     deadline=turn_deadline_at,
                 )
-                await _at_session.commit()
 
-        # Names-only <keys> context: stored key names for THIS agent, named
-        # only while the mounted `.env` is still exactly today's agent_files
-        # rows (see `list_mounted_key_names`). One extra read per turn.
-        async with self.runtime.sessionmaker() as _keys_session:
-            _live_row_for_keys = await get_live_thread_session(
-                _keys_session,
-                tenant_id=tenant_id,
-                platform="discord",
-                thread_id=str(thread.id),
-                account_id=session_account_id,
-            )
-            key_names = await list_mounted_key_names(
-                _keys_session,
-                tenant_id=tenant_id,
-                agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-                env_sha256=answering_env_sha256(prepared, _live_row_for_keys),
-            )
-
-        # Split trigger-message attachments: API-consumable images → vision
-        # blocks; everything else (data files, unsupported/oversized images)
-        # → signed CDN URL surfaced to the agent (it has bash + network egress
-        # and curls the file itself). If it needs the file on a notebook
-        # workspace to publish, it uploads on demand via the
-        # create_attachment_upload_url MCP tool — the bot no longer uploads
-        # eagerly, so there is nothing to silently skip.
-        #
-        # attachments_override (drain path) replaces message.attachments
-        # wholesale with the merged attachments from all of the queued
-        # author's messages -- otherwise only the first queued message's
-        # attachments would ever reach the turn.
-        attachments = (
-            attachments_override if attachments_override is not None else message.attachments
-        )
-        target = thread or message.channel
-
-        # --- Build user message (XML history for thread mentions, raw for channel) ---
-        # Continuation turns (reused session with a watermark) use delta context
-        # (messages since the watermark). First turns use the full snapshot.
-        # History images are intentionally NOT inlined as vision blocks: MA
-        # persists and replays every image block across turns, so re-sending the
-        # thread's history images each turn compounds the per-request image count
-        # past the API's 20-image threshold, which drops its per-image dimension
-        # limit from 8000px to 2000px and 400s ordinary photos. History images
-        # already carry url= in their <attachment/> XML, so the agent can curl +
-        # read them on demand instead. (build_context_xml still reports the
-        # history image attachments; we just don't download them here.)
-        # The turn's own status card is already posted and would read as an empty
-        # message from the agent right before the query. Earlier turns' cards stay.
-        own_card_ids = tuple(i for i in (lifecycle.card_message_id,) if i is not None)
-
-        post_agent = PostAgentNames(self.runtime.sessionmaker, self.runtime.anthropic, tenant_id)
-
-        if isinstance(message.channel, discord.Thread):
-            if prepared.reused and prepared.watermark is not None:
-                user_message, _ = await build_delta_xml(
-                    thread,
-                    trigger=message,
-                    after_message_id=int(prepared.watermark),
-                    bot_user_id=self.user.id if self.user else None,
-                    bot_display_name=discord_settings.bot_display_name,
-                    is_admin=is_admin,
-                    unprompted=unprompted,
-                    key_names=key_names,
-                    excluded_message_ids=(
-                        *(
-                            _live_row_for_keys.delivered_answer_chunk_ids or ()
-                            if _live_row_for_keys is not None
-                            and _live_row_for_keys.id == prepared.mapping_id
-                            else ()
-                        ),
-                        *own_card_ids,
-                    ),
-                    query_text=content_override,
-                    query_message_ids=tuple(int(i) for i in admitted_message_ids),
-                    query_messages=query_messages,
-                    post_agent=post_agent,
+            # Names-only <keys> context: stored key names for THIS agent, named
+            # only while the mounted `.env` is still exactly today's agent_files
+            # rows (see `list_mounted_key_names`). One extra read per turn.
+            async with self.runtime.sessionmaker() as _keys_session:
+                _live_row_for_keys = await get_live_thread_session(
+                    _keys_session,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    thread_id=str(thread.id),
+                    account_id=session_account_id,
                 )
+                key_names = await list_mounted_key_names(
+                    _keys_session,
+                    tenant_id=tenant_id,
+                    agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+                    env_sha256=answering_env_sha256(prepared, _live_row_for_keys),
+                )
+
+            # Split trigger-message attachments: API-consumable images → vision
+            # blocks; everything else (data files, unsupported/oversized images)
+            # → signed CDN URL surfaced to the agent (it has bash + network egress
+            # and curls the file itself). If it needs the file on a notebook
+            # workspace to publish, it uploads on demand via the
+            # create_attachment_upload_url MCP tool — the bot no longer uploads
+            # eagerly, so there is nothing to silently skip.
+            #
+            # attachments_override (drain path) replaces message.attachments
+            # wholesale with the merged attachments from all of the queued
+            # author's messages -- otherwise only the first queued message's
+            # attachments would ever reach the turn.
+            attachments = (
+                attachments_override if attachments_override is not None else message.attachments
+            )
+            target = thread or message.channel
+
+            # --- Build user message (XML history for thread mentions, raw for channel) ---
+            # Continuation turns (reused session with a watermark) use delta context
+            # (messages since the watermark). First turns use the full snapshot.
+            # History images are intentionally NOT inlined as vision blocks: MA
+            # persists and replays every image block across turns, so re-sending the
+            # thread's history images each turn compounds the per-request image count
+            # past the API's 20-image threshold, which drops its per-image dimension
+            # limit from 8000px to 2000px and 400s ordinary photos. History images
+            # already carry url= in their <attachment/> XML, so the agent can curl +
+            # read them on demand instead. (build_context_xml still reports the
+            # history image attachments; we just don't download them here.)
+            # The turn's own status card is already posted and would read as an empty
+            # message from the agent right before the query. Earlier turns' cards stay.
+            own_card_ids = tuple(i for i in (lifecycle.card_message_id,) if i is not None)
+
+            post_agent = PostAgentNames(
+                self.runtime.sessionmaker, self.runtime.anthropic, tenant_id
+            )
+
+            if isinstance(message.channel, discord.Thread):
+                if prepared.reused and prepared.watermark is not None:
+                    user_message, _ = await build_delta_xml(
+                        thread,
+                        trigger=message,
+                        after_message_id=int(prepared.watermark),
+                        bot_user_id=self.user.id if self.user else None,
+                        bot_display_name=discord_settings.bot_display_name,
+                        is_admin=is_admin,
+                        unprompted=unprompted,
+                        key_names=key_names,
+                        excluded_message_ids=(
+                            *(
+                                _live_row_for_keys.delivered_answer_chunk_ids or ()
+                                if _live_row_for_keys is not None
+                                and _live_row_for_keys.id == prepared.mapping_id
+                                else ()
+                            ),
+                            *own_card_ids,
+                        ),
+                        query_text=content_override,
+                        query_message_ids=tuple(int(i) for i in admitted_message_ids),
+                        query_messages=query_messages,
+                        post_agent=post_agent,
+                    )
+                else:
+                    user_message, _ = await build_context_xml(
+                        thread,
+                        trigger=message,
+                        limit=admission.history_depth.replay,
+                        bot_user_id=self.user.id if self.user else None,
+                        bot_display_name=discord_settings.bot_display_name,
+                        is_admin=is_admin,
+                        unprompted=unprompted,
+                        key_names=key_names,
+                        query_text=content_override,
+                        query_message_ids=tuple(int(i) for i in admitted_message_ids),
+                        query_messages=query_messages,
+                        excluded_message_ids=own_card_ids,
+                        post_agent=post_agent,
+                    )
             else:
-                user_message, _ = await build_context_xml(
+                if isinstance(message.channel, discord.TextChannel):
+                    user_message, _ = await build_channel_context_xml(
+                        message.channel,
+                        trigger=message,
+                        thread=thread,
+                        limit=admission.history_depth.backfill,
+                        bot_user_id=self.user.id if self.user else None,
+                        bot_display_name=discord_settings.bot_display_name,
+                        is_admin=is_admin,
+                        key_names=key_names,
+                        query_text=content_override,
+                        query_message_ids=tuple(int(i) for i in admitted_message_ids),
+                        query_messages=query_messages,
+                        post_agent=post_agent,
+                    )
+                else:
+                    # Forum/voice channels: fall back to raw message content
+                    user_message = (
+                        content_override if content_override is not None else message.content
+                    )
+
+            # Inline only the trigger message's images as base64 vision blocks.
+            # Images we can't inline (too large, too many, unsupported, fetch error)
+            # are not dropped: their signed CDN URL is surfaced in the prefix so the
+            # agent can still reach them (curl + read to view, or pass to an external
+            # API). Inlined images get a URL line too, a handle for external APIs.
+            attachment_prefix, image_blocks = await prepare_attachments(attachments)
+            forward_messages = query_messages or (message,)
+            # A forward from a sealed channel stays out of every turn but that channel's own.
+            sealed_sources = await self._sealed_forward_sources(
+                forward_messages, message, tenant_id
+            )
+
+            def _prefix_with_forwards(*, omit_oversized_image_urls: bool) -> str:
+                # A forwarded message's content is untrusted text the person could see.
+                forwarded = "\n".join(
+                    forwarded_lines(
+                        forward_messages,
+                        omit_oversized_image_urls=omit_oversized_image_urls,
+                        sealed_sources=sealed_sources,
+                        parent_of=lambda channel_id: getattr(
+                            self.get_channel(channel_id), "parent_id", None
+                        ),
+                    )
+                )
+                return "\n".join(part for part in (attachment_prefix, forwarded) if part)
+
+            synthetic_prefix = _prefix_with_forwards(omit_oversized_image_urls=False)
+            if synthetic_prefix:
+                user_message = synthetic_prefix + "\n" + user_message
+
+            # --- Run the turn (run_prepared_turn owns the driver
+            # call and the one-shot dead-session recovery cycle). ---
+
+            async def _reseed_user_message() -> str:
+                """Full history re-seed for the recreated session (dead-session recovery).
+
+                ``omit_oversized_image_urls=True`` is what stops recovery from
+                recreating the failure it is recovering from. An oversized image in
+                the history is the most likely reason the previous session died:
+                the agent curls the URL, ``read``s it at full size, and MA
+                terminates the session. Reseeding that same URL into the fresh
+                session just repeats it, so the thread recovers, dies, recovers,
+                dies -- each cycle billing a full agentic run. Observed on a staging
+                thread: two consecutive recoveries burned 243k
+                then 62k input tokens and both ended terminated. Withholding the
+                URL (rather than only warning about it, which the model may ignore)
+                is what actually breaks the loop.
+                """
+                full_message, _ = await build_context_xml(
                     thread,
                     trigger=message,
                     limit=admission.history_depth.replay,
                     bot_user_id=self.user.id if self.user else None,
                     bot_display_name=discord_settings.bot_display_name,
+                    omit_oversized_image_urls=True,
                     is_admin=is_admin,
                     unprompted=unprompted,
                     key_names=key_names,
                     query_text=content_override,
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
-                    excluded_message_ids=own_card_ids,
+                    excluded_message_ids=(
+                        *own_card_ids,
+                        *(i for i in (lifecycle_holder[0].card_message_id,) if i is not None),
+                    ),
                     post_agent=post_agent,
                 )
-        else:
-            if isinstance(message.channel, discord.TextChannel):
-                user_message, _ = await build_channel_context_xml(
-                    message.channel,
-                    trigger=message,
-                    thread=thread,
-                    limit=admission.history_depth.backfill,
-                    bot_user_id=self.user.id if self.user else None,
-                    bot_display_name=discord_settings.bot_display_name,
-                    is_admin=is_admin,
-                    key_names=key_names,
-                    query_text=content_override,
-                    query_message_ids=tuple(int(i) for i in admitted_message_ids),
-                    query_messages=query_messages,
-                    post_agent=post_agent,
+                reseed_prefix = _prefix_with_forwards(omit_oversized_image_urls=True)
+                if reseed_prefix:
+                    full_message = reseed_prefix + "\n" + full_message
+                async with self.runtime.sessionmaker() as session:
+                    recovery_origin = await get_active_origin(
+                        session,
+                        origin_id=origin.id,
+                        tenant_id=tenant_id,
+                        account_id=admission.account_id,
+                        platform="discord",
+                        now=datetime.now(UTC),
+                    )
+                if recovery_origin is None:
+                    raise UserFacingError("This setup expired. Mention me again to continue.")
+                return (
+                    render_turn_origin(
+                        recovery_origin,
+                        **backend_facts(admission),
+                        responder_handle=_responder_handle(self.runtime.settings),
+                        session_state=session_state,
+                        effective_is_admin=admission.is_admin,
+                    )
+                    + "\n"
+                    + full_message
                 )
-            else:
-                # Forum/voice channels: fall back to raw message content
-                user_message = content_override if content_override is not None else message.content
 
-        # Inline only the trigger message's images as base64 vision blocks.
-        # Images we can't inline (too large, too many, unsupported, fetch error)
-        # are not dropped: their signed CDN URL is surfaced in the prefix so the
-        # agent can still reach them (curl + read to view, or pass to an external
-        # API). Inlined images get a URL line too, a handle for external APIs.
-        attachment_prefix, image_blocks = await prepare_attachments(attachments)
-        forward_messages = query_messages or (message,)
-        # A forward from a sealed channel stays out of every turn but that channel's own.
-        sealed_sources = await self._sealed_forward_sources(forward_messages, message, tenant_id)
-
-        def _prefix_with_forwards(*, omit_oversized_image_urls: bool) -> str:
-            # A forwarded message's content is untrusted text the person could see.
-            forwarded = "\n".join(
-                forwarded_lines(
-                    forward_messages,
-                    omit_oversized_image_urls=omit_oversized_image_urls,
-                    sealed_sources=sealed_sources,
-                    parent_of=lambda channel_id: getattr(
-                        self.get_channel(channel_id), "parent_id", None
+            def _recovery_lifecycle(cancel_event: asyncio.Event) -> TurnLifecycle:
+                self._typed_stops.watch(
+                    thread.id, requester_id=request.author_id, cancel=cancel_event
+                )
+                new_lifecycle = DiscordTurnLifecycle(
+                    sessionmaker=self.runtime.sessionmaker,
+                    alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
+                    tenant_id=tenant_id,
+                    budget_channel_id=admission.budget_channel_id,
+                    requester_id=request.author_id,
+                    requester_is_admin=is_admin,
+                    notify_on_completion=admission.shown("completion_pings"),
+                    trigger_message=message,
+                    acknowledgment_managed=True,
+                    render_tables=admission.shown("table_rendering"),
+                    status_reactions=admission.shown("status_reactions"),
+                    post_pre_tool_text=admission.shown("pre_tool_messages"),
+                    card_timer=admission.shown("card_timer"),
+                    answer_message_cap=admission.answer_message_cap,
+                    send=turn_send,
+                    edit=_edit_message,
+                    urgent_edit=_urgent_edit_message,
+                    delete=_delete_message,
+                    agent_name=admission.display_name(agent.name),
+                    fallback_active=lambda: transport.fallback_used,
+                    thread_stopped=watch.is_stopped,
+                    model_id=shown_model(admission).id,
+                    turn_id=turn_card_intent.id,
+                    markup=self.runtime.turn_deps.markup,
+                    cancel_view=CancelView(
+                        allowed_user_id=request.author_id,
+                        cancel=cancel_event,
+                        turn_id=turn_card_intent.id,
+                    ),
+                    # Take over the failed attempt's message so its upstream-error
+                    # card is edited into this turn's card rather than left
+                    # standing next to a second, successful message.
+                    adopt_message_ref=lifecycle.release_message_ref(),
+                    adopt_pending_progress=lifecycle,
+                    unprompted=unprompted,
+                    on_replacement=lambda msg: recorder.message(
+                        thread, msg, turn_card_intent_id=turn_card_intent.id
                     ),
                 )
+                lifecycle_holder[0] = new_lifecycle
+                return new_lifecycle
+
+            log.info(
+                "turn.started",
+                guild_id=guild_id,
+                channel_id=parent_channel_id,
+                thread_id=thread.id,
+                session_id=prepared.ma_session_id,
             )
-            return "\n".join(part for part in (attachment_prefix, forwarded) if part)
 
-        synthetic_prefix = _prefix_with_forwards(omit_oversized_image_urls=False)
-        if synthetic_prefix:
-            user_message = synthetic_prefix + "\n" + user_message
-
-        # --- Run the turn (run_prepared_turn owns the driver
-        # call and the one-shot dead-session recovery cycle). ---
-
-        async def _reseed_user_message() -> str:
-            """Full history re-seed for the recreated session (dead-session recovery).
-
-            ``omit_oversized_image_urls=True`` is what stops recovery from
-            recreating the failure it is recovering from. An oversized image in
-            the history is the most likely reason the previous session died:
-            the agent curls the URL, ``read``s it at full size, and MA
-            terminates the session. Reseeding that same URL into the fresh
-            session just repeats it, so the thread recovers, dies, recovers,
-            dies -- each cycle billing a full agentic run. Observed on a staging
-            thread: two consecutive recoveries burned 243k
-            then 62k input tokens and both ended terminated. Withholding the
-            URL (rather than only warning about it, which the model may ignore)
-            is what actually breaks the loop.
-            """
-            full_message, _ = await build_context_xml(
-                thread,
-                trigger=message,
-                limit=admission.history_depth.replay,
-                bot_user_id=self.user.id if self.user else None,
-                bot_display_name=discord_settings.bot_display_name,
-                omit_oversized_image_urls=True,
-                is_admin=is_admin,
-                unprompted=unprompted,
-                key_names=key_names,
-                query_text=content_override,
-                query_message_ids=tuple(int(i) for i in admitted_message_ids),
-                query_messages=query_messages,
-                excluded_message_ids=(
-                    *own_card_ids,
-                    *(i for i in (lifecycle_holder[0].card_message_id,) if i is not None),
-                ),
-                post_agent=post_agent,
-            )
-            reseed_prefix = _prefix_with_forwards(omit_oversized_image_urls=True)
-            if reseed_prefix:
-                full_message = reseed_prefix + "\n" + full_message
-            async with self.runtime.sessionmaker() as session:
-                recovery_origin = await get_active_origin(
-                    session,
-                    origin_id=origin.id,
-                    tenant_id=tenant_id,
-                    account_id=admission.account_id,
-                    platform="discord",
-                    now=datetime.now(UTC),
+            if prepared.hosted_reads_company_data and opening_receiver_candidate:
+                prepared = replace(
+                    prepared, admission=await open_receiver_place(prepared.admission)
                 )
-            if recovery_origin is None:
-                raise UserFacingError("This setup expired. Mention me again to continue.")
-            return (
-                render_turn_origin(
-                    recovery_origin,
-                    **backend_facts(admission),
-                    responder_handle=_responder_handle(self.runtime.settings),
-                    session_state=session_state,
-                    effective_is_admin=admission.is_admin,
+            elif (
+                hosted_receiver_backend
+                and opening_receiver_candidate
+                and revision is not None
+                and receiver_settings is not None
+                and is_opening_mention(thread, self.user)
+                and eligible_agent_doors(
+                    receiver_settings,
+                    agent,
+                    workspace=f"discord:{guild_id}",
+                    provider=revision.backend,
                 )
-                + "\n"
-                + full_message
-            )
+            ):
+                log.info("discord.opening_receiver_unbound", thread_id=thread.id, reason="mount")
 
-        def _recovery_lifecycle(cancel_event: asyncio.Event) -> TurnLifecycle:
-            self._typed_stops.watch(thread.id, requester_id=request.author_id, cancel=cancel_event)
-            new_lifecycle = DiscordTurnLifecycle(
-                sessionmaker=self.runtime.sessionmaker,
-                alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
+            direct_mention_message_id = (
+                str(request.message_id)
+                if (not hosted_receiver_backend or prepared.hosted_reads_company_data)
+                and typed_mention(self.user)
+                and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
+                else None
+            )
+            origin_context = turn_origin(
+                self.runtime.sessionmaker,
                 tenant_id=tenant_id,
-                budget_channel_id=admission.budget_channel_id,
-                requester_id=request.author_id,
-                requester_is_admin=is_admin,
-                notify_on_completion=admission.shown("completion_pings"),
-                trigger_message=message,
-                acknowledgment_managed=True,
-                render_tables=admission.shown("table_rendering"),
-                status_reactions=admission.shown("status_reactions"),
-                post_pre_tool_text=admission.shown("pre_tool_messages"),
-                card_timer=admission.shown("card_timer"),
-                answer_message_cap=admission.answer_message_cap,
-                send=turn_send,
-                edit=_edit_message,
-                urgent_edit=_urgent_edit_message,
-                delete=_delete_message,
-                agent_name=admission.display_name(agent.name),
-                fallback_active=lambda: transport.fallback_used,
-                thread_stopped=watch.is_stopped,
-                model_id=shown_model(admission).id,
-                turn_id=turn_card_intent.id,
-                markup=self.runtime.turn_deps.markup,
-                cancel_view=CancelView(
-                    allowed_user_id=request.author_id,
-                    cancel=cancel_event,
-                    turn_id=turn_card_intent.id,
+                account_id=admission.account_id,
+                platform="discord",
+                parent_channel_id=parent_channel_id,
+                thread_id=str(thread.id),
+                public_thread=is_public_thread(thread),
+                responder_ma_agent_id=str(agent.id),
+                responder_name=admission.config.agent_name or agent.name,
+                configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
+                configuration_target_name=admission.config.configuration_target_name,
+                role=Role.ADMIN if admission.is_platform_admin else Role.USER,
+                sender_foreign=admission.hold is not None and admission.hold.client,
+                shared_channel=admission.shared_channel,
+                is_setup=admission.config.thread_binding_kind == "setup",
+                message_text=request.text,
+                queued_message=content_override is not None,
+                # A thread opened from this message lives beside it: the message
+                # stays readable in the channel it was posted in.
+                platform_channel_id=str(request.channel_id),
+                platform_message_id=str(request.message_id),
+                direct_mention_message_id=direct_mention_message_id,
+                direct_mention_user_id=(
+                    str(request.author_id) if direct_mention_message_id is not None else None
                 ),
-                # Take over the failed attempt's message so its upstream-error
-                # card is edited into this turn's card rather than left
-                # standing next to a second, successful message.
-                adopt_message_ref=lifecycle.release_message_ref(),
-                adopt_pending_progress=lifecycle,
-                unprompted=unprompted,
-                on_replacement=lambda msg: recorder.message(
-                    thread, msg, turn_card_intent_id=turn_card_intent.id
-                ),
+                mention_check=still_original,
             )
-            lifecycle_holder[0] = new_lifecycle
-            return new_lifecycle
 
-        log.info(
-            "turn.started",
-            guild_id=guild_id,
-            channel_id=parent_channel_id,
-            thread_id=thread.id,
-            session_id=prepared.ma_session_id,
-        )
-
-        if prepared.hosted_reads_company_data and opening_receiver_candidate:
-            prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
-        elif (
-            hosted_receiver_backend
-            and opening_receiver_candidate
-            and revision is not None
-            and receiver_settings is not None
-            and is_opening_mention(thread, self.user)
-            and eligible_agent_doors(
-                receiver_settings, agent, workspace=f"discord:{guild_id}", provider=revision.backend
-            )
-        ):
-            log.info("discord.opening_receiver_unbound", thread_id=thread.id, reason="mount")
-
-        direct_mention_message_id = (
-            str(request.message_id)
-            if (not hosted_receiver_backend or prepared.hosted_reads_company_data)
-            and typed_mention(self.user)
-            and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
-            else None
-        )
-        origin_context = turn_origin(
-            self.runtime.sessionmaker,
-            tenant_id=tenant_id,
-            account_id=admission.account_id,
-            platform="discord",
-            parent_channel_id=parent_channel_id,
-            thread_id=str(thread.id),
-            public_thread=is_public_thread(thread),
-            responder_ma_agent_id=str(agent.id),
-            responder_name=admission.config.agent_name or agent.name,
-            configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
-            configuration_target_name=admission.config.configuration_target_name,
-            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
-            sender_foreign=admission.hold is not None and admission.hold.client,
-            shared_channel=admission.shared_channel,
-            is_setup=admission.config.thread_binding_kind == "setup",
-            message_text=request.text,
-            queued_message=content_override is not None,
-            # A thread opened from this message lives beside it: the message
-            # stays readable in the channel it was posted in.
-            platform_channel_id=str(request.channel_id),
-            platform_message_id=str(request.message_id),
-            direct_mention_message_id=direct_mention_message_id,
-            direct_mention_user_id=(
-                str(request.author_id) if direct_mention_message_id is not None else None
-            ),
-            mention_check=still_original,
-        )
-
-        outcome: RunOutcome | None = None
-        archive_after = False
-        watch.phase = "running"
-        try:
+            watch.phase = "running"
             async with origin_context as origin:
                 outcome = await run_prepared_turn(
                     self.runtime.turn_deps,
@@ -7784,7 +7803,7 @@ class DaimonBot(commands.Bot):
                         admission=admission,
                         client=self,
                     ),
-                    active_turn_message_id=marked_message_id,
+                    marker=marker,
                     room_write=(
                         self.write_host(thread) if direct_mention_message_id is not None else None
                     ),
@@ -7808,24 +7827,26 @@ class DaimonBot(commands.Bot):
             # went wrong, the thread must not be left holding its active_turn
             # marker -- except when the shutdown drain cancelled the turn, whose
             # still-running session the next process's orphan sweep recovers
-            # through that marker. Both ids are cleared -- a dead-session
-            # recovery moves the marker onto its replacement mapping, which
-            # `outcome` names. A ceiling breach is not
+            # through that marker. A dead-session recovery notes its replacement
+            # mapping on the marker, so that is released too. A ceiling breach is not
             # a special case here: run_prepared_turn already marked the
             # active mapping dead and returns a normal RunOutcome, so it takes
             # this same path.
-            await self._interrupt_stopped_turn(
-                thread.id,
-                tenant_id,
-                prepared,
-                prepared.ma_session_id,
-                outcome.ma_session_id if outcome is not None else None,
-            )
-            await release_turn_markers(
-                self.runtime.sessionmaker,
-                self.runtime.turn_deps.running_turns,
-                {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i},
-            )
+            try:
+                await self._interrupt_stopped_turn(
+                    thread.id,
+                    tenant_id,
+                    prepared,
+                    prepared.ma_session_id,
+                    outcome.ma_session_id if outcome is not None else None,
+                )
+            finally:
+                await release_turn_marker(
+                    self.runtime.sessionmaker,
+                    self.runtime.turn_deps.running_turns,
+                    marker,
+                    turn_finished=lifecycle_holder[0].turn_finished,
+                )
             if outcome is not None and not lifecycle_holder[0].card_discard_failed:
                 await retire_terminal_turn_card(
                     self.runtime.sessionmaker,

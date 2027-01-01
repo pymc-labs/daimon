@@ -10,6 +10,7 @@ from daimon.core.stores.turn_card_intents import (
     TurnCardIntentConflictError,
     create_turn_card_intent,
     delete_retired_turn_card_intents,
+    list_ended_cards,
     list_recoverable_turn_card_intents,
     mark_turn_card_intent_unrecoverable,
     record_turn_card_message,
@@ -86,6 +87,27 @@ async def test_turn_card_intent_message_update_and_retirement_are_conditional(
     assert await list_recoverable_turn_card_intents(db_session, platform="discord") == [], (
         "retired intents must leave the boot recovery listing"
     )
+
+
+async def test_only_a_retired_intent_says_that_its_card_ended(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    for message_id, platform in [("ended", "slack"), ("live", "slack"), ("elsewhere", "teams")]:
+        intent = await create_turn_card_intent(
+            db_session,
+            tenant_id=tenant.id,
+            platform=platform,
+            thread_id=message_id,
+            turn_token=uuid.uuid4(),
+            channel_id="C1",
+        )
+        await record_turn_card_message(db_session, id=intent.id, message_id=message_id)
+        if message_id != "live":
+            await retire_turn_card_intent(db_session, id=intent.id, expected_message_id=message_id)
+
+    asked = ["ended", "live", "elsewhere", "unknown"]
+    assert await list_ended_cards(db_session, platform="slack", message_ids=asked) == {
+        (tenant.id, "C1", "ended")
+    }
 
 
 async def test_unrecoverable_transition_requires_an_aged_discord_intent(

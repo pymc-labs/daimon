@@ -16,7 +16,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from secrets import randbits
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -1312,27 +1312,46 @@ async def test_completed_previous_turn_is_not_delivered_for_an_unsent_orphan(
 
 
 @pytest.mark.parametrize("plain_answer", [False, True])
-async def test_orphan_sweep_preserves_an_already_delivered_answer(
+@pytest.mark.parametrize("session", ["idle", "running", "unreadable"])
+async def test_orphan_sweep_leaves_an_ended_card_and_stops_the_session_behind_it(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     plain_answer: bool,
+    session: Literal["idle", "running", "unreadable"],
 ) -> None:
-    await _make_orphan(db_session)
-    bot = _make_bot(db_session_factory)
-    thread = _reachable_thread()
-    message = thread.fetch_message.return_value
-    message.embeds = (
-        [] if plain_answer else [discord.Embed(description="Already delivered", color=0x57F287)]
-    )
-    message.content = "Formatted final answer"
-    message.components = ["feedback buttons"]
-    bot.get_channel = MagicMock(return_value=thread)
-    await bot._retire_orphaned_turns()
+    """The card shows an answer, or a failure notice whose session still runs."""
+    from mux.testing.drivers.anthropic.ma import MARouter, list_response
+
+    row_id = await _make_orphan(db_session, ma_session_id="sesn_ended")
+    router = MARouter()
+    if session != "unreadable":
+        router.add_session(ma_session(id="sesn_ended", status=session))
+        router.add("GET", r"/v1/sessions/sesn_ended/events", lambda _r, _m: list_response([]))
+    interrupts = _InterruptRecorder()
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        return interrupts(request) if request.method == "POST" else router.dispatch(request)
+
+    async with build_fake_anthropic(provider) as anthropic:
+        bot = _make_bot(db_session_factory, anthropic=anthropic)
+        thread = _reachable_thread()
+        message = thread.fetch_message.return_value
+        message.embeds = (
+            [] if plain_answer else [discord.Embed(description="Already delivered", color=0x57F287)]
+        )
+        message.content = "Formatted final answer"
+        message.components = ["feedback buttons"]
+        bot.get_channel = MagicMock(return_value=thread)
+        await bot._retire_orphaned_turns()
+
     message.edit.assert_not_awaited()
-    bot.runtime.anthropic.beta.sessions.retrieve.assert_not_awaited()
     assert message.content == "Formatted final answer"
     assert message.components == ["feedback buttons"]
+    assert interrupts.sent == ([("sesn_ended", "user.interrupt")] if session == "running" else [])
     assert await list_orphaned_turns(db_session, platform="discord") == []
+    async with db_session_factory() as check:
+        row = await get_thread_session_by_id(check, id=row_id)
+    assert row is not None and row.status == "live", "the next message continues the conversation"
 
 
 @pytest.mark.parametrize("failure", ["timeout", "server_error"])

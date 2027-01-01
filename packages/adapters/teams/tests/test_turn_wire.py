@@ -29,21 +29,34 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.adapters.teams import app, card, lifecycle
+from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.core import output_delivery
 from daimon.core.config import SupportSettings
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.thread_sessions import list_orphaned_turns
+from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import provision_workspace
-from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router, turn_events
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.turn_router import (
+    AGENT_ID,
+    AGENT_TEXT,
+    ENV_ID,
+    act_before_answer,
+    build_turn_router,
+    turn_events,
+)
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
     list_response,
     make_fake_memory_store_handler,
+    not_found_response,
+    send_events_response,
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, DEFAULT_ENV_NAME, ma_session
@@ -56,6 +69,7 @@ from .conftest import (
     OTHER_AAD_OBJECT_ID,
     SERVICE_URL,
     THREAD_ID,
+    FakeSender,
     SentRequest,
     TeamsApiFake,
     assert_teams_accepts,
@@ -567,3 +581,153 @@ async def test_cancel_from_the_author_interrupts_the_session_and_closes_the_card
     notice, summary = _texts(closed)
     assert notice == card.CANCELLED_NOTICE and _actions(closed) == [], "and says so"
     assert summary.startswith("test-agent"), "with the summary line, as on Slack"
+
+
+async def _marked(db_factory: async_sessionmaker[AsyncSession]) -> list[tuple[str, str | None]]:
+    async with db_factory() as session:
+        rows = await list_orphaned_turns(session, platform="teams")
+    return [(row.ma_session_id, row.active_turn_message_id) for row in rows]
+
+
+@pytest.mark.parametrize("ending", [False, True], ids=["serving", "ending"])
+async def test_only_a_turn_cancelled_as_the_process_ends_keeps_its_marker(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    ending: bool,
+) -> None:
+    """The drain has begun and cancelled nothing yet. Either way the sweep ends the open card."""
+    running, never = asyncio.Event(), asyncio.Event()
+    router = MARouter()
+    router.add("GET", STREAM, lambda _r, _m: _held_stream(running, never, []))
+    build_turn_router(str(TENANT), session_id=SESSION_ID, router=router)
+
+    async with _service(db_session_factory, teams_api_fake, router) as service:
+        await post_activity(service, make_message_activity())
+        async with hang_limit("the running turn"):
+            await running.wait()
+        assert await _marked(db_session_factory) == [(SESSION_ID, "m-1")]
+        [turn] = service.turns.runtime.turn_deps.running_turns.tasks()
+        if ending:
+            stopping = asyncio.create_task(service.turns.drain(timeout=60))
+            await asyncio.sleep(0)
+        turn.cancel()
+        await asyncio.wait({turn})
+        assert turn.cancelled()
+        assert await _marked(db_session_factory) == ([(SESSION_ID, "m-1")] if ending else [])
+        async with db_session_factory() as session:
+            intents = await list_recoverable_turn_card_intents(session, platform="teams")
+        if ending:
+            await stopping
+    assert [(intent.status, intent.message_id) for intent in intents] == [("posted", "m-1")]
+
+
+@pytest.mark.parametrize(
+    ("recovered", "answered", "expected_markers", "expected_edits", "expected_interrupts"),
+    [
+        pytest.param(False, False, [("sesn_1", "m-1")], ["m-1"], ["sesn_1"], id="ordinary-open"),
+        pytest.param(True, False, [("sesn_2", "m-1")], ["m-1"], ["sesn_2"], id="recovered-open"),
+        pytest.param(False, True, [], [], [], id="ordinary-answered"),
+        pytest.param(True, True, [], [], [], id="recovered-answered"),
+    ],
+)
+async def test_a_restart_finds_the_session_of_an_open_card_and_leaves_an_answered_one(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    recovered: bool,
+    answered: bool,
+    expected_markers: list[tuple[str, str]],
+    expected_edits: list[str],
+    expected_interrupts: list[str],
+) -> None:
+    """The drain cuts the turn while it runs, or once its answer has replaced the card."""
+    reached, never = asyncio.Event(), asyncio.Event()
+
+    class SecondPartNeverLands(TeamsApiFake):
+        async def send(self, context: Any, next: Any) -> httpx.Response:
+            answer = await super().send(context, next)
+            if self.posted == 2:
+                reached.set()
+                await never.wait()
+            return answer
+
+    fake = SecondPartNeverLands()
+    interrupted: list[str] = []
+
+    def take(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        events = json.loads(request.content)["events"]
+        interrupted.extend(match["id"] for e in events if e["type"] == "user.interrupt")
+        return send_events_response()
+
+    router = MARouter()
+    _echo_sessions(router)
+    router.add("POST", r"/v1/sessions/(?P<id>[^/]+)/events", take)
+    if recovered:
+        gone = r"/v1/sessions/sesn_1/events/stream"
+        router.add("GET", gone, lambda _r, _m: not_found_response("session gone"))
+    if not answered:
+        running = r"/v1/sessions/[^/]+/events/stream"
+        router.add("GET", running, lambda _r, _m: _held_stream(reached, never, []))
+    build_turn_router(str(TENANT), router=router, agent_text="word " * card.TEAMS_LIMIT)
+
+    async with _service(db_session_factory, fake, router, one_session=False) as service:
+        await post_activity(service, make_message_activity())
+        async with hang_limit("the open card or the second part of the answer"):
+            await reached.wait()
+        await service.turns.drain(timeout=0.0)
+        assert await _marked(db_session_factory) == expected_markers
+
+        next_process = FakeSender()
+        await retire_orphaned_turns(
+            anthropic=build_fake_anthropic(router.dispatch),
+            sessionmaker=db_session_factory,
+            sender=next_process,
+            now=datetime.now(UTC),
+        )
+    assert [a.id for a in next_process.activities] == expected_edits
+    assert interrupted == expected_interrupts
+    assert await _marked(db_session_factory) == []
+
+
+async def test_a_restart_stops_the_session_behind_a_failure_notice_and_leaves_the_notice(
+    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+) -> None:
+    """A notice ends the card, and does not say that the provider has finished the turn."""
+    settling, never = asyncio.Event(), asyncio.Event()
+    interrupted: list[str] = []
+
+    def take(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        events = json.loads(request.content)["events"]
+        if any(e["type"] == "user.interrupt" for e in events):
+            interrupted.append(SESSION_ID)
+            return send_events_response()
+        error = {"type": "invalid_request_error", "message": "no"}
+        return httpx.Response(400, json={"type": "error", "error": error})
+
+    async def hold() -> None:
+        settling.set()
+        await never.wait()
+
+    router = MARouter()
+    router.add("POST", r"/v1/sessions/[^/]+/events", take)
+    router.add("GET", r"/v1/sessions/[^/]+/events", lambda _r, _m: list_response([]))
+    act_before_answer(router, f"/v1/sessions/{SESSION_ID}/events", hold)
+    build_turn_router(str(TENANT), session_id=SESSION_ID, router=router)
+
+    async with _service(db_session_factory, teams_api_fake, router) as service:
+        await post_activity(service, make_message_activity())
+        async with hang_limit("the turn after its notice"):
+            await settling.wait()
+        await service.turns.drain(timeout=0.0)
+        async with db_session_factory() as session:
+            assert await list_recoverable_turn_card_intents(session, platform="teams") == []
+        assert await _marked(db_session_factory) == [(SESSION_ID, "m-1")]
+
+        next_process = FakeSender()
+        await retire_orphaned_turns(
+            anthropic=build_fake_anthropic(router.dispatch),
+            sessionmaker=db_session_factory,
+            sender=next_process,
+            now=datetime.now(UTC),
+        )
+    assert next_process.activities == []
+    assert interrupted == [SESSION_ID]
+    assert await _marked(db_session_factory) == []

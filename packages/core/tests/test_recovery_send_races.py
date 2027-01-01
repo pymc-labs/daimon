@@ -1,15 +1,19 @@
 """Regression: recovery adopts only a session matching the current decision, and decides again before its send."""
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.core import handoff_context
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
+from daimon.core.session_preparation_gate import PreparationGate
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.pending_carry_overs import (
@@ -19,13 +23,17 @@ from daimon.core.stores.pending_carry_overs import (
 )
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
+    get_live_thread_session,
     get_thread_session_by_id,
+    mark_turn_active,
     record_snapshot,
 )
 from daimon.core.turn import prepare as prep_mod
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import AdmissionGrant
+from daimon.core.turn.bookkeeping import TurnMarker, release_turn_marker
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
+from daimon.core.turn.persistence import BindingSuperseded
 from daimon.core.turn.run import _replace_dead_session, _replace_dead_session_locked
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
@@ -37,9 +45,10 @@ from mux.state.lease import Slot
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from .test_action_time_races import _SPACE_ROOM, give_writable_store, setup
+from .test_action_time_races import _SPACE_ROOM, _mark_shared, give_writable_store, setup
 from .test_session_compat import make_snapshot
 from .test_session_preparation import (
+    _NOW,
     _agent,
     _insert_memory_pointers,
     _register,
@@ -1156,3 +1165,241 @@ async def test_a_recovery_without_a_skill_notice_writes_no_carry_over(
     assert not writes, "nothing at Dynamic: no carry-over is kept"
     (text,) = _texts(batches, "sess_1")
     assert "daimon_notices" not in text, "and the message carries no skill notice"
+
+
+async def _marked_turn_on_a_lost_session(db_session, db_committing_engine, way):
+    """A marked turn whose session is gone. Its recovery creates the replacement, or
+    adopts the one another turn's recovery makes while this turn is still sending."""
+    world = await setup(db_session, db_committing_engine)
+    tenant, account, factory, transport, deps, admitted, bind, _ = world
+    first = await bind(admitted())
+    del transport.state.sessions[first.ma_session_id]
+    async with factory.begin() as db:
+        await mark_turn_active(db, id=first.mapping_id, active_turn_message_id="card-1", now=_NOW)
+    network, raced = deps.anthropic._client._transport, way == "creates"
+
+    async def other_turn_recovers_first(request):
+        nonlocal raced
+        if not raced and request.url.path.endswith(f"/{first.ma_session_id}/events"):
+            raced = True
+            await _replace_dead_session(
+                deps,
+                first,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread-1",
+                dead_session_id=first.ma_session_id,
+                dead_mapping_id=first.mapping_id,
+            )
+        return await network.handle_async_request(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(other_turn_recovers_first))
+    racing = AsyncAnthropic(api_key="test", http_client=client)
+
+    async def live():
+        async with factory() as db:
+            return await get_live_thread_session(
+                db,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread-1",
+                account_id=account.id,
+            )
+
+    async def marker():
+        """Whether the thread is on a replacement, and whose turn it says is running."""
+        assert raced, "the other turn's recovery ran"
+        assert transport.creates == 2, "the thread got one replacement"
+        row = await live()
+        return row.id != first.mapping_id, row.active_turn_message_id
+
+    async def next_message():
+        """What a message that needs another model gets: a running turn would hold it."""
+        await set_policy(TenantAccessPolicy())
+        moved = _agent(model_id="claude-opus-4-6")
+        _register(transport.state, moved)
+        try:
+            bound = await bind(admitted(moved))
+        except SessionBusyError:
+            return "busy"
+        return "waits" if bound.continuity.pending else "prepared"
+
+    async def set_policy(policy):
+        async with factory.begin() as db:
+            await set_access_policy(db, tenant_id=tenant.id, policy=policy)
+
+    async def drive(reseed, prepared=first, **changes):
+        """The turn, and the release its caller makes however it ends."""
+        own = TurnMarker("card-1", {first.mapping_id})
+        try:
+            return await run_prepared(
+                replace(deps, anthropic=racing, **changes),
+                prepared,
+                tenant_id=tenant.id,
+                thread_id="thread-1",
+                reseed_user_message=reseed,
+                marker=own,
+            )
+        finally:
+            await release_turn_marker(factory, deps.running_turns, own, turn_finished=False)
+
+    return tenant, factory, transport, deps, first, live, marker, next_message, set_policy, drive
+
+
+@pytest.mark.parametrize("way", ["adopts", "creates"])
+async def test_a_message_that_needs_a_new_session_waits_while_a_recovered_turn_runs(
+    db_session, db_committing_engine, way
+):
+    """Unmarked, the replacement would be replaced again under the turn it is running."""
+    *_, next_message, _, drive = await _marked_turn_on_a_lost_session(
+        db_session, db_committing_engine, way
+    )
+    got = []
+
+    async def reseed():
+        got.append(await next_message())
+        raise RuntimeError("seen enough")
+
+    with pytest.raises(RuntimeError, match="seen enough"):
+        await drive(reseed)
+    assert got == ["waits"]
+
+
+#: How a recovered turn can end without an outcome, with the error its caller gets.
+_ENDS = {
+    "room-shared": SessionBusyError,
+    "room-sealed": SessionBusyError,
+    "agent-pinned-elsewhere": AdmissionDenied,
+    "reseed-failed": RuntimeError,
+    "binding-superseded": BindingSuperseded,
+    "cancelled": asyncio.CancelledError,
+    "cancelled-in-cleanup": asyncio.CancelledError,
+}
+
+
+@pytest.mark.parametrize("way", ["adopts", "creates"])
+@pytest.mark.parametrize("end", _ENDS)
+async def test_a_recovered_turn_that_ends_without_an_outcome_leaves_the_thread_free(
+    db_session, db_committing_engine, way, end
+):
+    """Recovery notes the replacement on the turn's marker, so its caller releases that too."""
+    (
+        tenant,
+        factory,
+        transport,
+        _,
+        first,
+        live,
+        marker,
+        next_message,
+        set_policy,
+        drive,
+    ) = await _marked_turn_on_a_lost_session(db_session, db_committing_engine, way)
+    held = []
+
+    async def reseed():
+        held.append(await marker())
+        if end == "room-shared":
+            await _mark_shared(factory, tenant)
+        elif end == "room-sealed":
+            await set_policy(TenantAccessPolicy(sealed_channel_ids=("vault",)))
+        elif end == "agent-pinned-elsewhere":
+            await set_policy(TenantAccessPolicy(agent_channel_pins={"daimon": ("elsewhere",)}))
+        elif end == "cancelled":
+            asyncio.current_task().cancel()
+            await asyncio.Event().wait()
+        elif end == "binding-superseded":
+            raise BindingSuperseded("turn-1", "the turn's binding changed while it waited")
+        elif end != "cancelled-in-cleanup":
+            raise _ENDS[end]("the replacement's send never started")
+        return "hello again"
+
+    turn = asyncio.current_task()
+    finish_cleanup = asyncio.Event()
+    cleanup_task = None
+
+    async def cleanup():
+        nonlocal cleanup_task
+        cleanup_task = asyncio.current_task()
+        turn.cancel()
+        await finish_cleanup.wait()
+
+    prepared = replace(first, _finalize=cleanup) if end == "cancelled-in-cleanup" else first
+    try:
+        with pytest.raises(_ENDS[end]) as refused:
+            await drive(reseed, prepared)
+    finally:
+        # The turn shields its finalizer. Let it finish before the test's loop closes.
+        finish_cleanup.set()
+        if cleanup_task is not None:
+            await cleanup_task
+
+    assert getattr(refused.value, "reason", None) != "membership_unavailable"
+    assert held == [(True, "card-1")], "recovery moved the marker onto the replacement"
+    sent = transport.paths("POST", f"/v1/sessions/{(await live()).ma_session_id}/events")
+    if end == "cancelled-in-cleanup":
+        assert len(sent) == 1
+    else:
+        assert len(sent) == 0
+    assert await marker() == (True, None)
+    assert await next_message() == "prepared"
+
+
+@pytest.mark.parametrize("end", ["failed", "cancelled", "ceiling"])
+async def test_a_turn_that_ends_as_its_recovery_commits_leaves_the_thread_free(
+    db_session, db_committing_engine, end
+):
+    """The marker has moved, and the recovery has not yet said where."""
+    _, _, _, _, first, _, marker, next_message, _, drive = await _marked_turn_on_a_lost_session(
+        db_session, db_committing_engine, "creates"
+    )
+
+    class EndsAfterTheCommit(PreparationGate):
+        @contextlib.asynccontextmanager
+        async def hold(self):
+            async with super().hold():
+                yield
+            if end == "failed":
+                raise RuntimeError("ended between the commit and the return")
+            if end == "ceiling":
+                raise TimeoutError
+            asyncio.current_task().cancel()
+            await asyncio.Event().wait()
+
+    async def reseed():
+        raise AssertionError("the recovery never returned")
+
+    gate = EndsAfterTheCommit(1)
+    if end == "ceiling":  # the one end with an outcome: it names the lost record
+        outcome = await drive(reseed, preparation_gate=gate)
+        assert outcome.termination is TerminationReason.CEILING
+        assert outcome.mapping_id == first.mapping_id
+    else:
+        with pytest.raises(RuntimeError if end == "failed" else asyncio.CancelledError):
+            await drive(reseed, preparation_gate=gate)
+    assert await marker() == (True, None)
+    assert await next_message() == "prepared"
+
+
+@pytest.mark.parametrize("kept", ["another-turn", "shutdown-drain"])
+async def test_a_marker_that_is_not_the_ended_turns_to_release_stays(
+    db_session, db_committing_engine, kept
+):
+    """Another turn's marker, and one the next process recovers the session through."""
+    _, factory, _, deps, _, live, marker, _, _, drive = await _marked_turn_on_a_lost_session(
+        db_session, db_committing_engine, "creates"
+    )
+
+    async def reseed():
+        if kept == "another-turn":
+            row = await live()
+            async with factory.begin() as db:
+                await mark_turn_active(db, id=row.id, active_turn_message_id="card-2", now=_NOW)
+            raise RuntimeError("the replacement's send never started")
+        deps.running_turns.begin_shutdown()
+        asyncio.current_task().cancel()
+        await asyncio.Event().wait()
+
+    with pytest.raises(RuntimeError if kept == "another-turn" else asyncio.CancelledError):
+        await drive(reseed)
+    assert await marker() == (True, "card-2" if kept == "another-turn" else "card-1")

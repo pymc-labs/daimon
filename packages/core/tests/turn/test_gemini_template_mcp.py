@@ -2969,7 +2969,11 @@ async def test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_i
 
     async def answered(*_args, **_kwargs):
         return SimpleNamespace(
-            ma_session_id="session", state=TurnState(), recovered=False, continuity=None
+            ma_session_id="session",
+            mapping_id=None,
+            state=TurnState(),
+            recovered=False,
+            continuity=None,
         )
 
     monkeypatch.setattr(run_module, "run_prepared_turn_impl", answered)

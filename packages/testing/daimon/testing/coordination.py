@@ -324,8 +324,19 @@ async def check_rule_shutdown(
     elif mode == "earlier":
         monkeypatch.setattr(runtime, "drain_outcomes", AsyncMock(side_effect=original))
 
+    ended: list[bool] = []
+
+    async def turn() -> None:
+        with deps.running_turns.track():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(deps.running_turns.is_drain_cancel())
+
     context = build()
     await context.__aenter__()
+    running = asyncio.create_task(turn())  # no drain ran: closing the runtime ends it
+    await asyncio.sleep(0)
 
     async def exit_runtime() -> None:
         await context.__aexit__(None, None, None)
@@ -334,6 +345,7 @@ async def check_rule_shutdown(
     try:
         async with asyncio.timeout(2):
             await wait_parked(entered, exiting, "shutdown rule-save drain")
+            assert ended == [True], "the turn was cut by the ending process, which marked it"
             assert lifecycle.CLEANUP_BUDGET_S == 3.0
             assert calls == [("drain", 3.0)]
             release.set()
@@ -346,4 +358,5 @@ async def check_rule_shutdown(
             assert calls == [("drain", 3.0)] + [("dispose",)] * engines
     finally:
         release.set()
-        await asyncio.gather(exiting, return_exceptions=True)
+        running.cancel()
+        await asyncio.gather(exiting, running, return_exceptions=True)

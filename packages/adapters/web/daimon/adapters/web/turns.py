@@ -75,9 +75,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.tenants import get_turn_cap
 from daimon.core.stores.thread_sessions import (
-    clear_active_turn,
     get_live_thread_session,
-    mark_turn_active,
 )
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
@@ -93,6 +91,7 @@ from daimon.core.turn.admission import (
     admit,
     backend_facts,
 )
+from daimon.core.turn.bookkeeping import TurnMarker, release_turn_marker, write_turn_marker
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import (
     SessionAgentMismatch,
@@ -254,8 +253,13 @@ class WebTurns:
         await self.cards.deny_open(thread_id, clicker)
         return True
 
-    async def drain(self, timeout_s: float) -> None:
-        """Let running turns finish, then stop the rest."""
+    async def drain(self, timeout_s: float, stop_grace_s: float = 10) -> None:
+        """Let running turns finish, then stop the rest.
+
+        A turn that has not stopped after `stop_grace_s` is cancelled and keeps its marker:
+        its session may still run, and the next start's sweep interrupts it.
+        """
+        self.deps.running_turns.begin_shutdown()
         self.draining = True
         await self.cards.deny_all_open()
         if self._tasks:
@@ -263,9 +267,9 @@ class WebTurns:
         for cancel in self._cancels.values():
             cancel.set()
         if self._tasks:
-            await asyncio.wait(set(self._tasks), timeout=10)
-        for task in set(self._tasks):
-            task.cancel()
+            await asyncio.wait(set(self._tasks), timeout=stop_grace_s)
+        # Waited for: each releases its marker while the database is still open.
+        await self.deps.running_turns.cancel_for_shutdown(self._tasks, timeout=5)
 
     async def _run(
         self,
@@ -492,7 +496,7 @@ class WebTurns:
             await record_turn_card_message(
                 session, id=intent.id, message_id=str(lifecycle.reply_id)
             )
-        markers: set[uuid.UUID] = set()
+        marker = TurnMarker(str(lifecycle.reply_id))
         try:
             slot = await wait_for_slot(
                 cancel,
@@ -523,16 +527,22 @@ class WebTurns:
                     admission,
                     lifecycle,
                     cancel,
-                    markers,
+                    marker,
                     selected_node,
                     wake,
                     queued,
                 )
         finally:
-            async with self.sessionmaker.begin() as session:
-                await retire_turn_card_intent(session, id=intent.id, expected_message_id=None)
-                for mapping_id in markers:
-                    await clear_active_turn(session, id=mapping_id)
+            try:
+                async with self.sessionmaker.begin() as session:
+                    await retire_turn_card_intent(session, id=intent.id, expected_message_id=None)
+            finally:
+                await release_turn_marker(
+                    self.sessionmaker,
+                    deps.running_turns,
+                    marker,
+                    turn_finished=lifecycle.turn_finished,
+                )
 
     async def _check_responder(self, wake: TaskContinuationRow, admission: Admission) -> None:
         """Refuse a wake whose chat another agent answers now."""
@@ -564,7 +574,7 @@ class WebTurns:
         admission: Admission,
         lifecycle: WebTurnLifecycle,
         cancel: asyncio.Event,
-        markers: set[uuid.UUID],
+        marker: TurnMarker,
         selected_node: str | None,
         wake: ContinuationReason | None,
         queued: TaskContinuationRow | None,
@@ -595,16 +605,14 @@ class WebTurns:
             )
             return
         if prepared.mapping_id is not None:
-            async with self.sessionmaker.begin() as session:
-                await mark_turn_active(
-                    session,
-                    id=prepared.mapping_id,
-                    active_turn_message_id=str(lifecycle.reply_id),
-                    active_turn_channel_id=key,
-                    now=datetime.now(UTC),
-                    deadline=deadline,
-                )
-            markers.add(prepared.mapping_id)
+            await write_turn_marker(
+                self.sessionmaker,
+                marker,
+                prepared.mapping_id,
+                channel_id=key,
+                now=datetime.now(UTC),
+                deadline=deadline,
+            )
         prefix, images = await attachment_prompt(
             self.sessionmaker,
             tenant_id=tenant_id,
@@ -705,7 +713,7 @@ class WebTurns:
                 confirm_write=self.cards.hook(
                     thread_id=thread.id, lifecycle=lambda: lifecycle, subject=principal.subject
                 ),
-                active_turn_message_id=str(lifecycle.reply_id),
+                marker=marker,
             )
         if (observation := current_outcome.get()) is not None:
             lifecycle.cost_usd = observation.billed_cost(deps.markup)

@@ -1,9 +1,11 @@
-"""Orphan marker recovery keeps an unconfirmed MA session out of reuse."""
+"""A turn's marker through its one write and one release, and orphan recovery, which keeps an
+unconfirmed MA session out of reuse."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from daimon.core.stores.thread_sessions import (
@@ -13,9 +15,17 @@ from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
     mark_turn_active,
 )
-from daimon.core.turn.bookkeeping import orphan_scope, recover_orphan_marker
+from daimon.core.turn.bookkeeping import (
+    TurnMarker,
+    orphan_scope,
+    recover_orphan_marker,
+    release_turn_marker,
+    write_turn_marker,
+)
+from daimon.core.turn.running import RunningTurns
 from daimon.testing.builders import new_thread_session
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.db_faults import connection_refused
+from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -151,3 +161,66 @@ async def test_orphan_scope_names_the_sweep_and_needs_an_account(
     assert scope is not None and scope.authorization_id == f"{platform}-orphan-sweep"
     assert scope.account_id == str(account.id) and scope.principal_id == "daimon"
     assert orphan_scope(row.model_copy(update={"account_id": None}), platform=platform) is None
+
+
+async def _write(factory: async_sessionmaker[AsyncSession], marker: TurnMarker, id: UUID) -> None:
+    now = datetime.now(UTC)
+    await write_turn_marker(factory, marker, id, now=now, deadline=now + timedelta(minutes=45))
+
+
+@pytest.mark.parametrize(
+    "ends_first",
+    [
+        "earlier-writer",
+        pytest.param(
+            "later-writer",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="one marker slot per record",
+            ),
+        ),
+    ],
+)
+async def test_a_running_turns_record_names_a_marker_when_another_turn_there_ends(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    ends_first: str,
+) -> None:
+    """A Discord form and a mention may run on one record at once (`wizard_submit.py`)."""
+    record = await make_thread_session(db_session, tenant=await make_tenant(db_session))
+    await db_session.commit()
+    earlier, later = TurnMarker("earlier-card"), TurnMarker("later-card")
+    await _write(db_session_factory, earlier, record.id)
+    await _write(db_session_factory, later, record.id)
+
+    ended = earlier if ends_first == "earlier-writer" else later
+    await release_turn_marker(db_session_factory, RunningTurns(), ended, turn_finished=False)
+
+    async with db_session_factory() as session:
+        after = await get_thread_session_by_id(session, id=record.id)
+    if after is None:
+        pytest.fail("the record is gone")
+    assert after.active_turn_message_id is not None, "the other turn still runs there"
+
+
+async def test_a_refused_connection_for_one_record_still_releases_the_other(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    records = [
+        await make_thread_session(db_session, tenant=tenant, thread_id=f"refused-{n}")
+        for n in range(2)
+    ]
+    await db_session.commit()
+    marker = TurnMarker("card-1")
+    for record in records:
+        await _write(db_session_factory, marker, record.id)
+
+    with connection_refused() as refused, pytest.raises(ConnectionRefusedError):
+        await release_turn_marker(db_session_factory, RunningTurns(), marker, turn_finished=False)
+
+    assert refused == ["connection"]
+    async with db_session_factory() as session:
+        after = [await get_thread_session_by_id(session, id=record.id) for record in records]
+    assert sorted(str(row and row.active_turn_message_id) for row in after) == ["None", "card-1"]

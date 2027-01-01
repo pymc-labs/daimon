@@ -678,6 +678,7 @@ class DiscordTurnLifecycle(OutputGate):
         self._terminal_shown: bool = False
         # The card finished for an answer that then did not go up, or only in part.
         self._answer_lost: bool = False
+        self._turn_finished = False
         self._cancel_view = cancel_view
         self._on_first_post = on_first_post
         self._on_replacement = on_replacement
@@ -1609,6 +1610,7 @@ class DiscordTurnLifecycle(OutputGate):
                 self._skip_terminal()
                 return
             await self._deliver_success(state)
+            self._turn_finished = self.outcome_shown and not self._card_discard_failed
         finally:
             self._mark_ended()
             self._card_writes.queue_repair()
@@ -2158,6 +2160,13 @@ class DiscordTurnLifecycle(OutputGate):
         """Whether the person sees how the turn ended. A card can have `ended` for an answer
         that was then not sent."""
         return self._terminal_shown and not self._answer_lost
+
+    @property
+    def turn_finished(self) -> bool:
+        """Whether the provider finished the turn (an answer, tools only, a confirmed stop)
+        and the person has it. A failure notice, as at the time limit, does not say so; an
+        answer that did not arrive yet is the next start's to deliver."""
+        return self._turn_finished
 
     @property
     def first_post_attempted(self) -> bool:

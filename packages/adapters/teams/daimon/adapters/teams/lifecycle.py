@@ -272,6 +272,7 @@ class TeamsTurnLifecycle(OutputGate):
         # The card no longer shows a live turn, so the boot sweep must not
         # touch it: its card intent can retire.
         self.card_closed = False
+        self._provider_finished = False
         # The first answer message: the card itself unless a ping posted it fresh.
         self._answer_id: str | None = None
         # Each answer message's text as on screen, for later edits.
@@ -652,6 +653,13 @@ class TeamsTurnLifecycle(OutputGate):
             return True
         return bool(skip)
 
+    @property
+    def turn_finished(self) -> bool:
+        """Whether the provider finished the turn (an answer, tools only, a confirmed stop)
+        and the person has it. A failure notice, as at the time limit, does not say so; an
+        answer that did not arrive yet is the next start's to deliver."""
+        return self._provider_finished and self.card_closed
+
     async def on_terminal_success(self, state: TurnState) -> None:
         """Replace the card with the answer; overflow follows as new messages.
 
@@ -659,6 +667,7 @@ class TeamsTurnLifecycle(OutputGate):
         ran and billed. `final_message_id` stays None so the watermark cannot
         pass an answer nobody saw.
         """
+        self._provider_finished = True
         self._note_tools(state)
         self._terminal = True
         await self._settle_stopping()
@@ -783,7 +792,8 @@ class TeamsTurnLifecycle(OutputGate):
     async def _retire_card(self) -> None:
         """Point the card at the answer posted below it; best effort, the answer landed."""
         try:
-            await self._edit(card.notice_card(card.ANSWERED_BELOW, error=False), self._message_id)
+            retired = card.notice_card(card.ANSWERED_BELOW, error=False)
+            await self._edit(retired, self._message_id, "notice")
         except TEAMS_SEND_ERRORS:
             log.warning("teams.turn.card_retire_failed", exc_info=True)
         # Closed either way: the boot sweep must not mark an answered turn interrupted.

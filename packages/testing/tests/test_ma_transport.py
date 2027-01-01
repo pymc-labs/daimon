@@ -588,7 +588,7 @@ async def test_existing_slack_transport_fake_records_post_edit_and_reaction() ->
     from slack_sdk.web.async_client import AsyncWebClient
 
     with aioresponses() as mock:
-        helpers._register_slack_defaults(mock)
+        helpers.register_slack_defaults(mock)
         existing = helpers.FakeSlackWebClient(client=AsyncWebClient(token="xoxb-test"), mock=mock)
         recorder = EffectRecorder()
         client = cast(Any, RecordingPlatformClient(existing.client, recorder, platform="slack"))

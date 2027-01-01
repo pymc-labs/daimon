@@ -228,7 +228,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
                 )
             finally:
                 listener.cancel()
-                await deps.provider_clients.aclose()
+                await finish_cleanup(deps.running_turns.close, deps.provider_clients.aclose)
     finally:
         await finish_cleanup(
             drain_outcomes,

@@ -15,9 +15,11 @@ faked at the transport (`fake_slack_web_client`), never method-mocked.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
@@ -41,20 +43,28 @@ from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import ContinuationReason, Role, TaskContinuationRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.task_continuations import get_continuation, list_pending_continuations
+from daimon.core.stores.thread_sessions import (
+    list_orphaned_turns,
+    mark_turn_active,
+    transfer_active_turn,
+)
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.turn.admission import AdmissionDenied
+from daimon.core.turn.bookkeeping import TurnMarker
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.errors import SHELL_UNATTENDED
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
 from daimon.core.turn_hold import RequesterOrg
-from daimon.testing.factories import make_tenant
+from daimon.testing.db_faults import MARK_TURN, connection_refused, database_refuses
+from daimon.testing.factories import make_tenant, make_thread_session
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import shown_text
@@ -880,7 +890,11 @@ async def _run_continuation_with_card_intent(
     *,
     workspace_id: str,
     run_action: Any,
+    recorded: bool = False,
+    marked_by: str | None = None,
 ) -> tuple[SlackApp, uuid.UUID | None, BaseException | None]:
+    """`recorded` binds the turn to a stored session record, which it marks; another turn's
+    message `marked_by` already does."""
     tenant = await make_tenant(db_session, platform="slack", workspace_id=workspace_id)
     await tenant_ledger.insert_entry(
         db_session,
@@ -890,6 +904,15 @@ async def _run_continuation_with_card_intent(
         idempotency_key=f"trial:{tenant.id}",
     )
     requester = await _get_or_create_platform_principal(db_session, tenant_id=tenant.id)
+    record = (
+        await make_thread_session(db_session, tenant=tenant, platform="slack", thread_id=_THREAD_ID)
+        if recorded
+        else None
+    )
+    if record is not None and marked_by is not None:
+        await mark_turn_active(
+            db_session, id=record.id, active_turn_message_id=marked_by, now=datetime.now(UTC)
+        )
     await db_session.commit()
     app = _make_app(db_session_factory, tenant_id_str=str(tenant.id))
     row = _make_continuation_row(
@@ -907,7 +930,9 @@ async def _run_continuation_with_card_intent(
     ):
         resolve_agent.return_value = _AGENT_ID
         resolve_env.return_value = _ENV_ID
-        bind.return_value = _prepared_turn(account_id=requester.account_id)
+        bind.return_value = replace(
+            _prepared_turn(account_id=requester.account_id), mapping_id=record and record.id
+        )
         run_turn.side_effect = run_action
         try:
             await app._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
@@ -1111,6 +1136,7 @@ async def test_continuation_recovery_lifecycle_terminal_render_retires_intent(
     fake_slack_web_client: Any,
 ) -> None:
     async def recover_then_finish(*_args: Any, **kwargs: Any) -> RunOutcome:
+        assert kwargs["lifecycle"].status_ts == "1000000000.000001"
         recovery_lifecycle = kwargs["recovery_lifecycle"](asyncio.Event())
         await recovery_lifecycle.on_terminal_failure(
             TurnState(), RuntimeError("recovered turn failed")
@@ -1526,3 +1552,122 @@ async def test_job_completion_fails_closed_before_preparation(
                 attended=False,
             )
         bind.assert_not_awaited()
+
+
+async def _marked(factory: async_sessionmaker[AsyncSession]) -> list[tuple[str, str | None]]:
+    async with factory() as session:
+        rows = await list_orphaned_turns(session, platform="slack")
+    return [(row.ma_session_id, row.active_turn_message_id) for row in rows]
+
+
+async def test_a_continuation_that_fails_before_its_turn_starts_leaves_the_thread_free(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    async def unused_turn(*_args: Any, **_kwargs: Any) -> RunOutcome:
+        pytest.fail("the turn has no origin to run under")
+
+    with database_refuses("INSERT INTO turn_origins", after=MARK_TURN) as refused:
+        _, _, error = await _run_continuation_with_card_intent(
+            db_session,
+            db_session_factory,
+            fake_slack_web_client,
+            workspace_id="T_CONT_ORIGIN_REFUSED",
+            run_action=unused_turn,
+            recorded=True,
+        )
+    assert isinstance(error, OperationalError)
+    assert refused, "the origin is written after the marker"
+    assert await _marked(db_session_factory) == []
+
+
+async def test_a_continuation_that_moved_to_a_new_session_leaves_the_thread_free(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    running: list[str] = []
+
+    async def recover_then_finish(_deps: Any, prepared: PreparedTurn, **kwargs: Any) -> RunOutcome:
+        async with db_session_factory.begin() as session:
+            fresh = await make_thread_session(
+                session, platform="slack", thread_id="moved", ma_session_id="sess_fresh"
+            )
+            assert prepared.mapping_id is not None
+            marker: TurnMarker = kwargs["marker"]
+            assert marker.message_id == kwargs["lifecycle"].status_ts
+            marker.records.add(fresh.id)
+            await transfer_active_turn(
+                session,
+                from_id=prepared.mapping_id,
+                to_id=fresh.id,
+                expected_message_id=marker.message_id,
+            )
+        running.extend(session_id for session_id, _ in await _marked(db_session_factory))
+        return RunOutcome(
+            state=TurnState(), ma_session_id="sess_fresh", mapping_id=fresh.id, recovered=True
+        )
+
+    _, _, error = await _run_continuation_with_card_intent(
+        db_session,
+        db_session_factory,
+        fake_slack_web_client,
+        workspace_id="T_CONT_MOVED",
+        run_action=recover_then_finish,
+        recorded=True,
+    )
+    assert error is None
+    assert running == ["sess_fresh"]
+    assert await _marked(db_session_factory) == []
+
+
+async def test_a_continuation_that_never_wrote_its_marker_leaves_another_turns(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    async def unused_turn(*_args: Any, **_kwargs: Any) -> RunOutcome:
+        pytest.fail("the turn never marked its record")
+
+    with database_refuses(MARK_TURN, after="INSERT INTO turn_card_intents") as refused:
+        _, _, error = await _run_continuation_with_card_intent(
+            db_session,
+            db_session_factory,
+            fake_slack_web_client,
+            workspace_id="T_CONT_MARK_REFUSED",
+            run_action=unused_turn,
+            recorded=True,
+            marked_by="the-other-card",
+        )
+    assert isinstance(error, OperationalError)
+    assert refused == [MARK_TURN]
+    assert [message for _, message in await _marked(db_session_factory)] == ["the-other-card"]
+
+
+async def test_a_continuation_whose_card_cannot_be_retired_still_leaves_the_thread_free(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """The connection for the card's row is refused once the turn has shown its ending."""
+
+    refused: list[list[str]] = []
+
+    async def end_then_fail(*_args: Any, **kwargs: Any) -> RunOutcome:
+        await kwargs["lifecycle"].on_terminal_failure(TurnState(), RuntimeError("ended"))
+        refused.append(faults.enter_context(connection_refused(after="DELETE FROM turn_origins")))
+        raise RuntimeError("raised after terminal render")
+
+    with contextlib.ExitStack() as faults:
+        _, intent_id, error = await _run_continuation_with_card_intent(
+            db_session,
+            db_session_factory,
+            fake_slack_web_client,
+            workspace_id="T_CONT_RETIRE_REFUSED",
+            run_action=end_then_fail,
+            recorded=True,
+        )
+    assert isinstance(error, ConnectionRefusedError)
+    assert refused == [["connection"]] and intent_id is not None, "the card was not retired"
+    assert await _marked(db_session_factory) == []
