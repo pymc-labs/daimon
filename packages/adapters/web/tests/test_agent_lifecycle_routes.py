@@ -10,8 +10,12 @@ import pytest
 from daimon.adapters.web import agent_lifecycle as web_lifecycle
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.authz import Subject
+from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.platform_names import ChannelSighting
 from daimon.core.stores import agent_owners, agent_tool_rules, web_audit
+from daimon.core.stores.platform_names import upsert_channel_names
+from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -80,6 +84,76 @@ async def test_an_admin_archives_an_agent(
     async with db_session_factory() as session:
         rows = await web_audit.list_recent(session, tenant_id=owner.tenant_id)
     assert [(r.action, r.target) for r in rows] == [("Archived agent", "helper")]
+
+
+async def test_archiving_an_agent_a_space_may_use_says_what_to_do_first(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    agents, owner, other = await agent_people(db_session)
+    await make_admin(db_session_factory, other)
+    await save_space_agents(db_session, tenant_id=owner.tenant_id, agents={"Acme": "helper"})
+    await db_session.commit()
+    archived = _archiving(agents)
+    token = await sign_in_token(db_session_factory, other)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        res = await client.post("/api/agents/ag_w/archive", headers=OWN)
+    assert (res.status_code, res.json()["detail"]) == (
+        409,
+        "This agent can't be archived yet. It answers for the Space 'Acme'. Change the Space's "
+        "agent first. Whoever runs Daimon can do that.",
+    )
+    assert archived == []
+    async with db_session_factory() as session:
+        assert await web_audit.list_recent(session, tenant_id=owner.tenant_id) == []
+
+
+@pytest.mark.parametrize(
+    ("readable", "status", "said"),
+    [
+        (
+            True,
+            422,
+            "This agent can't be archived yet. It answers for the Space 'Acme'. Change "
+            "the Space's agent first. Whoever runs Daimon can do that.",
+        ),
+        (False, 503, "The access settings could not be read. Try again later."),
+    ],
+    ids=["a Space names it", "unreadable settings"],
+)
+async def test_retiring_a_channel_copy_a_space_may_use_says_what_to_do_first(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    readable: bool,
+    status: int,
+    said: str,
+) -> None:
+    agents, owner, other = await agent_people(db_session)
+    agents.agent = agents.agent.model_copy(
+        update={"metadata": {**agents.agent.metadata, MA_METADATA_KEY_CHANNEL_COPY: "c1"}}
+    )
+    await make_admin(db_session_factory, other)
+    await upsert_channel_names(
+        db_session,
+        tenant_id=owner.tenant_id,
+        platform="discord",
+        names={"c1": ChannelSighting("general")},
+    )
+    if readable:
+        await save_space_agents(db_session, tenant_id=owner.tenant_id, agents={"Acme": "helper"})
+    else:
+        await save_unreadable_policy(db_session, tenant_id=owner.tenant_id)
+    await db_session.commit()
+    archived = _archiving(agents)
+    token = await sign_in_token(db_session_factory, other)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        res = await client.post(
+            "/api/channels/c1/channel-copy/retire",
+            json={"name": "helper", "agent_id": "ag_w"},
+            headers=OWN,
+        )
+    assert (res.status_code, res.json()["detail"]) == (status, said)
+    assert archived == []
 
 
 async def test_an_owner_who_is_not_an_admin_cannot_archive_or_copy(

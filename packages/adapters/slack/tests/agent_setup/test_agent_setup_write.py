@@ -33,6 +33,7 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     NotHandled,
@@ -189,6 +190,55 @@ def _make_failing_store_archive_handler() -> Callable[[httpx.Request], httpx.Res
         raise NotHandled
 
     return handler
+
+
+@pytest.mark.parametrize(
+    ("readable", "said"),
+    [
+        (
+            True,
+            "This agent can't be archived yet. It answers for the Space 'Acme'. Change "
+            "the Space's agent first. Whoever runs Daimon can do that.",
+        ),
+        (
+            False,
+            "The access settings here could not be read, so nothing was archived. Ask an admin to "
+            "check them.",
+        ),
+    ],
+    ids=["a Space names it", "unreadable settings"],
+)
+async def test_delete_agent_refuses_an_agent_a_space_may_use(
+    db_session, db_session_factory, readable: bool, said: str
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack", workspace_id="T_DELETE_SPACE")
+    if readable:
+        await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "doomed"})
+    else:
+        await save_unreadable_policy(db_session, tenant_id=tenant.id)
+    await db_session.commit()
+    archive, archived = make_archive_agent_handler(), list[str]()
+
+    def on_archive(request: httpx.Request) -> httpx.Response:
+        done = archive(request)
+        archived.append(request.url.path)
+        return done
+
+    client = build_fake_anthropic(combine_handlers(on_archive, make_fake_ma_handler()))
+    await client.beta.agents.create(
+        name="doomed",
+        model="claude-sonnet-4-6",
+        metadata={"daimon_tenant": str(tenant.id), "daimon_name": "doomed"},
+    )
+    runtime = MagicMock(spec=SlackRuntime)
+    runtime.anthropic = client
+    runtime.sessionmaker = db_session_factory
+
+    with pytest.raises(DaimonError) as refused:
+        await write_mod.delete_agent(runtime, tenant_id=tenant.id, name="doomed")
+
+    assert str(refused.value) == said
+    assert archived == []
 
 
 async def test_delete_agent_succeeds_when_store_archive_fails(
