@@ -14,7 +14,7 @@ _RECORDINGS = {
     "packages/adapters/mcp/tests/identity_relay_methods_wire.jsonl": "4426686c4493cd92f1eb4a3b0b4bc6b059bd8133fe1a405f0d10d61b4271caec",
     "packages/adapters/mcp/tests/identity_relay_parser_wire.jsonl": "e7140435c901222016f44904b76f56a19a216333e5ba3a0b567d4238d04d54c1",
     "packages/adapters/mcp/tests/identity_relay_special_wire.jsonl": "4166217e3854eb4ea5ed900037bcd0a256066e1c62b1ae71acb2f2abb854d620",
-    "packages/adapters/mcp/tests/identity_relay_sql.json": "5ee8f280120e2f4e6dd66df2b01d6938e68b13b063cdd264be7854e307150cda",
+    "packages/adapters/mcp/tests/identity_relay_sql.json": "96e6f3e686e1c7c8dc2a6ba709084806f938d857cbbc9127f3712d51e3dc5a5b",
     "packages/adapters/mcp/tests/identity_relay_watch_poll_wire.jsonl": "f456dac2b03035f7ce2ff032e824cf792c666545fbbf31c9dac26bea9e9ab834",
     "packages/adapters/mcp/tests/identity_relay_watch_row.json": "c5729419026225c3b8039705360e764b701ca98f54571d36d9218a852c3cd7a7",
     "packages/adapters/mcp/tests/identity_relay_watch_row_ended.json": "c5729419026225c3b8039705360e764b701ca98f54571d36d9218a852c3cd7a7",

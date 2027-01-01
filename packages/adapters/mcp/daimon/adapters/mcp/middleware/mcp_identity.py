@@ -26,14 +26,20 @@ import functools
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypedDict, cast
 from weakref import WeakSet
 
 import structlog
-from daimon.adapters.mcp.auth.resolver import AuthIdentity, resolve_role
+from daimon.adapters.mcp.auth.resolver import (
+    AuthIdentity,
+    contained_identity_from_claims,
+    resolve_role,
+)
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    CONTAINED_GRANT_KEY,
     EVAL_ITEM_CLAIM,
     FOREIGN_HOME_CLAIM,
     SCOPES_CLAIM,
@@ -63,10 +69,12 @@ from daimon.core.admin_authority import AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
+from daimon.core.contained_run import ContainedGrant, parse_contained_claim
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import (
     ACTION_STEP_CLAIM,
+    CONTAINED_CLAIM,
     CONTENT_FREE_CLAIM,
     HOST_BUILTINS_CLAIM,
     ISOLATED_CLAIM,
@@ -514,6 +522,15 @@ class IdentityMiddleware(Middleware):
                 or signed_uuid("execution_id") is None
             ):
                 raise AuthorizationError("malformed routine start kind")
+            if CONTAINED_CLAIM in _token.claims and (
+                parse_contained_claim(_token.claims[CONTAINED_CLAIM]) is None
+                or "confirmed_call" in _token.claims
+                or not isinstance(
+                    verified := _token.claims.get(CONTAINED_GRANT_KEY), ContainedGrant
+                )
+                or verified.binding is None
+            ):
+                raise AuthorizationError("malformed contained binding")
 
         # Keep chat execution identity separate from external agent credentials:
         # agent_id controls tool visibility and several authorization gates.
@@ -569,7 +586,7 @@ class IdentityMiddleware(Middleware):
         elif platform in {"discord", "slack", "teams"}:
             is_admin = False
             role = Role.USER
-        hold = _hold_from_claims(_token.claims if _token else {})
+        hold = hold_from_claims(_token.claims if _token else {})
         raw_foreign_home = _token.claims.get(FOREIGN_HOME_CLAIM) if _token else None
         foreign_home_id = raw_foreign_home if isinstance(raw_foreign_home, str) else None
         # An Action step's own-tool call runs as its person, never with admin standing.
@@ -604,6 +621,11 @@ class IdentityMiddleware(Middleware):
                 # Only a chat credential lists its toolset's names (`search_transform`).
                 daimon_tools = enabled
 
+        contained_claim = (
+            parse_contained_claim(_token.claims.get(CONTAINED_CLAIM)) if _token else None
+        )
+        raw_grant = _token.claims.get(CONTAINED_GRANT_KEY) if _token else None
+        contained_grant = raw_grant if isinstance(raw_grant, ContainedGrant) else None
         identity = AuthIdentity(
             routine_id=signed_uuid("routine_id"),
             routine_started_private=(
@@ -671,14 +693,36 @@ class IdentityMiddleware(Middleware):
             daimon_tools=daimon_tools,
             new_own_tools=new_own_tools,
             action_step=action_step,
+            contained_claim=contained_claim,
+            contained_grant=contained_grant,
             content_free=(_token is not None and _token.claims.get(CONTENT_FREE_CLAIM) is True),
             isolated=agent_id is None
             and not action_step
             and await self._is_isolated(
                 context, _token.claims if _token else {}, tenant_id, chat_agent_id
             ),
-            **_token_fields(_token.claims if _token else {}),
+            **token_fields(_token.claims if _token else {}),
         )
+        if contained_claim is not None and contained_grant is not None and _token is not None:
+            bound = contained_identity_from_claims(_token.claims, contained_grant)
+            if bound is None:
+                raise AuthorizationError("contained credential binding changed")
+            identity = replace(
+                bound,
+                role=identity.role,
+                is_admin=identity.is_admin,
+                is_platform_admin=identity.is_platform_admin,
+                verified_role_ids=identity.verified_role_ids,
+                platform_user_id=identity.platform_user_id,
+                external_id=identity.external_id,
+                anthropic_disabled=identity.anthropic_disabled,
+                host_builtins=identity.host_builtins,
+                slack_turn_context_id=identity.slack_turn_context_id,
+                seal_ids=identity.seal_ids,
+                daimon_tools=identity.daimon_tools,
+                new_own_tools=identity.new_own_tools,
+                isolated=identity.isolated,
+            )
         await fastmcp_ctx.set_state("auth", identity, serializable=False)
         if context.method == "tools/call":
             # A proxied `call_tool` re-enters this middleware with the inner
@@ -761,6 +805,9 @@ class IdentityMiddleware(Middleware):
     ) -> object:
         if context.method not in {"tools/call", "resources/read", "prompts/get"}:
             return await call_next(context)
+        if identity.contained_claim is not None:
+            # Nobody is asked for a contained run: the capability gate decides from its grant.
+            return await self._run_backend(context, call_next, identity)
         if identity.confirmed_call_id is not None:
             # A one-shot credential runs only its approved call (`host_call_gate`).
             gate = self._require_host_call_gate()
@@ -948,7 +995,7 @@ def _called_tool(message: object) -> tuple[str, bool]:
     return (inner, True) if isinstance(inner, str) else (name, False)
 
 
-def _hold_from_claims(claims: Mapping[str, object]) -> TurnHold | None:
+def hold_from_claims(claims: Mapping[str, object]) -> TurnHold | None:
     """The hold the verifier admitted, or None. An unreadable claim is refused."""
     raw = claims.get(HOLD_CLAIM)
     if raw is None:
@@ -971,7 +1018,7 @@ class _TokenFields(TypedDict):
 _TOKEN_KINDS: dict[str, McpTokenKind] = {"agent": "agent", "operator": "operator", "cli": "cli"}
 
 
-def _token_fields(claims: Mapping[str, object]) -> _TokenFields:
+def token_fields(claims: Mapping[str, object]) -> _TokenFields:
     """The registry-row fields the verifier stashed; absent for jti-less tokens."""
     kind = claims.get(TOKEN_KIND_CLAIM)
     jti = claims.get(TOKEN_JTI_CLAIM)

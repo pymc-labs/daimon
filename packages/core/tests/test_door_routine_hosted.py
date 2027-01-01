@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
-from daimon.adapters.mcp.connector_relay import _run_credential, relay_turn
+from daimon.adapters.mcp.connector_relay import relay_turn, run_credential
 from daimon.adapters.mcp.provider_signing import SignedRefused
 from daimon.core import door_decision, door_routine
 from daimon.core._models import LeadIntakeExecution, Routine
@@ -27,6 +27,7 @@ from daimon.core.connections.agent_use import AgentTurn, AgentUse
 from daimon.core.door_private_execution import (
     CLAUDE_PRIVATE_EXECUTION,
     HOSTED_PRIVATE_EXECUTION,
+    _hosted_agent_reads,  # pyright: ignore[reportPrivateUsage]
     private_execution_port,
 )
 from daimon.core.door_registration import eligible_door_registrations
@@ -67,7 +68,8 @@ from .test_signed_evidence import ASKER
 
 
 def test_hosted_saved_agent_rule_is_shared_by_both_door_ports() -> None:
-    assert "hosted_saved_agent_allowed(" in inspect.getsource(HOSTED_PRIVATE_EXECUTION.records)
+    assert "_hosted_agent_reads(" in inspect.getsource(HOSTED_PRIVATE_EXECUTION.records)
+    assert "hosted_saved_agent_allowed(" in inspect.getsource(_hosted_agent_reads)
     assert "hosted_saved_agent_allowed(" in inspect.getsource(door_routine._decide_unattended_room)
 
 
@@ -195,7 +197,7 @@ async def _hosted_fire(
         settings=settings,
     ).verify_token(token)
     assert access is not None
-    found = _run_credential(
+    found = run_credential(
         access.claims,
         relay_turn(access.claims),
         setup.origin.thread_id,

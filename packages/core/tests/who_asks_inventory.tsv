@@ -88,12 +88,16 @@ packages/adapters/web/daimon/adapters/web/routines.py|place_agent|answering|1|pl
 packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|1|other||this call does not choose a person-facing room answer
 packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|2|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/admin_authority.py|_attest|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/agent_convert.py|convert_agent_to_anthropic|_move_rows|1|owed||a saved Space the conversion would leave without its agent is moved or refused before rollout
 packages/core/daimon/core/agent_convert.py|convert_agent_to_anthropic|resolve|1|other||this call does not choose a person-facing room answer
-packages/core/daimon/core/agent_lifecycle.py|archive_agent_and_cleanup|_forget_archived_agent|1|owed||archiving an agent that a Space names is refused or settled before rollout
+packages/core/daimon/core/agent_convert.py|convert_agent_to_daimon|_move_rows|1|owed||a saved Space the conversion would leave without its agent is moved or refused before rollout
+packages/core/daimon/core/agent_lifecycle.py|agent_creation|_discard_created|1|owed||a Space may name the new agent before its set-up fails: hold rollout until creation cannot expose an unfinished agent
+packages/core/daimon/core/agent_lifecycle.py|archive_agent_and_cleanup|_forget_archived_agent|1|other||runs only after refuse_archive_of_a_spaces_agent; it clears an archived agent's names and chooses no answer
 packages/core/daimon/core/agent_details.py|load_agent_details|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/agent_details.py|load_agent_details|load_rule_viewer|1|person|person|the asking person determines the routed answer or access
 packages/core/daimon/core/agent_details.py|load_agent_details|resolve|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/agent_fork.py|_copy_owned_agent|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/agent_rename.py|rename_user_agent|_archive_retired|1|owed||a saved Space the replacement would leave without its agent is moved or refused before rollout
 packages/core/daimon/core/anthropic_guard.py|guard_selfhosted_channel|answering_agent|1|person|caller_id|the asking person determines the routed answer or access
 packages/core/daimon/core/channel_audience.py|_is_internal|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/channel_backend.py|answering_agent|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
@@ -108,6 +112,7 @@ packages/core/daimon/core/channel_overview.py|load_channel_overview|resolve|1|pl
 packages/core/daimon/core/channel_rules.py|_channel_agent|answering|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/channel_skills.py|add_skill_to_channel|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/channel_skills.py|add_skill_to_channel|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/contained_run.py|definition_now|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/connections/could_ask.py|_still_answering|answering|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/defaults/owned.py|builtin_record_name|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/defaults/owned.py|reconcile_owned_environment|resolve|1|other||this call does not choose a person-facing room answer

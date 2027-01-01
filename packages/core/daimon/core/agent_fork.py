@@ -26,7 +26,7 @@ from anthropic import APIError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_lifecycle
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
-from daimon.core.agent_identity import queue_agent_face
+from daimon.core.agent_identity import queue_agent_face as queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.authz import Action, Subject, authorize, build_agent_ref

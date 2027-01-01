@@ -9,7 +9,9 @@
     "for, to drop its rule and default there with it; while its rule or a default",
     "names anywhere else, the call is refused. The channel keeps its rule, so nothing",
     "answers there afterwards. ``expected_ma_agent_id`` guards against a namesake",
-    "made since the agent was listed."
+    "made since the agent was listed. While the agent answers for a saved Space, the",
+    "call is refused: whoever runs Daimon must change the Space's agent first. If the",
+    "access settings can't be read, ask an admin to check them."
   ],
   "parameters": {
     "additionalProperties": false,

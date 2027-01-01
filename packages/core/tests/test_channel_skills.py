@@ -264,6 +264,13 @@ def test_a_turn_adds_only_skills_the_agent_lacks_and_may_run() -> None:
     assert [(s.skill_id, s.version) for s in picked] == [("skill_lib", "v1"), ("skill_own", "v1")]
 
 
+def test_live_channel_selection_uses_the_same_owner_filter() -> None:
+    rows = [_row("skill_own", "own", owner="shared"), _row("skill_other", "other", owner="other")]
+    agent = ma_agent(name="shared", skills=[])
+    picked = applicable_skills(rows, agent=agent, agent_names=("shared",), bodies=None)
+    assert [skill.skill_id for skill in picked] == ["skill_own"]
+
+
 def test_skills_left_to_the_loader_take_no_attached_slot() -> None:
     """Dynamic channel skills fill their own room under `LOADABLE_SKILL_CAP`; without the
     loader they attach as On, under `AGENT_SKILL_CAP` as before."""

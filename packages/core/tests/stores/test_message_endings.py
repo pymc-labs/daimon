@@ -21,9 +21,12 @@ from daimon.core.stores.message_endings import (
     Key,
     LiveFailure,
     MessageRows,
+    Now,
+    Owed,
     adopt,
     card_not_posted,
     clear_offer,
+    clear_stamp,
     confirm,
     decide,
     decide_at_card,
@@ -32,8 +35,13 @@ from daimon.core.stores.message_endings import (
     live_failure,
     record_taken,
     reserve_offer,
+    restore_stamp,
+    scan,
     silence,
     stamp,
+    standing,
+    still_owed,
+    still_waiting,
     take_over,
     uncertain,
 )
@@ -68,7 +76,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from .row_lock_race import run_behind
 
 
-def _table(name: str, *prefixes: str, tenant: bool = False) -> Table:
+def _table(
+    name: str, *prefixes: str, tenant: bool = False, more: tuple[Column[Any], ...] = ()
+) -> Table:
     first = [Column("tenant_id", Uuid, primary_key=True)] if tenant else []
     return Table(
         name,
@@ -87,6 +97,7 @@ def _table(name: str, *prefixes: str, tenant: bool = False) -> Table:
         Column("body", JSONB),
         Column("intent_id", Uuid[UUID]()),
         Column("flag", Boolean),
+        *more,
         prefixes=list(prefixes),
     )
 
@@ -106,6 +117,10 @@ ROWS = MessageRows(
 )
 BARE = MessageRows(table=T, key=("scope", "id"))
 SHARED_ROWS = MessageRows(table=SHARED, key=("scope", "id"), body="body", intent="intent_id")
+#: `scan` also needs the arrival time every platform's table has.
+SCANNED = _table(
+    "message_endings_scanned", "TEMPORARY", more=(Column("created_at", DateTime(timezone=True)),)
+)
 
 A, B, C = ("s", "a"), ("s", "b"), ("s", "c")
 OFFER, OTHER = UUID(int=1), UUID(int=2)
@@ -407,6 +422,57 @@ CASES: dict[str, Case] = {
             "decided": {"handled": True},
             "unmarked": {"offered_intent_id": None},
             "another offer": {"offered_intent_id": OTHER},
+        },
+    ),
+    "restore_stamp": Case(
+        start={**WAITING, "pass_seen_at": None},
+        run=lambda db, owner: restore_stamp(db, ROWS, A, me=ME, seen_at=LONG_AGO),
+        changed=True,
+        unchanged=False,
+        after={
+            "owner_key": ME,
+            "handled": False,
+            "ending": None,
+            "decided_at": None,
+            "shown_at": None,
+            "pass_seen_at": LONG_AGO,
+            "offered_intent_id": None,
+            "picker_id": None,
+            "body": BODY,
+            "intent_id": None,
+            "flag": True,
+        },
+        fenced=True,
+        broken={
+            "stamped since": {"pass_seen_at": JUST_NOW},
+            "decided": {"handled": True, "ending": "card"},
+            "not mine": {"owner_key": LIVE_WRITER},
+            "marked": {"offered_intent_id": OFFER},
+        },
+    ),
+    "clear_stamp": Case(
+        start=WAITING,
+        run=lambda db, owner: clear_stamp(db, ROWS, A, me=ME),
+        changed=True,
+        unchanged=False,
+        after={
+            "owner_key": ME,
+            "handled": False,
+            "ending": None,
+            "decided_at": None,
+            "shown_at": None,
+            "pass_seen_at": None,
+            "offered_intent_id": None,
+            "picker_id": None,
+            "body": BODY,
+            "intent_id": None,
+            "flag": True,
+        },
+        fenced=True,
+        broken={
+            "decided": {"handled": True, "ending": "card"},
+            "not mine": {"owner_key": LIVE_WRITER},
+            "marked": {"offered_intent_id": OFFER},
         },
     ),
     "take_over": Case(
@@ -1225,6 +1291,234 @@ async def test_what_a_stopped_owners_reply_took_is_still_recorded(db: AsyncSessi
     assert (row["handled"], row["ending"], row["owner_key"]) == (True, "taken", DEAD_WRITER)
 
 
+@pytest.fixture
+async def scanned(db: AsyncSession) -> AsyncSession:
+    connection = await db.connection()
+    await connection.run_sync(lambda sync: SCANNED.create(sync, checkfirst=False))
+    return db
+
+
+def _day(day: int) -> datetime:
+    return datetime(2026, 1, day, tzinfo=UTC)
+
+
+async def _scan(db: AsyncSession, rows: MessageRows) -> list[Owed]:
+    return await scan(db, rows, me=ME, scope=rows.table.c.scope == "s", window_s=WINDOW_S)
+
+
+async def test_the_scan_reads_what_is_owed_oldest_first(scanned: AsyncSession) -> None:
+    rows = MessageRows(table=SCANNED, key=("scope", "id"), body="body", extra=("id", "flag"))
+    late = {**OWED, "owner_key": DEAD_READER, "ending": "unknown", "created_at": _day(3)}
+    middle = {**MARKED, "owner_key": DEAD_WRITER, "pass_seen_at": JUST_NOW, "created_at": _day(2)}
+    early = {**WAITING, "pass_seen_at": None, "body": None, "created_at": _day(1)}
+    for key, row in ((A, late), (B, middle), (C, early)):
+        await _put(scanned, key, row, SCANNED)
+    assert await _scan(scanned, rows) == [
+        Owed(
+            key=("s", "c"),
+            owner_key=ME,
+            waiting=True,
+            ending=None,
+            decided_at=None,
+            marked=None,
+            stamped=False,
+            window_closed=False,
+            mine=True,
+            owner_writer=True,
+            body=None,
+            extra={"id": "c", "flag": True},
+        ),
+        Owed(
+            key=("s", "b"),
+            owner_key=DEAD_WRITER,
+            waiting=True,
+            ending=None,
+            decided_at=None,
+            marked=OFFER,
+            stamped=True,
+            window_closed=False,
+            mine=False,
+            owner_writer=True,
+            body={"text": "hi"},
+            extra={"id": "b", "flag": True},
+        ),
+        Owed(
+            key=("s", "a"),
+            owner_key=DEAD_READER,
+            waiting=False,
+            ending="unknown",
+            decided_at=LONG_AGO,
+            marked=None,
+            stamped=True,
+            window_closed=True,
+            mine=False,
+            owner_writer=False,
+            body={"text": "hi"},
+            extra={"id": "a", "flag": True},
+        ),
+    ]
+
+
+async def test_the_scan_puts_messages_of_one_moment_in_key_order(scanned: AsyncSession) -> None:
+    for key in (B, C, A):
+        await _put(scanned, key, {**WAITING, "created_at": _day(1)}, SCANNED)
+    found = await _scan(scanned, MessageRows(table=SCANNED, key=("scope", "id")))
+    assert [row.key for row in found] == [A, B, C]
+
+
+async def test_the_scan_reads_an_offer_of_my_own_whatever_i_am(scanned: AsyncSession) -> None:
+    await _me_is(scanned, mode="reader")
+    await _put(scanned, A, {**MARKED, "created_at": _day(1)}, SCANNED)
+    [row] = await _scan(scanned, MessageRows(table=SCANNED, key=("scope", "id")))
+    assert (row.key, row.marked, row.owner_writer) == (A, OFFER, False)
+
+
+async def test_the_scan_of_a_table_without_a_body_or_further_columns(scanned: AsyncSession) -> None:
+    await _put(scanned, A, {**WAITING, "created_at": _day(1)}, SCANNED)
+    [row] = await _scan(scanned, MessageRows(table=SCANNED, key=("scope", "id")))
+    assert (row.body, row.extra) == (None, {})
+
+
+@pytest.mark.parametrize(
+    ("key", "row"),
+    [
+        (A, {**WAITING, "picker_id": OTHER}),
+        (A, {**OWED, "shown_at": LONG_AGO}),
+        (A, {**OWED, "ending": "card"}),
+        (A, {**OWED, "ending": "taken"}),
+        (A, {**OWED, "ending": "expired"}),
+        (A, {**OWED, "ending": None}),
+        (A, {**WAITING, "owner_key": LIVE_WRITER}),
+        (A, {**OWED, "owner_key": LIVE_READER}),
+        (A, {**WAITING, "owner_key": None}),
+        (A, {**OWED, "owner_key": None}),
+        (A, {**WAITING, "owner_key": DEAD_READER}),
+        (A, {**MARKED, "owner_key": DEAD_READER}),
+        (A, {**WAITING, "owner_key": UNREGISTERED}),
+        (A, {**WAITING, "owner_key": UNREGISTERED, "ending": "failed"}),
+        (("another scope", "a"), WAITING),
+    ],
+    ids=[
+        "behind a picker",
+        "shown",
+        "at a card",
+        "taken",
+        "expired",
+        "decided by an old release",
+        "waiting under a live process",
+        "a live process's notice",
+        "no owner",
+        "no owner, a notice",
+        "waiting under a dead reader",
+        "offered by a dead reader",
+        "waiting under an old release",
+        "reopened by an old release",
+        "out of scope",
+    ],
+)
+async def test_the_scan_leaves_out(scanned: AsyncSession, key: Key, row: Mapping[str, Any]) -> None:
+    await _put(scanned, key, {**row, "created_at": _day(1)}, SCANNED)
+    assert await _scan(scanned, MessageRows(table=SCANNED, key=("scope", "id"))) == []
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (WAITING, Now(ending=None, decided_at=None, seen_at=LONG_AGO)),
+        (UNSEEN, Now(ending=None, decided_at=None, seen_at=None)),
+        ({**WAITING, "handled": True}, None),
+        ({**WAITING, "owner_key": LIVE_WRITER}, None),
+        (MARKED, None),
+    ],
+    ids=["mine", "mine, not stamped", "decided", "another process's", "offered"],
+)
+async def test_whether_a_message_still_waits_here(
+    db: AsyncSession, row: Mapping[str, Any], expected: Now | None
+) -> None:
+    await _put(db, A, row)
+    await _put(db, B, WAITING)
+    assert await still_waiting(db, ROWS, A, me=ME) == expected
+    assert await still_waiting(db, ROWS, C, me=ME) is None, "a message with no row"
+    await _me_is(db, alive=False)
+    assert await still_waiting(db, ROWS, B, me=ME) is None, "a process that counts as dead"
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (OWED, Now(ending="failed", decided_at=LONG_AGO, seen_at=LONG_AGO)),
+        (
+            {**OWED, "ending": "unknown", "pass_seen_at": None},
+            Now(ending="unknown", decided_at=LONG_AGO, seen_at=None),
+        ),
+        ({**OWED, "shown_at": LONG_AGO}, None),
+        ({**OWED, "ending": "expired"}, None),
+        ({**OWED, "ending": None}, None),
+        ({**OWED, "handled": False}, None),
+        ({**OWED, "owner_key": LIVE_WRITER}, None),
+    ],
+    ids=["mine", "not stamped", "shown", "expired", "old release", "waiting", "another process's"],
+)
+async def test_whether_a_notice_is_still_owed_here(
+    db: AsyncSession, row: Mapping[str, Any], expected: Now | None
+) -> None:
+    await _put(db, A, row)
+    await _put(db, B, OWED)
+    before = await _clock(db)
+    found = await still_owed(db, ROWS, A, me=ME)
+    after = await _clock(db)
+    assert found == expected
+    if found is None or found.seen_at is None:
+        assert found is None or found.age is None
+    else:
+        assert found.age is not None
+        assert before <= found.seen_at + found.age <= after, "its age is the database's"
+    assert await still_owed(db, ROWS, C, me=ME) is None, "a message with no row"
+    await _me_is(db, alive=False)
+    assert await still_owed(db, ROWS, B, me=ME) is None, "a process that counts as dead"
+
+
+@pytest.mark.parametrize("name", ["still_waiting", "still_owed"])
+async def test_a_look_again_waits_out_the_write_under_way(
+    sessions: async_sessionmaker[AsyncSession], name: str
+) -> None:
+    waiting = name == "still_waiting"
+    async with sessions.begin() as session:
+        await _put(session, A, WAITING if waiting else OWED, SHARED)
+
+    async def finish(session: AsyncSession) -> None:
+        write = (
+            decide(session, SHARED_ROWS, [A], me=ME, ending="failed")
+            if waiting
+            else confirm(session, SHARED_ROWS, [A], me=ME)
+        )
+        assert await write == [A]
+
+    look = still_waiting if waiting else still_owed
+    assert (
+        await run_behind(
+            sessions, hold=finish, run=lambda session: look(session, SHARED_ROWS, A, me=ME)
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected"),
+    [
+        (LIVE_WRITER, (True, True)),
+        (LIVE_READER, (True, False)),
+        (DEAD_WRITER, (False, True)),
+        (DEAD_READER, (False, False)),
+        (UNREGISTERED, (False, False)),
+    ],
+)
+async def test_where_a_process_stands(
+    db: AsyncSession, owner: int, expected: tuple[bool, bool]
+) -> None:
+    assert await standing(db, me=owner) == expected
+
+
 @asynccontextmanager
 async def _holding_the_lock(engine: AsyncEngine, owner: int) -> AsyncIterator[None]:
     async with async_sessionmaker(engine)() as holder:
@@ -1390,6 +1684,39 @@ async def test_a_failed_turn_waits_out_its_own_hand_over(
     async with sessions() as session:
         row = await _row(session, A, SHARED)
     assert (row["ending"], row["shown_at"], row["body"]) == ("failed", None, BODY)
+
+
+@pytest.mark.parametrize("name", ["decide", "reserve_offer"])
+@pytest.mark.parametrize("goes_on", [True, False])
+async def test_a_caller_can_call_its_write_off_until_the_row_is_locked(
+    sessions: async_sessionmaker[AsyncSession], name: str, goes_on: bool
+) -> None:
+    async with sessions.begin() as session:
+        await _put(session, A, WAITING, SHARED)
+    wanted = True
+
+    async def write(session: AsyncSession) -> object:
+        if name == "decide":
+            return await decide(
+                session, SHARED_ROWS, [A], me=ME, ending="failed", proceed=lambda: wanted
+            )
+        return await reserve_offer(
+            session, SHARED_ROWS, A, me=ME, intent_id=OFFER, proceed=lambda: wanted
+        )
+
+    async def change_its_mind(_holder: AsyncSession) -> None:
+        nonlocal wanted
+        wanted = goes_on
+
+    result = await run_behind(
+        sessions,
+        hold=lambda session: _lock(session, A),
+        run=write,
+        meanwhile=change_its_mind,
+    )
+    assert bool(result) is goes_on
+    async with sessions() as session:
+        assert (await _row(session, A, SHARED) == WAITING) is not goes_on
 
 
 async def test_overlapping_writers_lock_in_key_order_whatever_order_they_ask_in(

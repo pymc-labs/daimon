@@ -1264,6 +1264,7 @@ class McpTokenRow(BaseModel):
     channel_id: str | None = None
     # `provider_turn`: minted for an OpenAI/Gemini turn, which has no confirmation card.
     surface: McpTokenSurface | None = None
+    contained: dict[str, Any] | None = None
     # Personal CLI keys use "internal". Ordinary CLI and operator credentials have no purpose.
     purpose: McpTokenPurpose | None = None
     # The coding tool a coding key was made for, when it was made for one.

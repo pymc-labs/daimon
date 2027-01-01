@@ -21,6 +21,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
@@ -38,13 +39,14 @@ from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL, without_agent_rules
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
+from daimon.core.space_agents import refuse_archive_of_a_spaces_agent
 from daimon.core.stores.access_policy import (
+    compiled_spaces,
     load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive_retrying,
     set_access_policy,
 )
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.mcp_tokens import revoke_agent_tokens
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import clear_agent_references
@@ -162,7 +164,8 @@ async def archive_channel_copy(
     default: DeploymentDefault,
     expected_ma_agent_id: str | None = None,
 ) -> ArchivedCopy:
-    """Archive `name`; raise `ChannelCopyArchiveRefused` unless it may go.
+    """Archive `name`; raise `ChannelCopyArchiveRefused` unless it may go, or
+    `AgentNamedBySpace` while it answers for a saved Space.
 
     Decided and written under the policy lock, archiving first: a failed
     write then leaves only a rule or default naming an archived agent, never
@@ -216,6 +219,9 @@ async def archive_channel_copy(
         )
         if refusal is not None:
             raise ChannelCopyArchiveRefused(refusal)
+        await refuse_archive_of_a_spaces_agent(
+            client, compiled_spaces(policy), live.id, tenant_id=tenant_id, records=records
+        )
         await archive_agent(client, live.id, scope=owned_scope(tenant_id, None), records=records)
         await revoke_agent_tokens(
             session,

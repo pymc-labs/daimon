@@ -31,6 +31,7 @@ from daimon.adapters.mcp.tools._ctx import (
     _auth,  # pyright: ignore[reportPrivateUsage]
     _require_admin,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._owner import (
     caller_owned_ids,
     caller_owns_agent,
@@ -40,6 +41,7 @@ from daimon.adapters.mcp.tools._owner import (
 )
 from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
 from daimon.adapters.mcp.tools._rule_view import (
+    _UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
     load_caller_view,
     load_isolation_view,
     load_skill_owners,
@@ -101,7 +103,9 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.routing_facts import build_unrouted_note
 from daimon.core.skill_sync import SyncRepoFailure, sync_agent_skills, sync_report_failures
+from daimon.core.space_agents import AgentNamedBySpace
 from daimon.core.specs import AgentSpec, SkillRepo, merge_default_agent_toolset
+from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.domain import AgentBackendRevision, BackendAgent, TurnOriginRow
 from daimon.core.stores.scoped_config_read import is_agent_reachable_in_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
@@ -1512,18 +1516,18 @@ async def _archive_agent_impl(
         runtime, auth, name=name, expected_ma_agent_id=expected_ma_agent_id
     )
     _reject_system_agent(agent)
-    await require_unsealed_agent(runtime, auth, agent)
-    async with runtime.session_factory() as session:
-        refusal = await archive_sealed_refusal(
-            session,
-            tenant_id=auth.tenant_id,
-            name=name,
-            agent=agent,
-            subject=mcp_subject(auth, is_admin=auth.is_admin),
-        )
-    if refusal is not None:
-        raise ToolError(f"{refusal} Do not retry.")
     try:
+        await require_unsealed_agent(runtime, auth, agent)
+        async with runtime.session_factory() as session:
+            refusal = await archive_sealed_refusal(
+                session,
+                tenant_id=auth.tenant_id,
+                name=name,
+                agent=agent,
+                subject=mcp_subject(auth, is_admin=auth.is_admin),
+            )
+        if refusal is not None:
+            raise ToolError(f"{refusal} Do not retry.")
         await archive_agent_and_cleanup(
             runtime.client,
             runtime.session_factory,
@@ -1532,7 +1536,9 @@ async def _archive_agent_impl(
             agent=agent,
             scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
         )
-    except AgentArchiveChanged as exc:
+    except AccessPolicyUnreadable as exc:
+        raise ToolFailedForNow(_UNREADABLE_MSG) from exc
+    except (AgentArchiveChanged, AgentNamedBySpace) as exc:
         raise ToolError(str(exc)) from exc
 
 
@@ -2536,7 +2542,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Delete an agent, for example churn-explorer, by archiving it. Admin-only.
 
         The agent leaves the tenant pool, which clears its channel/workspace
-        defaults so those channels fall back to the next routing tier."""
+        defaults so those channels fall back to the next routing tier. While it
+        answers for a saved Space, the call is refused: whoever runs Daimon must
+        change the Space's agent first. If the access settings can't be read, ask
+        an admin to check them."""
         await _archive_agent_impl(
             runtime,
             await _auth(ctx),

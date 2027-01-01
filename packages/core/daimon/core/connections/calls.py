@@ -590,6 +590,34 @@ async def find_here(
     return found
 
 
+async def _same_target(deps: CallDeps, caller: Caller, target: Reach) -> Reach:
+    """Recheck a resolved target without looking up its name or switching destinations."""
+    row = target.connection
+    sessions, now = deps.upstream.sessions, deps.upstream.clock()
+    if isinstance(caller, Person):
+        candidates = (await reached(sessions, caller, now=now)).reaches
+    else:
+        use = await agent_use(sessions, deps.settings, caller.turn, now=now)
+        if isinstance(use, Refused):
+            raise Stop("not_here", use.text)
+        if caller.private:
+            use = private_use(
+                use, attached_reads(deps.settings, proven_private_run=caller.turn.place.private_run)
+            )
+        candidates = (*use.usable, *use.by_name)
+    return let_in(
+        next(
+            (
+                reach
+                for reach in candidates
+                if (reach.connection.id, reach.connection.url) == (row.id, row.url)
+                and not reach.needs_yes
+            ),
+            None,
+        )
+    )
+
+
 async def _note_run(sessions: Sessions, turn: AgentTurn, waits: Reach | None, wanted: str) -> None:
     """A run that lacks its owner's yes for the connection a call named leaves a note, so the
     owner is asked once; with nobody to run for, the admins picked for it are told. The agent
@@ -633,15 +661,19 @@ def let_in(reach: Reach | None) -> Reach:
 async def used[T](
     deps: CallDeps,
     caller: Caller,
-    key: str,
+    destination: str | Reach,
     tool: str,
     work: Callable[[Reach], Awaitable[T]],
 ) -> T | Refused:
     """Decide the reach, run `work`, record how it ended. `work` raises `Stop` to end early."""
-    key = key[:_KEY_LIMIT]
+    key = (destination if isinstance(destination, str) else destination.handle)[:_KEY_LIMIT]
     reach: Reach | None = None
     try:
-        reach = await _reach(deps, caller, key)
+        reach = (
+            await _reach(deps, caller, key)
+            if isinstance(destination, str)
+            else await _same_target(deps, caller, destination)
+        )
         done = await work(let_in(reach))
     except Stop as stop:
         await _record(deps, caller, key, tool, stop.code, reach)
@@ -655,6 +687,14 @@ async def used[T](
 # --- tools ------------------------------------------------------------------------
 
 
+async def _planned(deps: CallDeps, caller: Caller, conn: ConnectionRow) -> Plan:
+    """How this process reaches the server for the caller; `Stop` where it can't."""
+    plan = await plan_upstream(deps.upstream, _access(caller), conn, turn=_turn(caller))
+    if isinstance(plan, NeedsSignIn | Refused):
+        raise unreached(plan)
+    return plan
+
+
 async def _listed(
     deps: CallDeps, caller: Caller, reach: Reach, *, patient: bool = False
 ) -> tuple[review.Listed, ...]:
@@ -663,9 +703,7 @@ async def _listed(
     `Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
     conn, user = reach.connection, _access(caller)
-    plan = await plan_upstream(deps.upstream, user, conn, turn=_turn(caller))
-    if isinstance(plan, NeedsSignIn | Refused):
-        raise unreached(plan)
+    plan = await _planned(deps, caller, conn)
     requester: uuid.UUID | None = None
     if user is not None and reach.own_account:
         requester = user.account_id
@@ -816,6 +854,35 @@ async def _ready(
     return offered
 
 
+async def reads_let_through(
+    deps: CallDeps,
+    caller: ByAgent,
+    reach: Reach,
+    tools: Collection[str],
+    *,
+    listed: Sequence[review.Listed] | None = None,
+) -> frozenset[str]:
+    """Those of `tools` that a call which only reads would run now: `_ready` decides each, as it
+    does for the call itself. A call's arguments change no rule of a connection's tool. `listed`
+    is `_ready`'s; without it the server is asked, as for a list. Nothing is recorded."""
+    try:
+        let_in(reach)
+        if listed is None:
+            listed = await _listed(deps, caller, reach)
+        else:
+            await _planned(deps, caller, reach.connection)
+    except Stop:
+        return frozenset()
+    let = set[str]()
+    for tool in tools:
+        try:
+            await _ready(deps, caller, reach, tool, "read", arguments={}, listed=listed)
+        except Stop:
+            continue
+        let.add(tool)
+    return frozenset(let)
+
+
 async def readable(
     deps: CallDeps,
     caller: ByAgent,
@@ -857,7 +924,7 @@ async def refusal(
 async def call(
     deps: CallDeps,
     caller: Caller,
-    connection_key: str,
+    connection_key: str | Reach,
     tool: str,
     arguments: Mapping[str, JsonValue],
     *,
@@ -877,7 +944,20 @@ async def call(
 
     async def work(reach: Reach) -> Result:
         conn = reach.connection
-        standing = await _ready(deps, caller, reach, tool, via, arguments=arguments)
+        exact = isinstance(connection_key, Reach)
+        listed = await _listed(deps, caller, reach, patient=True) if exact else None
+        standing = await _ready(
+            deps,
+            caller,
+            reach,
+            tool,
+            "read" if exact else via,
+            arguments=arguments,
+            listed=listed,
+        )
+        if isinstance(connection_key, Reach):
+            reach = await _same_target(deps, caller, connection_key)
+            conn = reach.connection
         sent = False
         limits = AGENT_LIMITS if isinstance(caller, ByAgent) else INTERACTIVE_LIMITS
         try:
@@ -895,6 +975,17 @@ async def call(
                     raise unreached(opened)
                 if sending is not None:
                     await sending()
+                if isinstance(connection_key, Reach):
+                    current = await _same_target(deps, caller, connection_key)
+                    await _ready(
+                        deps,
+                        caller,
+                        current,
+                        tool,
+                        "read",
+                        arguments=arguments,
+                        listed=listed,
+                    )
                 sent = True
                 return await opened.call_tool_result(tool, arguments)
         except TimeoutError as err:
@@ -933,6 +1024,7 @@ __all__ = [
     "own_listing",
     "own_tools",
     "readable",
+    "reads_let_through",
     "recent",
     "record",
     "tool_names",

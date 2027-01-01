@@ -42,10 +42,12 @@ import structlog
 from anthropic import AnthropicError, AsyncAnthropic
 from daimon.core.coding_keys import holds_coding_key_standing
 from daimon.core.config import McpSettings, Settings
+from daimon.core.contained_run import parse_contained_claim, verified_grant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_TTL,
+    CONTAINED_CLAIM,
     CONTENT_FREE_CLAIM,
     chat_token_label,
     door_token_label,
@@ -77,6 +79,7 @@ TOKEN_LABEL_CLAIM = "daimon_token_label"
 EVAL_ITEM_CLAIM = "daimon_eval_item"
 SCOPES_CLAIM = "daimon_scopes"
 FOREIGN_HOME_CLAIM = "daimon_foreign_home"
+CONTAINED_GRANT_KEY = "daimon_verified_contained_grant"
 
 #: The id an agent was converted from, read from its marker; None when it has none.
 ConvertedFrom = Callable[[uuid.UUID, str], Awaitable[str | None]]
@@ -151,6 +154,15 @@ def _hold_refusal(
     return None
 
 
+def ended_row(row: McpTokenRow, now: datetime) -> str | None:
+    """Why a registry row admits nothing any more, or None while it is live."""
+    if row.revoked_at is not None:
+        return "revoked"
+    if row.expires_at is not None and row.expires_at <= now:
+        return "expired"
+    return None
+
+
 def token_row_refusal(
     row: McpTokenRow,
     *,
@@ -180,10 +192,13 @@ def token_row_refusal(
         return "personal_read_credential"
     if row.label == door_token_label(row.jti) or DOOR_CLAIM in claims:
         return "receiver_credential"
-    if row.revoked_at is not None:
-        return "revoked"
-    if row.expires_at is not None and row.expires_at <= now:
-        return "expired"
+    if (ended := ended_row(row, now)) is not None:
+        return ended
+    raw_contained = claims.get(CONTAINED_CLAIM)
+    if row.contained is not None or raw_contained is not None:
+        parsed = parse_contained_claim(raw_contained)
+        if parsed is None or verified_grant(parsed, row) is None:
+            return "contained_binding_mismatch"
     if row.platform is not None and row.platform != identity.platform:
         return "platform_mismatch"  # a channel binding this deployment never minted
     held_receiver = row.label == receiver_session_token_label(row.jti, held=True)
@@ -246,6 +261,7 @@ def token_row_refusal(
             row.channel_id is not None
             and not vault_chat
             and not provider_held
+            and row.contained is None
             and identity.role is not Role.ADMIN
         ):
             return "admin_required"
@@ -422,6 +438,7 @@ class DaimonJWTVerifier(JWTVerifier):
             "bound_channel_id",
             "platform_role_ids",
             FOREIGN_HOME_CLAIM,
+            CONTAINED_GRANT_KEY,
         ):
             access.claims.pop(key, None)
         sub = access.claims.get("sub")
@@ -540,6 +557,12 @@ class DaimonJWTVerifier(JWTVerifier):
             access.claims[TOKEN_KIND_CLAIM] = row.kind
             access.claims[TOKEN_LABEL_CLAIM] = row.label
             access.claims[TOKEN_JTI_CLAIM] = str(row.jti)
+            if claim := parse_contained_claim(access.claims.get(CONTAINED_CLAIM)):
+                grant = verified_grant(claim, row)
+                if grant is None:
+                    return reject("contained_binding_mismatch", access.claims)
+                # Keep the verified row binding intact across middleware and tools.
+                access.claims[CONTAINED_GRANT_KEY] = grant
             if row.eval_item_id is not None:
                 access.claims[EVAL_ITEM_CLAIM] = str(row.eval_item_id)
             if row.kind == "operator":

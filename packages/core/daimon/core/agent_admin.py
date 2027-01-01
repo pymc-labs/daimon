@@ -30,6 +30,7 @@ from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import DaimonError
 from daimon.core.permissions import SEALED_REFUSAL
+from daimon.core.space_agents import AgentNamedBySpace
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_backends, web_people
 from mux.contracts.config import DEFAULT_BACKEND
@@ -162,7 +163,7 @@ async def archive(
             agent=agent,
             scope=actor.scope(),
         )
-    except AgentArchiveChanged as exc:
+    except (AgentArchiveChanged, AgentNamedBySpace) as exc:
         raise AgentEditError(str(exc), kind="conflict") from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():

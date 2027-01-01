@@ -3,7 +3,7 @@
 Two rules say what reaches whom. A **channel rule** says whose turns may read a
 channel and who may write in it. An **agent rule** says where an agent may run.
 Who owns what is on
-[isolation.md](isolation.md), and who counts as an admin on
+[isolation.md](isolation.md); who counts as an admin on
 [admins.md](admins.md).
 
 ## Channel rules
@@ -87,14 +87,14 @@ allow.
 
 ## Agent tool rules
 
-A current human admin can set `allow`, `ask` or `deny` for one third-party
+Only a current human admin can set or edit `allow`, `ask` or `deny` for one third-party
 MCP tool on one agent:
 
 ```bash
 daimon agents tool-rules --help
 ```
 
-Only human admins can edit rules, and each edit is audited. The
+Each edit is audited. The
 `set_agent_tool_rule` MCP tool takes an exact `server/tool` key, bound to the
 agent and server URL. Renaming the server or changing its URL breaks the match. Enable
 [`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules)
@@ -113,13 +113,13 @@ to use agent rules. Tool safety defaults on. Agent rules default off; a connecti
 
 Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
 newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
-the one wildcard, denies the agent every Daimon tool, including tools added later.
+the one wildcard, denies the agent every Daimon tool, later ones included.
 Operator tokens and agent keys are exempt.
 
 The rule must name the agent's own Daimon endpoint. If the server cannot read
 the rules, it refuses the call. The tool part of the key allows letters,
 digits, `_`, `.` and `-`, up to 128 characters. Other names are refused on
-save, and stored ones are ignored and logged. An agent whose Daimon toolset
+save; stored ones are ignored and logged. An agent whose Daimon toolset
 enables tools by name sees only those. With tool safety on, `call_tool` brings
 `make_change` and `use_my_connections`.
 
@@ -129,8 +129,8 @@ pins it. For a server listed in
 [`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__trusted_annotations),
 the server's own read-only and destructive hints decide instead.
 
-A rule on a publish tool makes it ask in every channel and refuse in routines,
-even where the rule does not name the channel.
+A rule on a publish tool makes it ask in every channel, named or not, and refuse
+in routines.
 
 > **Note:** On OpenAI and Gemini, an `ask` rule on a Daimon tool posts an
 > Approve card, as on Claude, and so does a self-hosted agent's. Agent-wide
@@ -148,13 +148,16 @@ Unpin the agent before moving a room. Apply, then pin it again, even after a
 refusal. The default agent may answer while the pin is unset.
 [Switch-day steps](switch-day.md#8-store-the-reviewed-permissions).
 
-Check one person's or every role's answer before changing Spaces. The command
-also checks access to the chosen agent.
+Before changing Spaces, check one person's or every role's answer, and access to
+the chosen agent.
 
 ```bash
 daimon who-answers --guild GUILD_ID --room ROOM_ID --user USER_ID
 daimon who-answers --guild GUILD_ID --room ROOM_ID --all-roles
 ```
+
+Before archiving an agent or channel copy, change any Space it answers for.
+If access settings can't be read, ask an admin.
 
 ## Approval overrides
 
@@ -194,7 +197,7 @@ daimon agents owner show <agent>
 `daimon agents fork <agent> <new-name>` copies an agent without its MCP
 credentials.
 
-A co-owner can do everything the primary owner can. An owner may also manage
+A co-owner can do everything the primary owner can. An owner may manage
 GitHub repos for their own agent only:
 
 | | Admin | Owner of the agent | Anyone else |
@@ -212,14 +215,13 @@ workspace, archiving or copying the agent, and its tool rules stay with
 admins.
 
 When approval cards are off, a skill add needs a preview followed by the
-requester's next message of `yes` in that thread. A newer preview replaces the
-previous one.
+requester's next message of `yes` in that thread. A newer preview replaces it.
 
 ## Use coding keys
 
 Open **Details → Use from your coding tools** to connect Claude Code or another
-coding tool to one agent. Server admins can create keys for any agent (90 days).
-Owners can create keys for their agents (30 days). Teams requires an admin.
+coding tool to one agent. Server admins can create keys for any agent (90 days),
+owners for their agents (30 days). Teams requires an admin.
 
 A key grants only agent-chat tools with its creator's member permissions.
 Their account pays for turns and sets the spending cap.

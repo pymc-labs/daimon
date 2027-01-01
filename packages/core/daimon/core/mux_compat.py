@@ -15,7 +15,7 @@ from collections.abc import (
     Sequence,
 )
 from typing import TYPE_CHECKING, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from anthropic import AnthropicError, AsyncAnthropic
 from anthropic._models import construct_type
@@ -71,7 +71,7 @@ from mux.drivers.anthropic import (
     environment_record,
 )
 from mux.drivers.anthropic import update_agent_ignored as native_update_agent_ignored
-from mux.errors import ProviderError
+from mux.errors import ProviderError, ScopeViolation
 from mux.profiles import DAIMON_RECORD_PROVIDERS, selectable_models
 from mux.profiles.anthropic import (
     AGENT_CREATE_NULLS_NAMESPACE,
@@ -229,6 +229,37 @@ def source_agent_record(item: BetaManagedAgentsAgent, scope: Scope) -> Agent | N
             "spec": record.spec.model_copy(update={"model": model}),
         }
     )
+
+
+async def read_agent_source(
+    client: AsyncAnthropic | None,
+    agent_id: str,
+    *,
+    tenant_id: UUID,
+    records: async_sessionmaker[AsyncSession],
+    named: str | None = None,
+) -> tuple[Agent, BetaManagedAgentsAgent] | None:
+    """The agent's whole definition as it is now, uncached; None where it can't be read. With
+    `named`, only while that name still means this agent (`find_agent_or_builtin`)."""
+    from daimon.core.anthropic_guard import AnthropicDisabled
+    from daimon.core.defaults.builtin_agent import find_agent_or_builtin
+    from daimon.core.mux_backend import resource_scope
+
+    scope = resource_scope(tenant_id=str(tenant_id))
+    try:
+        saved = (
+            await retrieve_agent(client, agent_id, scope=scope, records=records)
+            if named is None
+            else await find_agent_or_builtin(
+                client, tenant_id=tenant_id, name=named, records=records, surface="agent_source"
+            )
+        )
+    except (AnthropicDisabled, AnthropicError, ProviderError, ScopeViolation, ValueError):
+        return None
+    if saved is None or saved.id != agent_id:
+        return None
+    source = source_agent_record(saved, scope)
+    return None if source is None else (source, saved)
 
 
 def source_environment_record(item: BetaEnvironment, scope: Scope) -> Environment:

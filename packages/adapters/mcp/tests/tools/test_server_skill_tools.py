@@ -102,15 +102,26 @@ def runtime(
 
 
 async def _member(
-    db: AsyncSession, tenant: TenantRow, user: str, *, admin: bool = False, suspended: bool = False
+    db: AsyncSession,
+    tenant: TenantRow,
+    user: str,
+    *,
+    admin: bool = False,
+    suspended: bool = False,
+    visitor: bool = False,
 ) -> AuthIdentity:
     account = await make_account(db, tenant=tenant)
     await make_platform_principal(
         db, platform="discord", external_id=user, tenant=tenant, account=account
     )
-    if suspended:
+    if suspended or visitor:
         person = await make_web_person(db, tenant=tenant, account=account)
-        await people_store.update_person(db, person_id=person.id, status="suspended")
+        await people_store.update_person(
+            db,
+            person_id=person.id,
+            status="suspended" if suspended else None,
+            kind="visitor" if visitor else None,
+        )
     await db.commit()
     return make_auth(admin=admin, account_id=account.id, tenant_id=tenant.id)
 
@@ -452,14 +463,23 @@ NODE_FREE_TOOLS = {
 }
 
 
+@pytest.mark.parametrize("who", ["admin", "visitor", "suspended"])
 async def test_every_server_skill_tool_answers_an_unserved_workspace_as_unconfigured(
     runtime: McpRuntime,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
+    who: str,
 ) -> None:
     """Tools come from the registry; each refuses like an unset node, before any exchange."""
     tenant = await make_tenant(db_session, workspace_id="g-1")
-    auth = await _member(db_session, tenant, "u-1", admin=True)
+    auth = await _member(
+        db_session,
+        tenant,
+        "u-1",
+        admin=who == "admin",
+        suspended=who == "suspended",
+        visitor=who == "visitor",
+    )
     unserved = SimpleNamespace(
         label="Zorblax", server=SimpleNamespace(name="data", workspaces=("discord:x",))
     )
