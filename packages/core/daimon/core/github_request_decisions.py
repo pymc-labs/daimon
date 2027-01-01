@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 import httpx
 import structlog
 from anthropic import APIError, AsyncAnthropic
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
@@ -154,7 +155,11 @@ async def agent_state(
             records=sessionmaker,
         )
     except (APIError, ProviderError, httpx.HTTPError) as error:
-        log.info("github_request.agent_not_read", error=type(error).__name__)
+        log.info(
+            "github_request.agent_not_read",
+            error=type(error).__name__,
+            causes=backend_refusal_causes(error),
+        )
         return "unknown"
     return "gone" if live is None or live.id != request.ma_agent_id else "there"
 
