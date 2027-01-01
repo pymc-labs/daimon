@@ -1,1 +1,1 @@
-- **A GitHub check that fails no longer breaks the request.** When Daimon cannot finish checking a person's GitHub access, it keeps saying that it is still checking. Before, the request could end with an error.
+- **A GitHub check that fails no longer breaks the request.** When Daimon cannot finish checking a person's GitHub access and has no recent answer, it keeps saying that it is still checking. Before, the request could end with an error.

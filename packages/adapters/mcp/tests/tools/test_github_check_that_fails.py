@@ -48,7 +48,8 @@ async def test_a_github_check_that_fails_reads_as_checking(
     wait_for = asyncio.wait_for
 
     async def watched(awaitable: Any, timeout: float | None) -> Any:
-        if timeout is not None and timeout > 20:  # the second look; the first one waits 0
+        # The second look; the first one waits 0. The database pool waits on a coroutine.
+        if isinstance(awaitable, asyncio.Future) and timeout is not None and timeout > 20:
             second_look.set()
         return await wait_for(awaitable, timeout)
 
