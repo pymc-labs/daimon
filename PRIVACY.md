@@ -39,7 +39,9 @@ organisation a Teams deployment serves), Daimon stores:
   operator's limits. Promo code redemptions record the redeeming account.
 - **Security audit.** Tool names, outcomes, reason codes, timestamps and
   tenant, account, platform-user and agent identifiers. Arguments, messages,
-  credentials and response bodies are excluded.
+  credentials and response bodies are excluded. For a workflow step that decides
+  a mail, only the names of the tools made for such steps are kept; any other
+  name it calls is recorded as `unlisted_tool`.
 - **Calls to company data.** For each call to a signed company-data server: the
   time, the tool, the account, agent and routine identifiers, whether it came
   from a room, a private chat or your own app, how it ended and how long it

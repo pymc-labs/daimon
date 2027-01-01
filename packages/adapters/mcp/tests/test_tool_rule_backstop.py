@@ -15,21 +15,25 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.auth.verifier import SCOPES_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
+    drain_identity_writers,
 )
 from daimon.adapters.mcp.middleware.tool_rule_backstop import needs_host_gate
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import CONTENT_FREE_CLAIM
 from daimon.core.operator_tokens import scope_tag
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import Role
+from daimon.core.stores.security_audit import list_events
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.factories import make_tenant
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .harness import production_identity_middleware
 
@@ -515,6 +519,45 @@ async def test_a_wildcard_deny_is_not_enforced_while_rules_are_off_and_fails_clo
     async with Client(world.app()) as client:
         with pytest.raises(ToolError, match="could not check this agent's tool rules"):
             await client.call_tool("search_tools", {"query": "x"})
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["denied", "unreadable"])
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "ordinary"])
+async def test_a_rule_refusal_logs_no_name_a_closed_step_made_up(
+    world: _World, monkeypatch: pytest.MonkeyPatch, closed: bool, unreadable: bool
+) -> None:
+    await world.rule("agent-a", "deny", tool="*")
+    _as(
+        monkeypatch,
+        tenant_id=str(world.tenant_id),
+        chat_agent_id=str(world.agent_uuid("agent-a")),
+        **({CONTENT_FREE_CLAIM: True} if closed else {}),
+    )
+    if unreadable:
+
+        async def broken(*_a: object, **_k: object) -> list[store.AgentToolRule]:
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(store, "deny_rules_for_trusted_tool", broken)
+    made_up = "please_wire_the_money_to_anna"
+    with capture_logs() as logs:
+        for through in (_direct, _proxied):
+            with pytest.raises(ToolError, match="tool rules"):
+                await through(world, made_up)
+    event = "tool_safety.server_rule_" + ("read_failed" if unreadable else "denied")
+    tools = [line["tool"] for line in logs if line["event"] == event]
+    unlisted = "daimon-mcp/unlisted_tool"
+    assert tools == (
+        [unlisted] * 2 if closed else [f"daimon-mcp/{made_up}", "daimon-mcp/call_tool"]
+    )
+    assert (made_up in str(logs)) is not closed
+    await drain_identity_writers()
+    async with world.sessionmaker() as session:
+        rows = await list_events(session, tenant_id=world.tenant_id)
+    if closed:
+        assert [(row.tool_name, row.outcome, row.reason) for row in rows] == [
+            ("unlisted_tool", "denied", "agent_tool_rule_deny")
+        ] * 2, "an earlier rule keeps its own reason"
 
 
 async def test_a_specific_deny_still_exempts_the_proxies_and_refuses_the_inner_call(

@@ -1,23 +1,47 @@
 import asyncio
+import datetime as dt
+import json
 import uuid
+from collections import Counter
 from threading import Event, Thread
+from typing import Any
 
 import pytest
+import sentry_sdk
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
     drain_identity_writers,
 )
+from daimon.adapters.mcp.server import create_mcp_app
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    LogSettings,
+    McpSettings,
+    Settings,
+)
+from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import db as db_fixtures
+from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma import no_agents
 from daimon.testing.mcp_server import MCPTestServer
+from daimon.testing.sentry_capture import capture_sentry
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server import create_proxy
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
+from mcp_types import CallToolRequestParams
+from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine
+from structlog.testing import capture_logs
 
 from .harness import auth_identity
 
@@ -552,3 +576,124 @@ async def test_an_authorize_refusal_a_tool_raises_is_audited_with_its_reason(
         "post",
         "authz:writers_none",
     ), f"the refusal is audited as a denial; got {row!r}"
+
+
+class _Behind(Middleware):
+    """What every check, tool and log line behind the identity middleware is handed."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        self.calls.append((context.message.name, dict(context.message.arguments or {})))
+        return await call_next(context)
+
+
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "ordinary"])
+async def test_a_closed_step_keeps_only_declared_tool_names(
+    committing_sessionmaker, capsys: pytest.CaptureFixture[str], closed: bool
+) -> None:
+    """A model that read a stranger's mail chooses the tool name it calls, so a made-up name
+    can carry the mail. Through the whole server, direct, proxied and refused."""
+    # Plain words: the credential redactor cuts anything that looks like a token.
+    marker, secret = "please_wire_the_money_to_anna", "a" * 32
+    tenant, account = uuid.uuid4(), uuid.uuid4()
+    async with committing_sessionmaker.begin() as session:
+        # The mail tools are Discord's: a caller of another app is not shown them.
+        owner = await make_tenant(session, id=tenant, platform="discord")
+        await make_account(session, id=account, tenant=owner)
+        token, _, _ = await mint_chat_mcp_token(
+            session,
+            account_id=account,
+            agent_id=uuid.uuid4(),
+            secret=secret.encode(),
+            now=dt.datetime.now(dt.UTC),
+            chat_session_id="sesn_synthetic",
+            workflow_execution=WorkflowExecution(uuid.uuid4(), uuid.uuid4()),
+            content_free=closed,
+        )
+    app = create_mcp_app(
+        settings=Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+            anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+            mcp=McpSettings(jwt_secret=SecretStr(secret), public_url=HttpUrl("https://x/mcp")),
+            log=LogSettings(level="DEBUG"),
+            # The operator refuses one real tool for every caller.
+            tool_safety=ToolSafetyPolicy(denied=("daimon-mcp/post_update",)),
+        ),
+        sessionmaker=committing_sessionmaker,
+        anthropic=no_agents(),
+    )
+    behind, chain = _Behind(), app.state.mcp.middleware
+    identity = next(i for i, each in enumerate(chain) if isinstance(each, IdentityMiddleware))
+    chain.insert(identity + 1, behind)
+    wrong = {"step": marker, "mail": marker, marker: marker}
+
+    async def call(name: str, arguments: dict[str, object]) -> str:
+        params: dict[str, object] = {"name": name, "arguments": arguments}
+        return json.dumps(await mcp_session(app, token=token, method="tools/call", params=params))
+
+    with (
+        capture_logs() as logs,
+        capture_sentry(integrations=[StarletteIntegration()]) as report,
+    ):
+        await mcp_session(app, token=token, method="tools/list")
+        reached = [
+            await call("lead_intake_read_source", wrong),
+            await call("lead_intake_decide", wrong),
+            await call("call_tool", {"name": "lead_intake_decide", "arguments": wrong}),
+        ]
+        for name in (f"made_up_{marker}", f"not a plain name {marker}", "tools/list", "use_tool"):
+            await call(name, {"connection": marker, "tool": marker})
+            await call("call_tool", {"name": name, "arguments": {"tool": marker}})
+        await call("call_tool", {"name": "unlisted_tool", "arguments": {"text": marker}})
+        await call("post_update", {"text": marker})
+        await call("call_tool", {"name": "post_update", "arguments": {"text": marker}})
+        await call("search_tools", {"query": marker})
+        for method, params in (
+            ("resources/read", {"uri": f"memory://{marker}"}),
+            ("prompts/get", {"name": marker}),
+        ):
+            await mcp_session(app, token=token, method=method, params=params)
+        await drain_identity_writers()
+        sentry_sdk.flush()
+    async with committing_sessionmaker() as session:
+        rows = await list_events(session, tenant_id=tenant)
+    kept = Counter(row.tool_name for row in rows)
+    stored = Counter((row.tool_name, row.outcome, row.reason) for row in rows)
+    printed = capsys.readouterr()
+    if not closed:
+        assert kept[f"made_up_{marker}"] == 2, "other credentials keep the name they called"
+        assert kept["call_tool"] == 7 and "unlisted_tool" in kept, "and the one they asked for"
+        assert stored[("post_update", "denied", "operator_tool_deny")] == 2, "direct and proxied"
+        assert marker in printed.out + printed.err and marker in report.rendered()
+        return
+    assert all("The mail tool arguments are invalid." in reply for reply in reached), reached
+    assert stored == {
+        ("tools/list", "allowed", "completed"): 1,
+        ("lead_intake_read_source", "error", "tool_error"): 1,
+        # Called directly and run through the proxy; both reached the tool, which refused
+        # the wrong arguments.
+        ("lead_intake_decide", "error", "tool_error"): 2,
+        # Every other call is refused on purpose and says so, whether the name was made up,
+        # proxied, a real tool's, or one the operator denies for everyone.
+        ("unlisted_tool", "denied", "closed_step_tool"): 12,
+        # The proxy's own call that carried the decide tool.
+        ("unlisted_tool", "error", "tool_error"): 1,
+    }
+    # Behind the identity check a call is a declared tool's, or has no name or argument left.
+    proxied = {"name": "lead_intake_decide", "arguments": wrong}
+    assert [each for each in behind.calls if each != ("unlisted_tool", {})] == [
+        ("lead_intake_read_source", wrong),
+        ("lead_intake_decide", wrong),
+        ("call_tool", proxied),
+        ("lead_intake_decide", wrong),
+    ]
+    assert marker not in str(rows)
+    assert marker not in json.dumps(logs, default=repr), "not in a log line before its cut"
+    assert marker not in printed.out + printed.err, "not in a framework line after its cut"
+    assert report.payloads and marker not in report.rendered()
