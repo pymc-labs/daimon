@@ -37,11 +37,13 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.agent_avatars import AvatarLink, get_agent_avatar
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_spaces import record_steps, save_space_agents, save_unreadable_policy
@@ -51,6 +53,7 @@ from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 ROOM = "111111111111111111"
 OTHER = "222222222222222222"
@@ -81,6 +84,9 @@ class _World:
             platform_user_id="444444444444444444",
             is_admin=admin,
         )
+
+    def copy_id(self) -> str:
+        return next(id_ for id_, agent in self.state.agents.items() if agent["name"] == COPY)
 
     def archived(self, name: str) -> bool:
         return any(
@@ -152,9 +158,7 @@ async def test_a_closing_channels_copy_is_archived_with_its_rule_and_default(
         )
     assert not world.archived(COPY), "a refusal archives nothing"
 
-    copy_id = next(
-        agent_id for agent_id, agent in world.state.agents.items() if agent["name"] == COPY
-    )
+    copy_id = world.copy_id()
     key_id = uuid.uuid4()
     other_key_id = uuid.uuid4()
     async with committing_sessionmaker.begin() as session:
@@ -171,6 +175,10 @@ async def test_a_closing_channels_copy_is_archived_with_its_rule_and_default(
             )
     done = await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
     assert (done.name, done.closed_channel_id) == (COPY, ROOM), done
+    assert done.note == (
+        "The copy is archived. Daimon keeps the rule and default if its check finds another "
+        "agent using that name."
+    )
     assert world.archived(COPY), "the copy is archived"
     async with committing_sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=world.tenant_id)
@@ -320,13 +328,70 @@ async def test_a_copy_a_space_names_is_refused(
     assert COPY in policy.agent_rules, "its rule stays"
 
 
+async def _avatar_and_keys(
+    sessions: async_sessionmaker[AsyncSession], world: _World, *agent_ids: str
+) -> tuple[AvatarLink, dict[str, uuid.UUID]]:
+    """The avatar that making the copy renders in the background, and a key of each agent."""
+
+    async def rendered() -> AvatarLink | None:
+        async with sessions() as session:
+            return await get_agent_avatar(session, tenant_id=world.tenant_id, agent_name=COPY)
+
+    async def is_rendered() -> bool:
+        return await rendered() is not None
+
+    assert await eventually(is_rendered)
+    avatar = await rendered()
+    assert avatar is not None
+    keys = {agent_id: uuid.uuid4() for agent_id in agent_ids}
+    async with sessions.begin() as session:
+        for agent_id, jti in keys.items():
+            await create_mcp_token_row(
+                session,
+                jti=jti,
+                account_id=world.account_id,
+                tenant_id=world.tenant_id,
+                agent_id=str(derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=agent_id)),
+                label=None,
+                created_at=datetime.now(UTC),
+                purpose="coding",
+            )
+    return avatar, keys
+
+
+async def _working(
+    sessions: async_sessionmaker[AsyncSession], keys: dict[str, uuid.UUID]
+) -> set[str]:
+    """The agents whose key is not revoked."""
+    async with sessions() as session:
+        rows = {agent_id: await get_mcp_token(session, jti=jti) for agent_id, jti in keys.items()}
+    assert all(row is not None for row in rows.values()), "a key is revoked, never deleted"
+    return {agent_id for agent_id, row in rows.items() if row and row.revoked_at is None}
+
+
+async def _name_has(
+    sessions: async_sessionmaker[AsyncSession], world: _World, avatar: AvatarLink
+) -> tuple[dict[str, AgentRule], dict[str, str | None], bool]:
+    """The agent rules, each channel's default, and whether the name still has `avatar`."""
+    async with sessions() as session:
+        policy = await load_access_policy(session, tenant_id=world.tenant_id)
+        _, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
+        now = await get_agent_avatar(session, tenant_id=world.tenant_id, agent_name=COPY)
+    if now is not None:
+        assert (now.token, now.sha256) == (avatar.token, avatar.sha256), "not another image"
+    return policy.agent_rules, {r.channel_id: r.agent_name for r in channels}, now is not None
+
+
 @pytest.mark.parametrize("newer", ["gone", "just made"])
 async def test_a_copy_is_decided_on_the_lookup_after_the_last_read(
     committing_sessionmaker: async_sessionmaker[AsyncSession], newer: str
 ) -> None:
     """A newer namesake that is gone by the lookup leaves the copy answering, so it stays;
-    one made by then answers instead, so the copy may go."""
+    one made by then answers instead, so the copy may go, and the newer one keeps what the
+    name had."""
     world, runtime = await _own_copy(committing_sessionmaker)
+    copy_id = world.copy_id()
+    avatar, keys = await _avatar_and_keys(committing_sessionmaker, world, copy_id, "agent_newer")
     async with committing_sessionmaker.begin() as session:
         await save_space_agents(session, tenant_id=world.tenant_id, agents={"Acme": COPY})
     namesake = ma_agent(
@@ -343,9 +408,10 @@ async def test_a_copy_is_decided_on_the_lookup_after_the_last_read(
             steps.append("archive")
             return provider(request)
         assert request.url.path == "/v1/agents"
-        # The first list finds the copy, the second is the archive's own, the third the lookup.
+        # The first list finds the copy, the second is the archive's own, the third the lookup,
+        # the last what names are still used.
         lists = steps.count("list")
-        there = lists == 1 if newer == "gone" else lists == 2
+        there = lists == 1 if newer == "gone" else lists >= 2
         world.state.agents.pop("agent_newer", None)
         if there:
             world.state.agents["agent_newer"] = namesake
@@ -380,11 +446,100 @@ async def test_a_copy_is_decided_on_the_lookup_after_the_last_read(
     assert bool(world.archived(COPY)) == (newer == "just made")
     if newer == "just made":
         assert world.state.agents["agent_newer"]["archived_at"] is None
+    assert await _name_has(committing_sessionmaker, world, avatar) == (
+        {COPY: AgentRule(runs_in=(ROOM,))},
+        {ROOM: COPY, OTHER: "shared"},
+        True,
+    )
+    assert await _working(committing_sessionmaker, keys) == (
+        {copy_id, "agent_newer"} if newer == "gone" else {"agent_newer"}
+    )
+
+
+async def _archive_while_the_last_list_fails(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    namesake: bool,
+    unusable: tuple[str, bytes] | None = None,
+) -> tuple[dict[str, AgentRule], dict[str, str | None], bool]:
+    """Archive the copy; the list after it fails, with a 500 or as an `unusable` success (its
+    content type and body). With `namesake`, a newer agent of the same name is made while the
+    archive runs. What the name has after that."""
+    world, runtime = await _own_copy(sessions)
+    copy_id = world.copy_id()
+    avatar, keys = await _avatar_and_keys(sessions, world, copy_id, "agent_newer")
+    provider = _archiving(world.state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and world.archived(COPY):
+            if unusable is not None:
+                content_type, body = unusable
+                return httpx.Response(200, headers={"content-type": content_type}, content=body)
+            return httpx.Response(
+                500,
+                headers={"x-should-retry": "false"},  # no backoff in a test
+                json={"type": "error", "error": {"type": "api_error", "message": "boom"}},
+            )
+        if request.method == "POST" and namesake:
+            newer = ma_agent(id="agent_newer", name=COPY, tenant_id=world.tenant_id)
+            world.state.agents["agent_newer"] = newer.model_dump(mode="json")
+        return provider(request)
+
+    runtime = replace(runtime, client=build_fake_anthropic(respond))
+    with capture_logs() as logs:
+        done = await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+
+    assert (done.name, done.ma_agent_id, done.closed_channel_id) == (COPY, copy_id, ROOM)
+    said = ("event", "tenant_id", "ma_agent_id", "agent_names", "decided_from")
+    assert [tuple(log.get(k) for k in said) for log in logs if log["log_level"] == "warning"] == [
+        (
+            "agent_ownership.list_after_archive_failed",
+            str(world.tenant_id),
+            copy_id,
+            (COPY,),
+            "the listing before the archive",
+        )
+    ]
+    assert world.state.agents[copy_id]["archived_at"] is not None
+    if namesake:
+        assert world.state.agents["agent_newer"]["archived_at"] is None
+    assert await _working(sessions, keys) == {"agent_newer"}
+    return await _name_has(sessions, world, avatar)
+
+
+@pytest.mark.parametrize(
+    "unusable",  # synthetic
+    [
+        None,
+        ("application/json", b'{"data": ['),
+        ("text/html", b"<html></html>"),
+        ("application/json", b"null"),
+    ],
+    ids=["error 500", "malformed JSON", "HTML", "null"],
+)
+async def test_a_copys_name_is_cleared_when_the_list_after_the_archive_fails(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], unusable: tuple[str, bytes] | None
+) -> None:
+    """The list before the archive decides: no other agent had the name."""
+    left = await _archive_while_the_last_list_fails(
+        committing_sessionmaker, namesake=False, unusable=unusable
+    )
+    assert left == ({}, {OTHER: "shared"}, False)
+
+
+async def test_known_limit_a_namesake_made_during_an_archive_loses_its_rule_if_the_list_fails(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Not wanted, only accepted: nothing then shows that the newer agent exists. Keeping
+    every name when the listing fails could leave a channel pointing at an archived agent when
+    no replacement exists."""
+    left = await _archive_while_the_last_list_fails(committing_sessionmaker, namesake=True)
+    assert left == ({}, {OTHER: "shared"}, False)
 
 
 @pytest.mark.parametrize(
     ("spaces", "lists"),
-    [({}, 2), ({"Acme": None}, 2), ({"Acme": "shared"}, 3)],
+    [({}, 2), ({"Acme": None}, 2), ({"Acme": "shared"}, 3)],  # before the archive
     ids=["no Space", "a Space without an agent", "a Space with another agent"],
 )
 async def test_archiving_a_copy_asks_the_provider_only_for_the_names_spaces_hold(
@@ -395,7 +550,7 @@ async def test_archiving_a_copy_asks_the_provider_only_for_the_names_spaces_hold
     world, runtime = await _own_copy(committing_sessionmaker)
     async with committing_sessionmaker.begin() as session:
         await save_space_agents(session, tenant_id=world.tenant_id, agents=spaces)
-    copy_id = next(id_ for id_, agent in world.state.agents.items() if agent["name"] == COPY)
+    copy_id = world.copy_id()
     calls: list[tuple[str, str]] = []
     provider = _archiving(world.state)
 
@@ -406,7 +561,11 @@ async def test_archiving_a_copy_asks_the_provider_only_for_the_names_spaces_hold
     runtime = replace(runtime, client=build_fake_anthropic(respond))
     await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
 
-    assert calls == [("GET", "/v1/agents")] * lists + [("POST", f"/v1/agents/{copy_id}/archive")]
+    assert calls == [
+        *[("GET", "/v1/agents")] * lists,
+        ("POST", f"/v1/agents/{copy_id}/archive"),
+        ("GET", "/v1/agents"),  # which names are still used
+    ]
 
 
 async def test_a_copy_stays_while_the_access_settings_cannot_be_read(

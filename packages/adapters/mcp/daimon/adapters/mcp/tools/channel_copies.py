@@ -30,8 +30,8 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
 _NOTE = (
-    "The agent is archived and its rule and default are gone. A channel it was closed "
-    "with keeps its rule, so nothing answers there."
+    "The copy is archived. Daimon keeps the rule and default if its check finds another "
+    "agent using that name."
 )
 
 
@@ -110,13 +110,14 @@ def register_channel_copy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         admin.
 
         Only an agent ``set_channel_rule`` copied for a channel can be archived here,
-        never a built-in agent or a default. Pass ``channel_id``, the channel it was made
-        for, to drop its rule and default there with it; while its rule or a default
-        names anywhere else, the call is refused. The channel keeps its rule, so nothing
-        answers there afterwards. ``expected_ma_agent_id`` guards against a namesake
-        made since the agent was listed. While the agent answers for a saved Space, the
-        call is refused: whoever runs Daimon must change the Space's agent first. If the
-        access settings can't be read, ask an admin to check them.
+        never a built-in agent or a workspace or deployment default. Pass ``channel_id``,
+        the channel it was made for, to drop its rule and default there with it, unless
+        Daimon finds another agent using that name; while its rule or a default names
+        anywhere else, the call is refused. The channel keeps its own rule.
+        ``expected_ma_agent_id`` guards against a namesake made since the agent was
+        listed. While the agent answers for a saved Space, the call is refused: whoever
+        runs Daimon must change the Space's agent first. If the access settings can't be
+        read, ask an admin to check them.
         """
         return await _archive_channel_copy_impl(
             runtime,

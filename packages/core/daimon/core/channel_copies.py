@@ -5,7 +5,8 @@
 such a copy, never a built-in agent or a workspace or deployment default.
 A copy with an agent rule or a channel's default is refused, unless that one
 place is the channel named as closing, its own: its rule and default there go
-with it. The channel keeps its rule, so nothing answers there after.
+with it, unless Daimon finds another agent using that name. The channel keeps
+its own rule.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
+    names_used_after_archive,
     own_agent_names,
 )
 from daimon.core.agent_pins import agent_pin_names
@@ -187,13 +189,6 @@ async def archive_channel_copy(
         live = next((other for other in active if other.id == agent.id), None)
         if live is None or not set(own_agent_names("", live)).issubset(names):
             raise ChannelCopyArchiveRefused("changed")
-        used = {
-            alias
-            for other in active
-            if other.id != agent.id
-            for alias in own_agent_names("", other)
-        }
-        remaining = tuple(alias for alias in names if alias not in used)
         await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
@@ -229,6 +224,15 @@ async def archive_channel_copy(
             agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live.id),
             now=datetime.now(UTC),
         )
+        used = await names_used_after_archive(
+            client,
+            names,
+            tenant_id=tenant_id,
+            archived_id=live.id,
+            records=records,
+            before=active,
+        )
+        remaining = tuple(alias for alias in names if alias not in used)
         updated = without_agent_rules(policy, remaining)
         if updated != policy:
             await set_access_policy(session, tenant_id=tenant_id, policy=updated)

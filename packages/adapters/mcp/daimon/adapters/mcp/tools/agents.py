@@ -2542,10 +2542,11 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Delete an agent, for example churn-explorer, by archiving it. Admin-only.
 
         The agent leaves the tenant pool, which clears its channel/workspace
-        defaults so those channels fall back to the next routing tier. While it
-        answers for a saved Space, the call is refused: whoever runs Daimon must
-        change the Space's agent first. If the access settings can't be read, ask
-        an admin to check them."""
+        defaults so those channels fall back to the next routing tier, unless
+        Daimon finds another agent using that name. While it answers for a saved
+        Space, the call is refused: whoever runs Daimon must change the Space's
+        agent first. If the access settings can't be read, ask an admin to check
+        them."""
         await _archive_agent_impl(
             runtime,
             await _auth(ctx),

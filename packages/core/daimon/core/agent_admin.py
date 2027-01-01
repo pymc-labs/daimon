@@ -135,7 +135,7 @@ async def archive(
     ma_agent_id: str,
     audited: ChangeRecorder | None = None,
 ) -> str:
-    """Retire an agent and clear every place that named it; its name.
+    """Retire an agent and clear its unclaimed names; its name.
 
     A defaults-managed agent is refused, admins included.
     """
