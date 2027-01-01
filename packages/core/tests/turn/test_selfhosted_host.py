@@ -3854,3 +3854,13 @@ async def test_after_a_restart_a_delivered_steer_is_confirmed_only_under_a_key_i
     await steered.feed(steered.turn(restarted))
     assert _taken(steered) == (["taken:" + key] if confirmed else [])
     assert await steered.reply.resolve(key) == ("taken" if confirmed else "undecided")
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_an_ordinary_selfhosted_preparation_reads_and_writes_what_it_did(composed) -> None:
+    """Before a contained run could hold its slot. Reads first, then writes."""
+    from .conftest import statement_counts
+
+    request, *_ = composed
+    counts = await statement_counts(request, lambda: prepare_selfhosted(request))
+    assert counts == {"fresh": (8, 4), "reused": (6, 1), "released": (23, 7)}

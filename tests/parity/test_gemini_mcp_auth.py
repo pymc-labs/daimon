@@ -181,10 +181,16 @@ async def mcp_sdk(transport: httpx.MockTransport) -> AsyncIterator[genai.Client]
 
 
 @pytest.fixture
-async def sdk_wire() -> AsyncIterator[tuple[SDKTransport, Wire]]:
+async def client_wire() -> AsyncIterator[tuple[genai.Client, Wire]]:
     wire = Wire()
     async with mcp_sdk(httpx.MockTransport(wire.handle)) as client:
-        yield SDKTransport(client), wire
+        yield client, wire
+
+
+@pytest.fixture
+def sdk_wire(client_wire: tuple[genai.Client, Wire]) -> tuple[SDKTransport, Wire]:
+    client, wire = client_wire
+    return SDKTransport(client), wire
 
 
 async def gemini_auth_session(
@@ -1087,7 +1093,7 @@ async def test_both_gemini_mcp_test_clients_refuse_names_before_http_allocation(
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("checked", [False, True])
 async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
-    sdk_wire: tuple[SDKTransport, Wire],
+    client_wire: tuple[genai.Client, Wire],
     caplog: pytest.LogCaptureFixture,
     followup: bool,
     fallback: bool,
@@ -1095,7 +1101,7 @@ async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
 ) -> None:
     from mux.drivers.gemini.core import compile_agent
 
-    sdk, wire = sdk_wire
+    client, wire = client_wire
     resolver = Resolver()
     expected = compile_agent(
         AgentSpec(
@@ -1140,7 +1146,7 @@ async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
     if fallback:
         wire.statuses = [503, 200]
     check = MadeCheck() if checked else None
-    sdk.dispatch_check = check
+    sdk = SDKTransport(client, dispatch_check=check)
     dispatch = FlashTransport(sdk, Accounting()) if fallback else sdk
     await dispatch.create(request)
     # A reused environment is named inside the storage object, and is not a new one.

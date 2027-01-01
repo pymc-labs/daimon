@@ -1,5 +1,6 @@
 import ast
 import uuid
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -576,6 +577,11 @@ def test_one_helper_each_says_what_is_outside_a_grant_and_whether_a_run_may_act(
         ("core/daimon/core/contained_run.py", "admits", "outside_grant"),
         ("core/daimon/core/turn/template_mcp.py", "_give", "outside_grant"),
         ("core/daimon/core/turn/contained_dispatch.py", "_tools", "contained_tool_policy"),
+        (
+            "core/daimon/core/turn/gemini_prepare.py",
+            "_prepare_gemini_turn",
+            "contained_tool_policy",
+        ),
         ("core/daimon/core/turn/template_mcp.py", "_give", "authority"),
         ("core/daimon/core/turn/contained_dispatch.py", "_deciding", "authority"),
         ("core/daimon/core/contained_run.py", "authority", "authority_or_unread"),
@@ -739,3 +745,159 @@ def test_each_registered_kind_has_its_rules_and_any_other_has_none() -> None:
         "watch_report": KindRules(stand_in=True, continued=True, dispatched=False),
         "nope": None,
     }
+
+
+def _uses(expression: str) -> list[tuple[str, str]]:
+    """Each product function that reads `expression`, a name or an attribute of one."""
+    packages, uses = Path(__file__).parents[2], list[tuple[str, str]]()
+
+    def visit(node: ast.AST, path: str, function: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if isinstance(node, ast.Name | ast.Attribute) and ast.unparse(node) == expression:
+            uses.append((path, function))
+        for child in ast.iter_child_nodes(node):
+            visit(child, path, function)
+
+    for path in sorted(packages.rglob("*.py")):
+        relative = path.relative_to(packages)
+        if "tests" in relative.parts or relative.parts[0] == "mux":
+            continue
+        source = path.read_text()
+        if expression in source:
+            visit(ast.parse(source), relative.as_posix(), "")
+    return uses
+
+
+def test_one_helper_keeps_every_other_turn_out_of_a_contained_conversation() -> None:
+    """A provider's turn is prepared in one place; each provider reads its slot through one
+    helper, which leaves a run's session; a released session is read in one place. All read
+    the one mark that the run's binding carries."""
+    turn = "core/daimon/core/turn/"
+    expected = {
+        "contained_sessions.get": [
+            (turn + "contained_dispatch.py", "owns"),
+            (turn + "contained_dispatch.py", "_deciding"),
+        ],
+        # Written with the session, then read wherever another turn could go on from it.
+        "CONTAINED_REF": [
+            (turn + "carry_over.py", "thread_predecessor"),
+            (turn + "gemini_prepare.py", "created"),
+            (turn + "prepare.py", "with_recorded"),
+            (turn + "replace_binding.py", "turn_binding"),
+        ],
+        "turn_binding": [
+            (turn + "gemini_prepare.py", "_prepare_gemini_turn"),
+            (turn + "openai_host.py", "_prepare_with_runtime"),
+            (turn + "selfhosted_host.py", "_prepare_selfhosted"),
+        ],
+        "previous_refs": [(turn + "carry_over.py", "thread_predecessor")],
+        "hosted.prepare": [(turn + "prepare.py", "bind_session_impl")],
+        "prepare_gemini_turn": [(turn + "gemini_deployment.py", "")],
+    }
+    assert {name: _uses(name) for name in expected} == expected
+
+
+# Each other read of a slot's binding under `turn/`, once per call, and why it may stand.
+SLOT_READS = {
+    # The helper itself.
+    ("replace_binding.py", "turn_binding"): (1, "the one read"),
+    # Read the mark themselves.
+    ("prepare.py", "with_recorded"): (1, "takes no settings from a marked one"),
+    ("carry_over.py", "thread_predecessor"): (1, "carries nothing from a marked one"),
+    # Compare with a binding or session the turn already holds; never go on from what they read.
+    ("replace_binding.py", "adopt_space_binding"): (1, "equal to the one held, under the lease"),
+    ("replace_binding.py", "replace_binding"): (1, "the generation held, under the lease"),
+    ("persistence.py", "_check_binding"): (1, "equal to the turn's"),
+    ("binding.py", "prepared_persistence"): (4, "names the prepared session, or gives an era"),
+    ("gemini_prepare.py", "_prepare_gemini_turn"): (2, "an era; the winner equal to its own"),
+    ("openai_host.py", "_create"): (2, "an era; the generation held, under the lease"),
+    ("openai_host.py", "_prepare_with_runtime"): (1, "an era"),
+    ("openai_late_usage.py", "reread_turn"): (1, "names the session whose usage is read"),
+    ("selfhosted_deployment.py", "replay_binding"): (1, "names the session replayed"),
+    # Run at admission, before the slot is left, and take no session, words or settings.
+    ("admission.py", "read_retained"): (2, "the provider and model revision"),
+    ("admission.py", "_selfhosted_in_place"): (1, "a self-hosted binding's generation"),
+}
+
+
+def test_a_turn_reads_its_slot_through_one_helper() -> None:
+    """So a session that a contained run made there meanwhile is never gone on from."""
+    reads = Counter[tuple[str, str]]()
+
+    def visit(node: ast.AST, path: str, function: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if (isinstance(node, ast.Attribute) and node.attr == "get_binding") or (
+            isinstance(node, ast.Name) and node.id == "get_binding"
+        ):
+            reads[path, function] += 1
+        for child in ast.iter_child_nodes(node):
+            visit(child, path, function)
+
+    turn = Path(__file__).parents[1] / "daimon/core/turn"
+    for path in sorted(turn.rglob("*.py")):
+        visit(ast.parse(path.read_text()), path.relative_to(turn).as_posix(), "")
+    assert reads == {place: count for place, (count, _) in SLOT_READS.items()}
+
+
+# Places that set a field of the same name on something else, each with its number of hits.
+NOT_AN_ADMISSION = {
+    # A workflow step's own `contained`, which says how the step is held.
+    ("core/daimon/core/workflows/spec.py", "as_declared"): 1,
+}
+
+
+def _activations(source: str) -> list[tuple[int, str]]:
+    """The lines that could give an admission a contained run, with their function: its
+    constructor, a copy of it, an assignment, or a copy's `update` mapping. A name that only
+    looks alike counts too."""
+    names, lines, functions = {"contained", "contained_identity"}, set[int](), dict[int, str]()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            # Outer ones come first, so a line ends with its innermost function.
+            functions |= dict.fromkeys(range(node.lineno, (node.end_lineno or 0) + 1), node.name)
+        if isinstance(node, ast.Call):
+            called = ast.unparse(node.func).rpartition(".")[2]
+            passed = {word.arg for word in node.keywords}
+            if called in {"Admission", "replace", "_replace", "__replace__"} and names & passed:
+                lines.add(node.lineno)
+            strings = {arg.value for arg in node.args if isinstance(arg, ast.Constant)}
+            if called in {"setattr", "__setattr__"} and names & strings:
+                lines.add(node.lineno)
+            for word in node.keywords:
+                if word.arg == "update" and isinstance(word.value, ast.Dict):
+                    keys = {k.value for k in word.value.keys if isinstance(k, ast.Constant)}
+                    if names & keys:
+                        lines.add(node.lineno)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            if node.attr in names:
+                lines.add(node.lineno)
+    return [(line, functions.get(line, "")) for line in sorted(lines)]
+
+
+def test_nothing_gives_an_admission_a_contained_run_yet() -> None:
+    """What starts such a run comes with a change of its own, which names its place here."""
+    planted = """
+Admission(agent, contained=policy)
+replace(admission, memory_read_only=True)
+dataclasses.replace(admission, contained_identity=run)
+admission.contained = policy
+object.__setattr__(admission, "contained", policy)
+admission.model_copy(update={"contained": policy})
+RoomFacts(contained=True)
+read(admission.contained)
+def outer():
+    def inner():
+        return Admission(contained=policy)
+"""
+    assert _activations(planted) == [(line, "") for line in (2, 4, 5, 6, 7)] + [(12, "inner")]
+    packages = Path(__file__).parents[2]
+    found = Counter(
+        (path.relative_to(packages).as_posix(), function)
+        for path in packages.rglob("*.py")
+        if "tests" not in path.relative_to(packages).parts
+        and "contained" in (source := path.read_text())
+        for _, function in _activations(source)
+    )
+    assert found == NOT_AN_ADMISSION

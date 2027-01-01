@@ -750,6 +750,19 @@ async def test_a_pinned_deployments_own_turn_is_never_labelled_a_templates(full)
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 @pytest.mark.parametrize("full", [False], indirect=True)
+async def test_a_pinned_deployment_serves_no_contained_run(full):
+    """Its credential is an operator's file, or is kept beside the one that is compared with a
+    run's grant. It serves an ordinary turn."""
+    from .test_contained_preparation import refused_before_anything_is_made
+
+    request, _, _, _, calls, *_ = full
+    await refused_before_anything_is_made(request, calls)
+    selected = await read_preparation_counterpart(scope_channel_runtimes(request)[0])
+    assert selected.verified_counterpart == selected.counterpart
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("full", [False], indirect=True)
 async def test_a_pinned_copy_keeps_its_allowlist_where_a_tool_is_off(full, monkeypatch):
     """A tool Off here stays in a pinned install's allowlist; the server refuses it on call."""
     from daimon.core.features.model_input import SessionToolset

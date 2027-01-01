@@ -2498,6 +2498,10 @@ async def read_preparation_counterpart(
             raise AgentBackendRefused("revision_busy")
         if target is None or counterpart.agent.spec != target or current_source != source:
             raise UnsupportedCapability(("source_drift",), revision.profile)
+        policy = selected.admission.contained
+        if runtime.contained is not None and policy is not None:
+            # Only now: a grant held before the last of these checks could sign and send.
+            runtime.contained.verified(policy.granted(target), counterpart.agent.ref.id)
         return replace(selected, counterpart=counterpart, verified_counterpart=counterpart)
     except AdmissionDenied as error:
         # A refusal that names its own cause (e.g. GPT still being set up for this

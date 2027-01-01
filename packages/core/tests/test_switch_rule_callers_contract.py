@@ -273,6 +273,17 @@ _CORE_RULES = {
     ("turn/gemini_deployment.py", "GeminiPlan.read_counterpart.verify_native"): ProviderRule(
         "runtime", "raises", "prepared source, environment, and runtime plan"
     ),
+    ("turn/contained_entrance.py", "contained_pair"): ProviderRule(
+        "runtime", "raises", "A contained policy runs only as the run it was admitted for."
+    ),
+    ("turn/prepare.py", "bind_session_impl._checked"): ProviderRule(
+        "runtime", "raises", "A provider that serves a contained kind must return its check."
+    ),
+    ("turn/gemini_deployment.py", "_contained_check"): ProviderRule(
+        "runtime",
+        "raises",
+        "A contained run needs a template plan, its kind's rules and a signing secret.",
+    ),
     ("turn/gemini_deployment.py", "build_gemini_runtime"): ProviderRule(
         "runtime", "raises", "prepared source, environment, and runtime plan"
     ),
@@ -1499,6 +1510,9 @@ _SITE_COUNTS = {
         "packages/core/daimon/core/turn/gemini_deployment.py",
         "GeminiPlan.read_counterpart.verify_native",
     ): (3, 0),
+    ("packages/core/daimon/core/turn/gemini_deployment.py", "_contained_check"): (2, 0),
+    ("packages/core/daimon/core/turn/contained_entrance.py", "contained_pair"): (2, 0),
+    ("packages/core/daimon/core/turn/prepare.py", "bind_session_impl._checked"): (1, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "build_gemini_runtime"): (4, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "build_gemini_runtime.read"): (1, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "build_gemini_runtime.transport"): (
@@ -1510,7 +1524,7 @@ _SITE_COUNTS = {
         "build_gemini_runtime.verify_storage",
     ): (2, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "load_gemini_deployment"): (3, 0),
-    ("packages/core/daimon/core/turn/gemini_prepare.py", "_prepare_gemini_turn"): (10, 0),
+    ("packages/core/daimon/core/turn/gemini_prepare.py", "_prepare_gemini_turn"): (11, 0),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "old_gemini_session"): (1, 0),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "prepare_gemini_turn"): (2, 0),
     ("packages/core/daimon/core/turn/gemini_state.py", "_FlashAccounting.before_attempt"): (2, 0),

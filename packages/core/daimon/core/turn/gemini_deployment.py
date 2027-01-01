@@ -26,6 +26,9 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores.domain import BackendAgent
 from daimon.core.stores.neutral_catalog import AgentRevision
+from daimon.core.turn.contained_check import ContainedCheck, ContainedHold
+from daimon.core.turn.contained_dispatch import ContainedDispatch, contained_environment
+from daimon.core.turn.contained_entrance import contained_pair
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
     PROFILE,
@@ -62,6 +65,7 @@ from daimon.core.turn.runtime_manifest import (
     validate_counterpart_request,
 )
 from daimon.core.turn.runtimes import HostedBackend
+from daimon.core.turn.unattended import native_owner_gate
 from mux.contracts.completions import Completions
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ModelRef, Scope, ThreadRef
@@ -319,6 +323,8 @@ class GeminiPlan(BaseModel):
             and represented.environment is not None
             else self.environment
         )
+        if request.admission.contained is not None:
+            environment = contained_environment(self.environment.name)
         try:
             compile_agent(target, authenticated_mcp=full or mcp)
             if compile_environment(self.environment) != {"type": "remote", "sources": []}:
@@ -422,6 +428,42 @@ def load_gemini_deployment(request: ProviderPreparationRequest) -> GeminiPlan:
             request,
         )
     return plan
+
+
+# The registered kinds whose runs this provider serves; each other waits for its own change.
+_CONTAINED_KINDS = frozenset({"private_job"})
+
+
+def _contained_check(
+    request: ProviderPreparationRequest, plan: GeminiPlan
+) -> tuple[ContainedCheck, ContainedHold] | None:
+    """The check a contained run's requests pass, for the run it was admitted as."""
+    pair = contained_pair(request.admission, request.tenant_id, _CONTAINED_KINDS)
+    if pair is None:
+        return None
+    if plan.template_capabilities != "mcp":
+        # Only here does a run's credential come from `TemplateMCPCredential` and nowhere else,
+        # which compares it with the grant each time. Any other plan keeps or reads its own.
+        raise AdmissionDenied(reason="backend_unsupported")
+    _, run = pair
+    settings, secret = request.deps.settings, request.deps.mcp.jwt_secret
+    revision = request.admission.backend_revision
+    if settings is None or secret is None or revision is None:
+        raise AdmissionDenied(reason="backend_unsupported")
+    hold = ContainedHold(run)
+    check = ContainedDispatch(
+        request.deps.sessionmaker,
+        settings,
+        hold=hold,
+        secret=secret.get_secret_value().encode(),
+        owner_gate=native_owner_gate(request.deps, request.admission, request.tenant_id),
+        # The binding `prepare_gemini_turn` writes: a contained run never binds a shared thread.
+        slot=Slot(
+            thread=ThreadRef(channel=revision.channel, thread_id=request.thread_id),
+            account_id=request.scope.account_id,
+        ),
+    )
+    return check, hold
 
 
 def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
@@ -601,10 +643,12 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         unattended_turn,
     )
 
+    check, hold = _contained_check(request, plan) or (None, None)
     template_mcp = TemplateMCPCredential(
         request,
         scope,
         label=NO_CONFIRMATION_LABEL if mcp_template else GEMINI_PINNED_MCP_LABEL,
+        contained=hold,
     )
 
     def transport(config: ConfigRevision, authorized: Scope) -> GeminiTransportRuntime:
@@ -617,9 +661,14 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
 
         clients = request.deps.provider_clients.gemini
         return GeminiTransportRuntime(
-            configured_transport(api_key=secret, protect_storage_credentials=True, clients=clients)
+            configured_transport(
+                api_key=secret,
+                protect_storage_credentials=True,
+                clients=clients,
+                dispatch_check=check,
+            )
             if plan.source_capabilities is not None
-            else configured_transport(api_key=secret, clients=clients),
+            else configured_transport(api_key=secret, clients=clients, dispatch_check=check),
             configured_catalog_transport(api_key=secret, clients=clients)
             if request.admission.backend_revision_origin == "agent"
             else None,
@@ -641,6 +690,8 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         nonlocal counterpart_verified
         counterpart_verified = False
         template_mcp.catalogue = None
+        if hold is not None:
+            hold.clear()
         validate_counterpart_request(
             plan,
             preparation,
@@ -737,6 +788,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         provider_key=provider_key,
         read_agent_counterpart=read,
         materialize_root=materialize_root if plan.root_materialization else None,
+        contained=check,
         # Revokes whatever the turn minted; nothing when it ran on the pinned file.
         end_of_turn=template_mcp.finalize if shared is None else None,
         start_credential_renewal=template_mcp.start_turn if shared is None else None,
@@ -782,4 +834,5 @@ BACKEND = HostedBackend(
     reader=old_gemini_session,
     completions=_side_call_completions,
     reaches_loader=True,
+    contained_kinds=_CONTAINED_KINDS,
 )

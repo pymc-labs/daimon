@@ -75,6 +75,7 @@ from daimon.core.turn.replace_binding import (
     end_session,
     recorded_facts,
     replace_binding,
+    turn_binding,
 )
 from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.turn.selfhosted_state import (
@@ -740,7 +741,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     digest = request_digest(
         {"spec": digest_body(spec), "model": runtime.model, ANSWERS_REF: current.agent.id}
     )
-    binding = await store.get_binding(slot)
+    binding = await turn_binding(request, store, slot)
     source = (
         await binding_origin(
             binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
