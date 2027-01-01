@@ -20,7 +20,6 @@ from daimon.core import direct_messages, provider_routine
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_chat_turns import ChatCaller, _admit_as
 from daimon.core.audience_facts import RoomFacts
-from daimon.core.contained_run import ContainedRun
 from daimon.core.direct_messages import (
     admit_cold_dm,
     run_channel_timer,
@@ -453,11 +452,7 @@ async def test_an_unchanged_private_turn_is_never_told_to_wait(
 async def test_an_outsider_in_a_team_room_runs_held_on_a_hosted_provider(
     db_session, ask, provider_keys, monkeypatch, entry
 ):
-    """These entry points ask for no role at admission, so only the re-decision holds the person.
-    What the admission narrows the turn to stays."""
+    """These entry points ask for no role at admission, so only the re-decision holds the person."""
     ask = await _room(db_session, ask, "team", ("42",))
-    narrowed = ContainedRun("private_job", frozenset({"list_routines"}), frozenset(), (), ())
-    admission = replace(await IN_ROOM[entry](ask), contained=narrowed)
-    current, _ = await _prepared(ask, admission, monkeypatch)
+    current, _ = await _prepared(ask, await IN_ROOM[entry](ask), monkeypatch)
     assert current.hold is not None and current.hold.client
-    assert current.contained == narrowed

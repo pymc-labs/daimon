@@ -3461,7 +3461,12 @@ async def run_prepared_turn_impl(
                     else:
                         native_entry, native_policy = entry, entry_policy
                         host_builtins[0] = native_policy.allow_builtins
-                        owner_gate = native_owner_gate(deps, admission, tenant_id)
+                        check = prepared.runtime.contained if prepared.runtime else None
+                        owner_gate = (
+                            check.owner_gate
+                            if check is not None
+                            else native_owner_gate(deps, admission, tenant_id)
+                        )
                         # Selfhosted pauses every server tool at the host boundary when
                         # unattended (`ConfiguredTransport`) and denies built-ins
                         # `host_builtins` leaves off (`_builtins_allowed`). Keep the composed

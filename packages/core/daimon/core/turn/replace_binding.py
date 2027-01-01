@@ -47,11 +47,12 @@ from daimon.core.session_compat import (
 )
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TransferKind
+from daimon.core.thread_release import release_ended
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
-from daimon.core.turn.prepare import ContinuityOutcome
+from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.who_answers import Origin
 from mux.contracts.events import (
     AgentMessagePayload,
@@ -65,7 +66,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
 from mux.errors import BindingConflict, MuxError, ProviderError, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
-from mux.state.store import ERA_REF, SESSION_REF, StateStore
+from mux.state.store import CONTAINED_REF, ERA_REF, SESSION_REF, StateStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -277,6 +278,31 @@ async def hold_slot(
     finally:
         # Shielded: a cancelled caller must not leave the lease held until it expires.
         await asyncio.shield(_release(store, lease))
+
+
+async def turn_binding(
+    request: ProviderPreparationRequest, store: StateStore, slot: Slot
+) -> ProviderBinding | None:
+    """The binding a turn's host goes on from: the slot's, unless it is a contained run's.
+
+    An ordinary turn releases such a slot here and starts a session of its own; nothing of
+    the run's conversation is carried into it (`thread_predecessor`). A run that is still
+    sending, or a slot that moved meanwhile, means busy. A contained run is given the slot as
+    it is, and asks its check whether the session is its own."""
+    bound = await store.get_binding(slot)
+    if (
+        bound is None
+        or CONTAINED_REF not in bound.native_refs
+        or request.admission.contained is not None
+    ):
+        return bound
+    now = request.now()
+    async with hold_slot(store, slot, now):
+        if not await release_ended(
+            store, slot, generation=bound.generation, tenant_id=request.tenant_id, now=now
+        ):
+            raise _busy(now, "binding_changed")
+    return None
 
 
 async def adopt_space_binding(

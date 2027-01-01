@@ -78,9 +78,14 @@ from anthropic.types.beta.sessions.beta_managed_agents_user_tool_confirmation_ev
 )
 from daimon.core.turn import driver, run
 from daimon.core.turn.io import MuxTurnIO, TurnStream
+from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.db import statements
 from daimon.testing.turn_fakes import RecordingLifecycle
+from mux.contracts.ids import ThreadRef
+from mux.state.lease import Slot
+from mux.state.store import released_successor
 
 _T = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -453,3 +458,28 @@ async def turn_cancel_probe(monkeypatch: pytest.MonkeyPatch):
         yield probe
     finally:
         loop.set_exception_handler(previous)
+
+
+async def statement_counts(
+    request: ProviderPreparationRequest, prepare: Callable[[], Awaitable[object]]
+) -> dict[str, tuple[int, int]]:
+    """The reads and the writes of one ordinary preparation: in a free slot, of the
+    conversation it then goes on with, and after that one was released."""
+    revision, store = request.admission.backend_revision, request.deps.state_store
+    assert revision is not None and store is not None
+    thread = ThreadRef(channel=revision.channel, thread_id=request.thread_id)
+    slot = Slot(thread=thread, account_id=request.scope.account_id)
+    counts: dict[str, tuple[int, int]] = {}
+    for state in ("fresh", "reused", "released"):
+        if state == "released":
+            live = await store.get_binding(slot)
+            assert live is not None
+            await store.put_binding(
+                released_successor(live, released_at=datetime.now(UTC)),
+                expected_generation=live.generation,
+            )
+        with statements(request.deps.sessionmaker.kw["bind"]) as sent:
+            await prepare()
+        reads = sum(statement.lstrip().startswith("SELECT") for statement in sent)
+        counts[state] = (reads, len(sent) - reads)
+    return counts

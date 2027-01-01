@@ -221,7 +221,7 @@ class _ConfiguredTransport:
     ) -> None:
         self._api_key = api_key
         self._clients = clients
-        self.dispatch_check = dispatch_check
+        self._dispatch_check = dispatch_check
         self._protect_storage_credentials = protect_storage_credentials
         self._storage_tokens: set[RedactedCredential] = set()
         # Interaction id -> digests of mount and MCP headers sent (never the token).
@@ -229,6 +229,11 @@ class _ConfiguredTransport:
         # Shared like the storage tokens: each call gets a fresh SDKTransport, and
         # every later read must scrub a credential an earlier create dispatched.
         self._mcp_tokens: set[RedactedCredential] = set()
+
+    @property
+    def dispatch_check(self) -> DispatchCheck | None:
+        """The check this transport was made with, as `SDKTransport.dispatch_check`."""
+        return self._dispatch_check
 
     def mount_echo_digests(self, interaction_id: str) -> frozenset[str]:
         return self._mount_echoes.get(interaction_id)

@@ -1012,7 +1012,7 @@ class SDKTransport:
         mcp_tokens: set[RedactedCredential] | None = None,
         dispatch_check: DispatchCheck | None = None,
     ) -> None:
-        self.dispatch_check = dispatch_check
+        self._dispatch_check = dispatch_check
         self._protect_storage_credentials = protect_storage_credentials
         self._storage_tokens: set[RedactedCredential] = (
             storage_tokens if storage_tokens is not None else set()
@@ -1028,6 +1028,12 @@ class SDKTransport:
         self._interactions = nextgen.with_options(max_retries=0).interactions
         self._raw = nextgen.with_options(max_retries=0)
         self._models = client.aio.models
+
+    @property
+    def dispatch_check(self) -> DispatchCheck | None:
+        """The check this transport was made with. Fixed, so that what was asked as an operation
+        began holds to its end."""
+        return self._dispatch_check
 
     async def _finish_create[T](self, call: Coroutine[Any, Any, T]) -> T:
         """Keep a checked POST alive until its reply and notification settle."""

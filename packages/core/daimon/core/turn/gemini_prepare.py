@@ -8,12 +8,14 @@ clients are never discovered implicitly.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
 
 import structlog
+from daimon.core.contained_run import contained_tool_policy
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice, awaits_cache_write_rate, provider_cost_of
 from daimon.core.session_compat import ChangeReason, ReplaceSession, resolve_space_label
@@ -49,6 +51,7 @@ from daimon.core.turn.replace_binding import (
     end_session,
     recorded_facts,
     replace_binding,
+    turn_binding,
 )
 from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.core.turn.session_skills import (
@@ -70,16 +73,23 @@ from mux.contracts.usage import UsageObservation
 from mux.drivers.gemini import GeminiManagedAgents, compile_environment
 from mux.errors import (
     BindingConflict,
+    ContainmentRefused,
     ContinuityLost,
     HistoryNotFound,
     ProviderError,
     ScopeViolation,
     UnsupportedCapability,
 )
-from mux.profiles.gemini import INLINE_REUSE, SESSION_NAMESPACE, WITHHOLD_BUILTINS
+from mux.profiles.gemini import (
+    CONTAINED_TOOLS,
+    INLINE_REUSE,
+    SESSION_NAMESPACE,
+    WITHHOLD_BUILTINS,
+)
 from mux.state.lease import Slot
 from mux.state.operations import request_digest
-from mux.state.store import ERA_REF, StateStore, adopted_identity
+from mux.state.store import CONTAINED_REF, ERA_REF, StateStore, adopted_identity
+from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger(__name__)
@@ -147,6 +157,16 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     ):
         raise UnsupportedCapability(("gemini_durable_runtime",), PROFILE)
     journal, usage = runtime.journal, runtime.usage_store
+    # A contained run's session is made from its grant alone, and never from a
+    # conversation another turn made.
+    check = runtime.contained
+    if (check is None) != (admission.contained is None):
+        raise AdmissionDenied(reason="backend_unsupported")
+    policy: dict[str, JsonValue] | None = (
+        None
+        if check is None
+        else {name: [*tools] for name, tools in contained_tool_policy(check.granted()).items()}
+    )
     # Gemini usage is debited only after it is measured, and a root interaction has
     # no token envelope: the daily model cap refuses plainly here, before anything
     # is created. A fallback of the first request is checked too (`CappedFlashAccounting`).
@@ -219,6 +239,9 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     ):
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
     split = session_channel_skills(request)
+    if check is not None:
+        installs_skills = False
+        split = replace(split, attached=(), loadable=(), left_out=())
     downloads = bool(split.loadable) and fetches_skill_files(request, INLINE_REUSE)
     if split.attached and (
         deployment.max_output_tokens is not None
@@ -229,7 +252,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     thread = ThreadRef(channel=config.channel, thread_id=request.thread_id)
     slot = Slot(thread=thread, account_id=None if shared is not None else scope.account_id)
     store = journal.state_store
-    prior = await store.get_binding(slot)
+    prior = await turn_binding(request, store, slot)
+    if (
+        check is not None
+        and prior is not None
+        and not await check.owns(prior.native_refs.get("session"))
+    ):
+        raise ContainmentRefused(prior.id, "the conversation is not this run's")
     source = (
         await binding_origin(prior, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker)
         if prior is not None
@@ -288,11 +317,20 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     # A routine fire without its opt-in runs a session that leaves the agent's built-in
     # tools out of every interaction, as Managed Agents disables them on its session.
     request_origin = admission.request
-    withheld = routine_builtins_withheld(
+    withheld = check is not None or routine_builtins_withheld(
         request_origin.origin if request_origin is not None else None,
         request_origin.attended if request_origin is not None else None,
         admission.routine_sandbox_tools,
     )
+
+    # A contained run's creations replay for that run alone.
+    run = admission.contained_identity
+    creator = ""
+    if run is not None:
+        whole: dict[str, JsonValue] = {
+            part: str(value) for part, value in asdict(run).items() if value is not None
+        }
+        creator = ":run:" + request_digest(whole)
 
     async def created(era: str) -> ProviderBinding:
         agent = deployment.native_agent
@@ -304,11 +342,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             variant = admission.identity.system(spec.system, request.platform)
             if variant is not None:
                 spec = spec.model_copy(update={"system": variant})
-            agent = await backend.agents.create(scope, spec, key=f"{binding_id}{era}:agent")
+            agent = await backend.agents.create(
+                scope, spec, key=f"{binding_id}{era}{creator}:agent"
+            )
         environment = (
             deployment.self_hosted
             or await backend.environments.create(
-                scope, deployment.environment, key=f"{binding_id}{era}:environment"
+                scope, deployment.environment, key=f"{binding_id}{era}{creator}:environment"
             )
             if deployment.max_output_tokens is None
             else None
@@ -342,12 +382,16 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                             "binding_id": binding_id,
                             "thread": thread.model_dump(mode="json"),
                             **({WITHHOLD_BUILTINS: True} if withheld else {}),
+                            **({CONTAINED_TOOLS: policy} if policy is not None else {}),
                         },
                     )
                 },
             ),
-            key=f"{binding_id}{era}:session",
+            key=f"{binding_id}{era}{creator}:session",
         )
+        # New or replayed, and before any binding names it.
+        if check is not None and not await check.owns(session.ref.id):
+            raise ContainmentRefused(session.ref.id, "the conversation is not this run's")
         if files is not None:
             await tell_left_out(request, files, session.native)
         await tell_skill_notices(request, split, session.native)
@@ -357,6 +401,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 "native_refs": {
                     **session.binding.native_refs,
                     "answers": admission.agent.id,
+                    **({CONTAINED_REF: "1"} if check is not None else {}),
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
@@ -373,6 +418,10 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     async def replaced(
         old: OldSession, reasons: tuple[ChangeReason, ...]
     ) -> tuple[ProviderBinding, ContinuityOutcome]:
+        async def create(era: str) -> ProviderBinding:
+            with nullcontext() if check is None else check.replacing(old.session_id):
+                return await created(era)
+
         replacement = await replace_binding(
             store=store,
             slot=slot,
@@ -383,7 +432,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,
-            create=lambda era, _mounts, _lease: created(era),
+            create=lambda era, _mounts, _lease: create(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
             abandon=lambda lost: end_session(

@@ -65,6 +65,7 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
     retire_session,
+    turn_binding,
 )
 from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.turn.session_skills import (
@@ -632,7 +633,7 @@ async def _prepare_with_runtime(
         }
     )
     downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
-    binding = await store.get_binding(slot)
+    binding = await turn_binding(request, store, slot)
     source = (
         await binding_origin(
             binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker

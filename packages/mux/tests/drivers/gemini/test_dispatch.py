@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, fields
 from datetime import datetime
@@ -27,7 +27,13 @@ from mux.contracts.resources import (
     SkillUploadFile,
     ToolSpec,
 )
-from mux.drivers.gemini import DispatchCheck, DispatchFacts, GeminiManagedAgents, dispatch_facts
+from mux.drivers.gemini import (
+    DispatchCheck,
+    DispatchFacts,
+    GeminiManagedAgents,
+    configured_transport,
+    dispatch_facts,
+)
 from mux.drivers.gemini.core import require_compiled_fields
 from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt, FlashTransport
 from mux.drivers.gemini.mcp_auth import Binding, BoundCredential, RedactedCredential
@@ -148,6 +154,16 @@ async def harness() -> AsyncIterator[Harness]:
                 MemoryStorage(),
                 MemoryStateStore(),
             )
+
+
+@pytest.fixture
+async def unchecked(harness: Harness) -> AsyncIterator[SDKTransport]:
+    """Another process's transport to the same provider, made without a check."""
+    with build_gemini_client(
+        transport=httpx.MockTransport(harness[0].handle), api_key="dispatch-fixture-key"
+    ) as client:
+        async with client.aio:
+            yield SDKTransport(client)
 
 
 def driver(
@@ -2038,7 +2054,7 @@ async def test_a_recovered_fallback_is_never_priced_on_a_guess(
 
     async with protected(edge, check) as first, protected(edge, check) as second:
         ma = agents(first)
-        spec = session_spec(await agent_for(ma), allowed={})
+        spec = session_spec(await agent_for(ma), allowed={} if checked else None)
         session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
         edge.responses.extend([503, native(status="in_progress", usage={})])
         if receipt == "unsaved":
@@ -2301,7 +2317,7 @@ async def test_a_recovery_read_that_cannot_be_observed_keeps_a_checked_acceptanc
             state_store=state,
             account_scope_id="project",
         )
-        spec = session_spec(await agent_for(ma), allowed={})
+        spec = session_spec(await agent_for(ma), allowed={} if checked else None)
         session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
         edge.responses.append(native(status="in_progress", usage={}))
         await lose_the_save(ma, state, session)
@@ -2422,6 +2438,124 @@ async def test_contained_tools_name_exactly_what_an_open_server_offers(harness: 
             "allowed_tools": [{"mode": "auto", "tools": ["b", "a"]}],
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("allowed", "checked", "requests"),
+    [({}, False, 0), ({"own": ["a"]}, False, 0), ({}, True, 1), (None, False, 1)],
+    ids=["unchecked", "unchecked-with-a-tool", "checked", "ordinary"],
+)
+async def test_a_restored_session_with_contained_tools_sends_only_through_a_check(
+    harness: Harness,
+    unchecked: SDKTransport,
+    allowed: Object | None,
+    checked: bool,
+    requests: int,
+) -> None:
+    """Another process goes on with a stored session, on a transport of its own."""
+    edge, _, _, _, _ = harness
+    made = driver(harness)
+    spec = session_spec(await agent_for(made), allowed=allowed)
+    session = await made.sessions.create(SCOPE, spec, key="session")
+    edge.responses.append(native())
+    restored = driver(harness, transport=None if checked else unchecked)
+    with (
+        nullcontext()
+        if requests
+        else pytest.raises(UnsupportedCapability, match="unchecked_transport")
+    ):
+        await restored.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    assert len(edge.posts) == requests
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["save-lost", "saved"])
+async def test_a_send_repeated_without_the_check_reads_and_changes_nothing(
+    harness: Harness, unchecked: SDKTransport, saved: bool
+) -> None:
+    """The provider accepted the send, and the session was saved after it or not. Another
+    worker repeats the same key on a transport without the check."""
+    edge, _, sdk, storage, _ = harness
+    state = MemoryStateStore() if saved else HeldStateStore()
+
+    def worker(transport: SDKTransport) -> GeminiManagedAgents:
+        return GeminiManagedAgents(
+            transport, storage=storage, state_store=state, account_scope_id="project"
+        )
+
+    made = worker(sdk)
+    spec = session_spec(await agent_for(made), allowed={})
+    session = (await made.sessions.create(SCOPE, spec, key="session")).ref
+    edge.responses.append(native())
+    if isinstance(state, HeldStateStore):
+        await lose_the_save(made, state, session)
+    else:
+        await made.events.send(SCOPE, session, (MESSAGE,), key="send")
+    async with storage.read() as records:
+        stored = deepcopy(records.sessions)
+    gets = list(edge.gets)
+    with pytest.raises(UnsupportedCapability, match="unchecked_transport"):
+        await worker(unchecked).events.send(SCOPE, session, (MESSAGE,), key="send")
+    assert (edge.gets, len(edge.posts)) == (gets, 1)
+    async with storage.read() as records:
+        assert records.sessions == stored
+
+
+async def test_a_transport_keeps_the_check_it_was_made_with(harness: Harness) -> None:
+    _, check, sdk, _, _ = harness
+    name = "dispatch_check"
+    for transport in (sdk, configured_transport(api_key="fixture", dispatch_check=check)):
+        with pytest.raises(AttributeError, match="no setter"):
+            setattr(transport, name, None)
+        assert transport.dispatch_check is check
+
+
+async def test_a_contained_run_is_stopped_and_read_by_any_process(
+    harness: Harness, unchecked: SDKTransport
+) -> None:
+    edge, check, _, _, _ = harness
+    made = driver(harness)
+    spec = session_spec(await agent_for(made), allowed={})
+    session = (await made.sessions.create(SCOPE, spec, key="session")).ref
+    edge.responses.append(native(status="in_progress"))
+    assert (await made.events.send(SCOPE, session, (MESSAGE,), key="send")).status == "queued"
+    restored = driver(harness, transport=unchecked)
+    receipt = await restored.events.cancel(SCOPE, session, turn_id="i1", key="cancel")
+    assert (receipt.status, edge.cancels) == ("requested", ["i1"])
+    edge.reads["i1"] = native(status="cancelled")
+    assert (await restored.sessions.retrieve(SCOPE, session)).state == "idle"
+    assert (len(edge.posts), len(check.requests)) == (1, 1)
+
+
+@pytest.mark.parametrize("allowed", [{}, {"own": ["a"]}], ids=["no-tool", "a-tool"])
+@pytest.mark.parametrize("step", ["create", "replay", "file-of-a-new-one", "file-of-a-restored"])
+async def test_a_session_with_contained_tools_is_made_and_prepared_only_through_a_check(
+    harness: Harness, unchecked: SDKTransport, step: str, allowed: Object
+) -> None:
+    """A worker is lost, before its environment is saved or after; another goes on without the
+    check. It makes nothing, places nothing and sends nothing."""
+    edge, check, _, storage, _ = harness
+    made = driver(harness)
+    spec = session_spec(await agent_for(made), allowed=allowed)
+    if step in ("replay", "file-of-a-new-one"):
+        check.refuse = "environment"
+        with pytest.raises(ContainmentRefused):
+            await made.sessions.create(SCOPE, spec, key="session")
+    elif step == "file-of-a-restored":
+        await made.sessions.create(SCOPE, spec, key="session")
+    before = (len(edge.environments), len(edge.uploads), len(edge.posts))
+    async with storage.read() as records:
+        stored = deepcopy(records.sessions)
+    restored = driver(harness, transport=unchecked)
+    with pytest.raises(UnsupportedCapability, match="unchecked_transport"):
+        if step in ("create", "replay"):
+            await restored.sessions.create(SCOPE, spec, key="session")
+        else:
+            (record,) = stored.values()
+            await restored.sessions.place_file(SCOPE, record.session.ref, "keys/.env", b"KEY=1")
+    assert before == ((1 if step == "file-of-a-restored" else 0), 0, 0)
+    assert (len(edge.environments), len(edge.uploads), len(edge.posts)) == before
+    async with storage.read() as records:
+        assert records.sessions == stored
 
 
 async def test_a_refused_first_request_frees_its_hold(harness: Harness) -> None:
@@ -2706,10 +2840,9 @@ UNWRITTEN: dict[str, Object] = {
 @pytest.mark.parametrize("checked", [True, False], ids=["checked", "ordinary"])
 @pytest.mark.parametrize("field", list(UNWRITTEN))
 async def test_a_checked_request_holds_no_field_the_driver_does_not_write(
-    harness: Harness, field: str, checked: bool, credential: bool
+    harness: Harness, unchecked: SDKTransport, field: str, checked: bool, credential: bool
 ) -> None:
     edge, check, sdk, _, _ = harness
-    sdk.dispatch_check = check if checked else None
     request: Object = {**direct_request(), **UNWRITTEN[field]}
     if credential:
         server = MCPConnection(name="own", url="https://tools.invalid/mcp", credential_ref="ref")
@@ -2733,7 +2866,7 @@ async def test_a_checked_request_holds_no_field_the_driver_does_not_write(
         assert refused.value.before_dispatch is True
         assert edge.posts == check.requests == []
         return
-    await sdk.create(request)
+    await unchecked.create(request)
     (posted,) = edge.posts
     for name, value in UNWRITTEN[field].items():
         assert json.loads(posted)[name] == value
@@ -2805,7 +2938,7 @@ async def test_a_capped_model_request_passes_its_check_unchanged(harness: Harnes
 async def test_a_request_changed_while_its_check_waits_leaves_as_it_was_checked(
     harness: Harness,
 ) -> None:
-    edge, check, sdk, _, _ = harness
+    edge, *_ = harness
     tools: list[JsonValue] = [{"type": "code_execution"}]
     words: Object = {"type": "text", "text": "words"}
     request: Object = {**direct_request(), "tools": tools, "input": [words]}
@@ -2818,11 +2951,11 @@ async def test_a_request_changed_while_its_check_waits_leaves_as_it_was_checked(
             tools.append({"type": "google_search"})
             words["text"] = "other words"
 
-    sdk.dispatch_check = changing = Changing(edge)
+    changing = Changing(edge)
     edge.responses.append(native())
-    with dispatching(DispatchFacts("session", None, None)):
-        await sdk.create(request)
-    assert check.requests == []
+    async with protected(edge, changing) as sdk:
+        with dispatching(DispatchFacts("session", None, None)):
+            await sdk.create(request)
     assert edge.posts == [body for _, body in changing.requests]
     (posted,) = edge.posts
     assert json.loads(posted)["tools"] == tools[:1]
@@ -2832,7 +2965,7 @@ async def test_a_request_changed_while_its_check_waits_leaves_as_it_was_checked(
 async def test_an_environment_changed_while_its_check_waits_is_made_as_it_was_checked(
     harness: Harness,
 ) -> None:
-    edge, _, sdk, _, _ = harness
+    edge, *_ = harness
     sources: list[JsonValue] = []
     config: Object = {"sources": sources, "network": "disabled"}
 
@@ -2843,9 +2976,10 @@ async def test_an_environment_changed_while_its_check_waits_is_made_as_it_was_ch
             await super().environment(config)
             sources.append({"type": "repository", "source": "https://code.invalid", "target": "/"})
 
-    sdk.dispatch_check = changing = Changing(edge)
-    with dispatching(DispatchFacts("session", None, None)):
-        await sdk.create_environment(config)
+    changing = Changing(edge)
+    async with protected(edge, changing) as sdk:
+        with dispatching(DispatchFacts("session", None, None)):
+            await sdk.create_environment(config)
     assert len(sources) == 1
     (posted,) = edge.environments
     assert json.loads(posted) == {"sources": [], "network": "disabled"}

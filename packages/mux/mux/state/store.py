@@ -71,6 +71,10 @@ RELEASED_REF = "released"
 ERA_REF = "era"
 """The `native_refs` key a host stamps on a slot it adopted: the era suffix of its keys."""
 
+CONTAINED_REF = "contained"
+"""The `native_refs` key of a session made for one contained run, written with the session's
+own ref and kept when the slot is released: no other turn goes on from that session."""
+
 
 def is_released(binding: ProviderBinding | None) -> bool:
     """A released slot reads as unbound; its next first bind keeps its identity."""
@@ -105,7 +109,7 @@ def released_successor(
             **{
                 k: v
                 for k, v in current.native_refs.items()
-                if k in ("session", "account_scope", "space_binding", "answers")
+                if k in ("session", "account_scope", "space_binding", "answers", CONTAINED_REF)
             },
         }
         if SESSION_REF in current.native_refs
@@ -316,6 +320,7 @@ async def bind_new_slot(store: StateStore, binding: ProviderBinding) -> Provider
 __all__ = [
     "ConfigRevisionConflict",
     "ERA_REF",
+    "CONTAINED_REF",
     "PREVIOUS_PREFIX",
     "RELEASED_REF",
     "SESSION_REF",
