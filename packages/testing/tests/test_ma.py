@@ -15,7 +15,7 @@ from collections.abc import Iterator
 import anthropic
 import httpx
 import pytest
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, BadRequestError
 from anthropic.types.beta import BetaCloudConfig, BetaEnvironment
 from anthropic.types.beta.beta_managed_agents_session_stats import BetaManagedAgentsSessionStats
 from anthropic.types.beta.beta_managed_agents_session_usage import BetaManagedAgentsSessionUsage
@@ -198,6 +198,14 @@ async def test_make_fake_ma_handler_patches_an_agents_metadata() -> None:
         {"probe_a": "3"},
         {"probe_a": "3"},
     ]
+
+    # Observed live 2027-01-01 UTC: a null in place of the map is refused and changes nothing.
+    with pytest.raises(BadRequestError) as refused:
+        await agents.update(made.id, version=4, metadata=None)
+    assert refused.value.status_code == 400
+    assert "null is not a valid value for a map field" in str(refused.value)
+    latest = await agents.retrieve(made.id)
+    assert (latest.version, latest.metadata) == (4, {"probe_a": "3"})
 
 
 def test_environment_response_builder_returns_valid_sdk_type() -> None:
