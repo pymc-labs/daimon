@@ -24,6 +24,7 @@ from daimon.core.stores.github_access import (
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     continue_or_abort,
+    finished_by_release_before,
     handed_out_for_turn,
     is_person_wait,
     lock_open_request,
@@ -128,6 +129,8 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
     for request in locked.requests:
         if request.expires_at <= now or is_person_wait(request):
             continue
+        if await finished_by_release_before(session, request, now=now):
+            continue  # Seen here only when its approver's account is gone.
         if not await _credit_new_grant(session, request):
             continue
         await continue_or_abort(
@@ -194,8 +197,9 @@ async def settle_wait_before_answer(
     token for a repo granted since. And it never ends another turn's admin wait, which is other
     work. `answer` is None when the call will save a request instead.
 
-    `ready` holds only for a repo that gets a token, which `granted_repositories` decides here,
-    under the caller's grant locks. Who granted it, and when, is another question.
+    `ready` holds only for a repo that gets a token in this person's turns, by the same selection
+    as their token preparation, under the caller's grant locks. The scheduled pass has no person
+    to ask about (`granted_repositories`).
     """
     handed_out = await handed_out_for_turn(
         session,
@@ -212,14 +216,15 @@ async def settle_wait_before_answer(
     if answer is None:
         return SettledWait()
     if answer == "ready":
-        served = await github_access.granted_repositories(
-            session,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            ability="write",
-            mode=await github_person_mode(session, tenant_id, agent_id),
+        # The person is known here, so this asks what their own tokens cover.
+        reach = await github_access.request_repositories(
+            session, tenant_id=tenant_id, agent_id=agent_id, asker=requester_account_id
         )
-        if repo_name.casefold() not in served:
+        tokens = github_access.rows_given_a_token(*github_access.admissible_grant_rows(reach.rows))
+        if not any(
+            level == "write" and repo.repo_full_name.casefold() == repo_name.casefold()
+            for _, repo, level in tokens
+        ):
             return SettledWait(served=False)
     row = await lock_open_request(
         session,
@@ -357,6 +362,8 @@ async def approve_connected_request(
     require_admin_wait(request)
     if not still_admin:
         raise ValueError("Only an admin can approve this request.")
+    if await finished_by_release_before(session, request, now=current):
+        return False
     for repo in selected:
         assert repo is not None
         ceiling: Literal["write"] = "write"
@@ -432,6 +439,8 @@ async def approve_connection_request(
         return False
     if not still_admin:
         raise ValueError("Only an admin can connect repos.")
+    if await finished_by_release_before(session, request, now=current):
+        return False
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
     request.updated_at = current

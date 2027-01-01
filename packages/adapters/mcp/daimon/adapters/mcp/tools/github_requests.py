@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import uuid
 from collections.abc import Awaitable, Callable
@@ -442,7 +443,13 @@ async def _request_as_main(
                     runtime,
                     auth,
                     origin,
-                    lambda: RequestCard("You asked for another repo instead.", None),
+                    functools.partial(
+                        RequestCard,
+                        "This request is finished."
+                        if repo_name.casefold() in {name.casefold() for name in old.repo_names}
+                        else "You asked for another repo instead.",
+                        None,
+                    ),
                     on=old.id,
                 )
     if in_dm and origin.platform == "discord" and request.status == "waiting_github":

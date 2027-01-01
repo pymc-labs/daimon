@@ -74,6 +74,7 @@ from daimon.core.stores.turn_origins import create_origin, delete_origin, get_ac
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.factories import (
     make_account,
+    make_agent_github_grant,
     make_broken_github_sign_in,
     make_github_account_access,
     make_github_repo_facts,
@@ -2080,22 +2081,21 @@ async def test_a_sign_in_does_not_go_on_with_a_repo_the_agent_can_only_read(
     assert dm.buttons() == {"Use another GitHub account": "link", "Cancel request": "cancel"}
 
 
-@pytest.mark.parametrize("old", ["pending", "claimed", "delivered", "cancelled", "skipped"])
-async def test_a_sign_in_keeps_to_the_work_the_release_before_queued(
-    person_dm: Dm, old: str
-) -> None:
-    """That release left an approved request open, and queued its work under another key."""
-    dm = person_dm
-    first = await dm.ask()
-    assert first.request_id is not None
-    await connect_for(dm, agent="write")
-    admin_id = await make_admin(dm)
-    old_key = grant_wake_key(first.request_id)
+#: What became of work in the queue, as the dispatcher records it.
+ENTRY: dict[str, str] = {
+    "pending": "status = 'pending'",
+    "claimed": "status = 'claimed', started_at = now()",
+    "interrupted": "status = 'skipped', skip_reason = 'interrupted', started_at = now()",
+    "superseded": "status = 'skipped', skip_reason = 'skip_superseded'",
+    "delivered": "status = 'delivered', started_at = now()",
+    "cancelled": "status = 'cancelled'",
+}
+
+
+async def approved_by_the_release_before(dm: Dm, request_id: uuid.UUID, entry: str) -> uuid.UUID:
+    """That release left the request open, and queued its work under a key of its own."""
+    admin_id = await granted_in_the_server(dm)
     async with dm.runtime.session_factory.begin() as session:
-        await github_access.stage_grant(
-            session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=701,
-            baseline_access="write", ceiling_access="write", granted_by_account_id=admin_id,
-        )  # fmt: skip
         await session.execute(
             text("UPDATE github_access_requests SET approved_by_account_id = :admin"),
             {"admin": admin_id},
@@ -2105,21 +2105,153 @@ async def test_a_sign_in_keeps_to_the_work_the_release_before_queued(
             parent_channel_id=dm.origin.parent_channel_id, thread_id=dm.origin.thread_id,
             requester_account_id=dm.auth.account_id, requester_external_user_id="42",
             target_ma_agent_id=dm.origin.responder_ma_agent_id, target_name="Researcher",
-            reason="github_access_ready", idempotency_key=old_key, requested_work=WORK,
-            available_at=datetime.now(UTC),
+            reason="github_access_ready", idempotency_key=grant_wake_key(request_id),
+            requested_work=WORK, available_at=datetime.now(UTC),
         )  # fmt: skip
-        await session.execute(text("UPDATE task_continuations SET status = :old"), {"old": old})
+        await session.execute(text(f"UPDATE task_continuations SET {ENTRY[entry]}"))
+    return admin_id
 
-    assert await sign_in(dm) == GOES_ON, "also when the work has run"
-    await scheduled_pass(dm)
+
+async def entries(dm: Dm) -> list[tuple[Any, ...]]:
+    async with dm.runtime.session_factory() as session:
+        rows = await session.execute(
+            text(
+                "SELECT idempotency_key, requested_work, status, skip_reason, started_at "
+                "FROM task_continuations ORDER BY created_at"
+            )
+        )
+        return [tuple(row) for row in rows]
+
+
+@pytest.mark.parametrize("entry", ENTRY)
+@pytest.mark.parametrize("met_by", ["sign-in", "pass", "approval", "end of the wait"])
+async def test_a_request_that_the_release_before_queued_is_finished(
+    person_dm: Dm, met_by: str, entry: str
+) -> None:
+    dm = person_dm
+    first = await dm.ask()
+    assert first.request_id is not None
+    admin_id = await approved_by_the_release_before(dm, first.request_id, entry)
+    before = await entries(dm)
+
+    if met_by == "sign-in":
+        assert await sign_in(dm) == "Linked as @maya."
+    elif met_by == "pass":
+        async with dm.runtime.session_factory.begin() as session:
+            # The pass looks at it once the approver's account is erased.
+            await session.execute(
+                text("UPDATE github_access_requests SET approved_by_account_id = NULL")
+            )
+        await scheduled_pass(dm)
+    elif met_by == "approval":
+        assert not await approve_connected(
+            dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
+            request_id=first.request_id, account_id=admin_id,
+        )  # fmt: skip
+    else:
+        async with dm.runtime.session_factory.begin() as session:
+            assert (
+                await claim_due_expiry_group(
+                    session, platform="discord", now=datetime.now(UTC) + timedelta(days=8)
+                )
+                == []
+            )
 
     assert await request_status(dm, first.request_id) == "ready"
-    dropped = old in ("cancelled", "skipped")
-    assert await queued_work(dm) == {
-        old_key: old,
-        **({first.request_id: "pending"} if dropped else {}),
-    }
-    assert await run_queue(dm) == ([WORK] if dropped or old == "pending" else [])
+    assert await entries(dm) == before
+    assert await run_queue(dm) == ([WORK] if entry == "pending" else [])
+
+
+@pytest.mark.parametrize(
+    ("mode", "entry"),
+    [
+        ("off", "pending"), ("off", "interrupted"), ("off", "superseded"), ("off", "delivered"),
+        ("on", "pending"),
+    ],
+)  # fmt: skip
+async def test_new_work_is_not_saved_on_a_request_the_release_before_finished(
+    person_dm: Dm, mode: str, entry: str
+) -> None:
+    dm = person_dm
+    footer = await dm.ask()
+    assert footer.request_id is not None
+    await approved_by_the_release_before(dm, footer.request_id, entry)
+    before = await entries(dm)
+    footer_turn = dm.origin.id
+    await next_turn(dm)
+    await set_mode(dm, mode)
+
+    header = await dm.ask(work=HEADER)
+
+    assert header.request_id not in (None, footer.request_id)
+    assert await saved_work(dm) == {footer_turn: (WORK, "ready"), dm.origin.id: (HEADER, "open")}
+    if mode == "on":
+        assert header.status == "waiting" and await entries(dm) == before
+        return
+    assert header.status == "personal_link"
+    assert await sign_in(dm) == GOES_ON
+    assert await entries(dm) == [*before, (header.request_id, HEADER, "pending", None, None)]
+    assert await run_queue(dm) == [*([WORK] if entry == "pending" else []), HEADER]
+    assert await run_queue(dm) == []
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["signed out", "signed in"])
+async def test_a_turn_does_not_repeat_its_work_that_the_release_before_queued_meanwhile(
+    person_dm: Dm, linked: bool
+) -> None:
+    dm = person_dm
+    if linked:
+        await link(dm)
+    first = await dm.ask()
+    assert first.request_id is not None
+    await approved_by_the_release_before(dm, first.request_id, "pending")
+    for _ in range(2):
+        again = await dm.ask()
+        assert (again.status, again.message) == ("waiting", IN_ITS_OWN_REPLY)
+    assert await request_rows(dm) == 1
+    assert await queued_work(dm) == {grant_wake_key(first.request_id): "pending"}
+    assert await run_queue(dm) == [WORK]
+
+
+@pytest.mark.parametrize(
+    ("mode", "reaches", "status"),
+    [
+        ("off", "all", "no_admin"), ("shadow", "all", "no_admin"), ("on", "all", "no_admin"),
+        ("off", "one", "no_admin"), ("shadow", "one", "no_admin"), ("on", "one", "ready"),
+    ],
+)  # fmt: skip
+async def test_ready_is_asked_of_the_persons_own_tokens(
+    person_dm: Dm, mode: str, reaches: str, status: str
+) -> None:
+    """The agent has repos from 13 GitHub accounts, added before the limit. Tokens cover 12, and
+    the one asked for was added last. With personal access On, someone who can use only that one
+    gets its token."""
+    dm = person_dm
+    await link(dm)
+    await set_mode(dm, mode)
+    async with dm.runtime.session_factory.begin() as session:
+        for number in range(1, 14):
+            name = SITE if number == 13 else f"org{number}/repo"
+            await github_app_installations.upsert(
+                session, installation_id=number, account_login=name.partition("/")[0],
+                repo_full_names=[name],
+            )  # fmt: skip
+            await make_tenant_github_repo(
+                session, tenant_id=dm.auth.tenant_id, repo_id=number, full_name=name,
+                installation_id=number,
+            )  # fmt: skip
+            await make_agent_github_grant(
+                session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=number
+            )
+        await session.execute(
+            text(
+                "UPDATE tenant_github_repos "
+                "SET authorized_at = authorized_at - interval '1 hour' WHERE repo_id < 13"
+            )
+        )
+    for number in range(1, 14):
+        await maya_reaches(dm, number, "write" if reaches == "all" or number == 13 else "none")
+    assert (await dm.ask()).status == status
 
 
 @pytest.mark.parametrize("saved", [False, True], ids=["first call", "repeated call"])

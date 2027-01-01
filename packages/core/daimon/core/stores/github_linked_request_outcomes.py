@@ -13,7 +13,11 @@ from daimon.core.stores.github_access import (
     granted_repositories,
     read_person_request_facts_in_session,
 )
-from daimon.core.stores.github_access_requests import AccessRequest, ready_and_continue
+from daimon.core.stores.github_access_requests import (
+    AccessRequest,
+    finished_by_release_before,
+    ready_and_continue,
+)
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_person_identity import GitHubIdentity
 from sqlalchemy import select
@@ -44,6 +48,8 @@ async def commit_linked_request(
         current = datetime.now(UTC)
         row = locked.requests[0] if locked.requests else None
         if row is None or row.status not in ("open", "waiting_github") or row.expires_at <= current:
+            return "gone"
+        if await finished_by_release_before(session, row, now=current):
             return "gone"
         # The grants and workspace locks hold the decision facts through commit.
         if row.waits_for == "person":

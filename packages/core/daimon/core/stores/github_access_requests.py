@@ -201,10 +201,17 @@ async def request_access(
         row.updated_at = current
         await session.flush()
         row = None
+    same_repo = row is not None and repo_name.casefold() in {
+        name.casefold() for name in row.repo_names
+    }
+    if (
+        row is not None
+        and same_repo
+        and await finished_by_release_before(session, row, now=current)
+    ):
+        row = None  # New work gets a request of its own.
     if row is not None and (
-        repo_name.casefold() not in {name.casefold() for name in row.repo_names}
-        or row.required_ability != required_ability
-        or row.waits_for != waits_for
+        not same_repo or row.required_ability != required_ability or row.waits_for != waits_for
     ):
         # Only one live card is allowed per thread. Supersede the old decision
         # so the new card cannot inherit its write access or approve its repo.
@@ -491,12 +498,15 @@ async def handed_out_for_turn(
         ),
     )
     for row in locked.requests:
+        await finished_by_release_before(session, row, now=datetime.now(UTC))
         if row.status != "ready" or repo_name.casefold() not in {
             name.casefold() for name in row.repo_names
         }:
             continue
-        if await has_queue_entry(session, row.id):
-            return row.id
+        # A worker of the release before can have queued it while this turn ran.
+        for key in (row.id, grant_wake_key(row.id)):
+            if await has_queue_entry(session, key):
+                return row.id
     return None
 
 
@@ -507,14 +517,29 @@ def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(request_id, "agent-grant")
 
 
-async def has_queue_entry(session: AsyncSession, request_id: uuid.UUID) -> bool:
-    """Whether the request's work is in the queue or has run, under its own key or the key of the
-    release before. Work that was dropped, or never queued, starts in no later turn."""
-    for key in (request_id, grant_wake_key(request_id)):
-        entry = await get_continuation(session, idempotency_key=key)
-        if entry is not None and entry.status not in ("cancelled", "skipped"):
-            return True
-    return False
+async def has_queue_entry(session: AsyncSession, key: uuid.UUID) -> bool:
+    """Whether work under `key` is in the queue or has run, and was not dropped."""
+    entry = await get_continuation(session, idempotency_key=key)
+    return entry is not None and entry.status not in ("cancelled", "skipped")
+
+
+async def finished_by_release_before(
+    session: AsyncSession, row: GitHubAccessRequest, *, now: datetime
+) -> bool:
+    """Close a locked request whose work the release before this one queued; whether it was one.
+
+    That release left the request open. Its entry stands, whatever became of it: work that waits
+    runs on its own, and work that started, or that a newer message replaced, must not start
+    again. So nothing more is queued for the request, and no later work is saved on it."""
+    if (
+        row.status not in _ACTIVE
+        or await get_continuation(session, idempotency_key=grant_wake_key(row.id)) is None
+    ):
+        return False
+    row.status = "ready"
+    row.updated_at = now
+    await session.flush()
+    return True
 
 
 async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
@@ -597,6 +622,7 @@ async def decline_admin_request(
         or row.status not in _ACTIVE
         or row.expires_at <= current
         or (row.status == "open" and row.approved_by_account_id is not None)
+        or await finished_by_release_before(session, row, now=current)
     ):
         return False
     require_admin_wait(row)
@@ -619,7 +645,9 @@ async def lock_open_request(
     requester_account_id: uuid.UUID,
     agent_id: uuid.UUID,
 ) -> GitHubAccessRequest | None:
-    """The one request a person can have open with an agent in a conversation, locked."""
+    """The one request a person can have open with an agent in a conversation, locked.
+
+    None for one that the release before this one finished (`finished_by_release_before`)."""
     key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
@@ -638,7 +666,10 @@ async def lock_open_request(
             )
         ),
     )
-    return locked.requests[0] if locked.requests else None
+    row = locked.requests[0] if locked.requests else None
+    if row is None or await finished_by_release_before(session, row, now=datetime.now(UTC)):
+        return None
+    return row
 
 
 async def retire_open_request(
@@ -677,7 +708,10 @@ async def ready_and_continue(
     request_id: uuid.UUID,
     now: datetime | None = None,
 ) -> bool:
-    """Close one pending request and enqueue its remaining work atomically, if it is not queued.
+    """Close one pending request and enqueue its remaining work atomically.
+
+    False when the request was over already, or the release before this one finished it
+    (`finished_by_release_before`).
 
     `now` is when the caller judged the request. The work counts from the clock here, after the
     last lock: a message the person wrote while the decision waited does not replace it.
@@ -692,13 +726,15 @@ async def ready_and_continue(
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False
+    if await finished_by_release_before(session, row, now=current):
+        return False
     if row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
         return False
     row.status = "ready"
     row.updated_at = current
-    if row.requested_work and not await has_queue_entry(session, row.id):
+    if row.requested_work:
         await record_continuation(
             session,
             tenant_id=row.tenant_id,
@@ -782,7 +818,11 @@ async def claim_due_expiry_group(
         )
         .order_by(GitHubAccessRequest.expires_at, GitHubAccessRequest.id),
     )
-    group = list(locked.requests)
+    group = [
+        row
+        for row in locked.requests
+        if not await finished_by_release_before(session, row, now=now)
+    ]
     for row in group:
         row.status = "expired"
         row.updated_at = now
