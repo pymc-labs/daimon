@@ -866,11 +866,15 @@ async def test_a_private_job_that_reads_nothing_reads_nothing_contained(
         assert [server.name for server in run.target.mcp_servers] == ["daimon-mcp"]
         assert await run.read(run.ordinary) == (False, 0)
         assert await run.read(run.contained) == (False, 0)
-        # Nor is it told of a read: no such tool is listed, and none is named.
+        # Nor is it shown a way to a read. An eval turn is not the job's own at all.
         listed = await mcp_session(run.app, token=run.contained, method="tools/list")
         names = {item["name"] for item in listed["result"]["tools"]}
-        _, shown = await run.text(run.contained, "what_can_i_use", {})
-        assert ("use_tool" in names, "read on Tools" in shown) == (False, False)
+        answered, shown = await run.text(run.contained, "what_can_i_use", {})
+        if turn == "eval":
+            assert (names, answered) == (set(), False)
+        else:
+            assert (names, answered) == ({"what_can_i_use"}, True)
+            assert "read on Tools" not in shown
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
@@ -892,7 +896,8 @@ async def test_what_the_data_servers_route_refuses_is_not_listed(
     ) as run:  # fmt: skip
         ordinary, contained = await run.read(run.ordinary), await run.read(run.contained)
         assert (ordinary, contained) == ((True, 1), (True, 1))
-        assert "read on Tools" in (await run.text(run.contained, "what_can_i_use", {}))[1]
+        answered, shown = await run.text(run.contained, "what_can_i_use", {})
+        assert answered and "read on Tools" in shown
         if change == "operator_rule":
             run.settings.tool_safety = ToolSafetyPolicy(enabled=True, denied=("tools/read",))
         elif change == "other_name":
@@ -906,7 +911,12 @@ async def test_what_the_data_servers_route_refuses_is_not_listed(
             )
         ordinary, contained = await run.read(run.ordinary), await run.read(run.contained)
         assert (ordinary, contained) == ((False, 0), (False, 0))
-        assert "read on Tools" not in (await run.text(run.contained, "what_can_i_use", {}))[1]
+        answered, shown = await run.text(run.contained, "what_can_i_use", {})
+        assert answered and "read on Tools" not in shown
+        listed = await mcp_session(run.app, token=run.contained, method="tools/list")
+        # The operator's rule is on one of the server's two reads, so the way to the other stays.
+        names = {item["name"] for item in listed["result"]["tools"]}
+        assert ("use_tool" in names) is (change == "operator_rule")
 
 
 # What the server's list names | the agent's own name, its turn's name for it, whether Daimon made

@@ -492,13 +492,46 @@ _GATE = "mcp/middleware/capability_gate.py"
 _IDENTITY = "mcp/middleware/mcp_identity.py"
 _NEVER = "no contained run comes here"
 _LATE = "only the call can tell, so the list may show more"
-# Every step of a real call that can refuse it, by the function that takes it | what the
-# listing asks in its place, or why it asks nothing. A new step is given its place here.
+# Where the list is known to show more: it may keep a target whose call is then refused, never
+# the other way. The call's own decider | what the list reads in its place | why they can differ.
+_REFUSED = "the call refuses; the list may still show it"
+_CORRECTED = "the relay, which lists by the call's own way, leaves it out at listing time"
+_SHOWS_MORE: dict[str, tuple[tuple[str, str], tuple[str, str], str, str]] = {
+    "the address of a saved rule": (
+        ("mcp/middleware/tool_rule_backstop.py", "tool_rule_refusal"), (_ACCESS, "_live_own"),
+        "a deny saved with another spelling of Daimon's address: the call compares addresses, "
+        "the list their text", _REFUSED,
+    ),
+    "where the agent may run": (
+        ("core/door_private.py", "require_private_reader"),
+        ("core/door_private_execution.py", "hosted_run_reads"),
+        "an access policy that keeps the agent out of direct messages", _REFUSED,
+    ),
+    "whose execution it is": (
+        ("core/door_execution.py", "identify_hosted_run"),
+        ("core/door_private_execution.py", "hosted_run_reads"),
+        "an execution now bound to another provider, or stopped by a person", _REFUSED,
+    ),
+    "the caller a signed server is told": (
+        ("core/caller.py", "thread_wake"), ("core/contained_run.py", "_watch_authority"),
+        "a report's turn whose record does not name the thread as its channel", _CORRECTED,
+    ),
+    "what kind of credential it is": (
+        ("mcp/connector_relay.py", "record_connectors"),
+        ("core/signed_server_access.py", "dialled_servers"),
+        "an agent whose own process asks for approval, called with a credential that expects "
+        "approval cards", _CORRECTED,
+    ),
+}  # fmt: skip
+# Every step of a real call that can refuse it, by the function that takes it | what the list
+# reads about the same thing, a row of `_SHOWS_MORE`, or why it reads nothing. A new step is given
+# its place here. That the two agree is shown only where they are one function (`_LIVE_FACTS`,
+# `_INSIDE`) or by a differential test, never by this table.
 _CALL_STEPS: dict[tuple[str, str], dict[str, str]] = {
     # Around every tool of Daimon's: the listing asks `_live_own`.
     (_IDENTITY, "_resolve_request"): {
         "operator_denied_key": "unattended_agent_decider",
-        "tool_rule_refusal": "unattended_agent_decider",
+        "tool_rule_refusal": "the address of a saved rule",
         "own_tool_set_refusal": "get_enabled_daimon_tools",
     },
     (_IDENTITY, "_resolve_isolated"): {
@@ -565,10 +598,10 @@ _CALL_STEPS: dict[tuple[str, str], dict[str, str]] = {
 }  # fmt: skip
 _SAME = "the relay's own list comes this way too"
 _STATE = "the deployment, the process, or what Discord says at that moment"
-# The rest of the way, to where the request leaves: each function the listing does not call
-# itself | how many points it can stop at (`_points`) | why the listing asks none of them but
-# these, which are about the run | what the listing asks for each of those. A new refusal changes
-# the count: give it its place here, or have the listing ask it, and then count again.
+# The rest of the way, to where the request leaves: each function the list does not call itself |
+# how many points it can stop at (`_points`) | what they are, but for those about the run | for
+# each of those, what the list reads about the same thing, or a row of `_SHOWS_MORE`. A new refusal
+# changes the count: give it its place here, and then count again.
 _WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
     # A watch's call of its agent's own signed server.
     ("mcp/connector_relay.py", "_answer"): (6, _SAME, {}),
@@ -585,6 +618,7 @@ _WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
         "served is not None": "attached_reads",
         "served is not None and served[1].workspaces == workspace": "_hosted_connections",
         "run is not None or not write_call": "attached_reads",
+        "connector.url != target.connector.url": "what kind of credential it is",
     }),
     ("mcp/connector_relay.py", "_signed_request"): (2, _SAME, {}),
     ("mcp/provider_signing.py", "provider_caller"): (15, _SAME, {
@@ -596,7 +630,7 @@ _WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
     ("mcp/provider_signing.py", "check"): (2, _SAME, {}),
     ("mcp/identity_relay.py", "decide"): (18, _SAME, {
         "caller.hold is not None": "live_asker", "unlisted is not None": "caller_refusal",
-        "not isinstance(who, Verified)": "authority",
+        "not isinstance(who, Verified)": "the caller a signed server is told",
     }),
     ("mcp/identity_relay.py", "_closed"): (9, _SAME, {}),
     ("mcp/identity_relay.py", "send"): (9, _STATE, {}),
@@ -629,6 +663,8 @@ _WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
         "proof != current_proof": "prove_dm_routine",
         "not operator_permits_door_read(settings.tool_safety, server=registration.name, "
         "tool=tool_name, arguments=arguments)": "operator_permits_door_read",
+        "require_private_reader(policy, scope=scope, origin=current, agent=agent, cold_dm=True)":
+            "where the agent may run",
     }),
     ("core/door_private_execution.py", "prepare"): (2, _STATE, {"edits": "attached_reads"}),
     ("core/door_private_execution.py", "records"): (5, _STATE, {
@@ -642,15 +678,24 @@ _WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
         "not is_dm_routine_turn(origin, now=await mux_state.database_clock(session))":
             "prove_dm_routine",
     }),
-    ("core/door_execution.py", "identify_hosted_run"): (6, _STATE, {}),
-    ("core/door_execution.py", "_hosted_run_binding"): (4, _STATE, {}),
+    ("core/door_execution.py", "identify_hosted_run"): (6, _STATE, {
+        "await _require_not_cancelled(session, pin=lease)": "whose execution it is",
+    }),
+    ("core/door_execution.py", "_hosted_run_binding"): (4, _STATE, {
+        "binding.provider != credential.provider": "whose execution it is",
+    }),
     ("core/door_execution.py", "lock_hosted_run"): (15, _STATE, {}),
     ("core/door_private.py", "private_read_scope"): (3, _STATE, {}),
     ("core/door_private.py", "private_live"): (6, _STATE, {}),
     ("core/door_private.py", "private_scope_in"): (18, _STATE, {}),
     ("core/door_private.py", "confirm_private_scope"): (3, _STATE, {}),
-    ("core/door_private.py", "private_reader_grant"): (2, _STATE, {}),
-    ("core/door_private.py", "require_private_reader"): (1, _STATE, {}),
+    ("core/door_private.py", "private_reader_grant"): (2, _STATE, {
+        "subject is None": "where the agent may run",
+    }),
+    ("core/door_private.py", "require_private_reader"): (1, _STATE, {
+        "require_run_agent(policy, private_reader_grant(scope=scope, origin=origin, agent=agent, "
+        "cold_dm=cold_dm))": "where the agent may run",
+    }),
 }  # fmt: skip
 # Calls on those paths that decide nothing.
 _NO_STEP = frozenset(
@@ -736,9 +781,11 @@ def test_a_route_holds_every_step_of_the_call_it_stands_for() -> None:
     assert reaches | loads <= HELD_TOOL_ALLOWLIST.keys()
 
 
-def test_every_step_of_a_contained_call_is_asked_at_the_listing_or_says_why_not() -> None:
+def test_every_step_of_a_contained_call_is_classified() -> None:
+    """A reminder to place a new step, as `_CALL_STEPS` says. It proves no agreement."""
     asked = {reader for reader, _ in _LIVE_FACTS.values()}
     reasons = {_NEVER, _LATE, "a function of this table", "it keeps every tool a use goes through"}
+    reasons |= _SHOWS_MORE.keys()
     for (path, function), steps in _CALL_STEPS.items():
         assert _steps(_source(path), function) == set(steps), (path, function)
         assert set(steps.values()) <= asked | reasons, (path, function)
@@ -793,14 +840,28 @@ def _points(source: str, function: str) -> list[str]:
     return found
 
 
-def test_the_rest_of_a_calls_way_is_asked_at_the_listing_or_says_why_not() -> None:
-    asked = {reader for reader, _ in _LIVE_FACTS.values()}
+def test_every_refusal_further_on_a_calls_way_is_classified() -> None:
+    """A reminder: whoever adds a refusal to one of the three ordinary ways says here whether it is
+    about the run, and if so what the list reads, or that the list shows more. It does not show
+    that the list gives the call's answer."""
+    asked = {reader for reader, _ in _LIVE_FACTS.values()} | _SHOWS_MORE.keys()
     asked |= {inner for readers in _INSIDE.values() for inner in readers}
     for (path, function), (count, _, about_the_run) in _WALKED.items():
         points = _points(_source(path), function)
         assert len(points) == count, (path, function)
         assert about_the_run.keys() <= set(points), (path, function)
         assert set(about_the_run.values()) <= asked, (path, function)
+
+
+def test_each_place_where_the_list_shows_more_is_still_there_and_in_use() -> None:
+    used = {value for steps in _CALL_STEPS.values() for value in steps.values()}
+    used |= {value for _, _, about_the_run in _WALKED.values() for value in about_the_run.values()}
+    for name, (call, listing, _, _) in _SHOWS_MORE.items():
+        assert name in used
+        for path, function in (call, listing):
+            assert f"def {function}(" in _source(path), name
+        # Once the list asks the call's own decider, its row goes.
+        assert call[1] not in _calls_in(listing[0], inside=listing[1]), name
 
 
 @pytest.mark.parametrize(

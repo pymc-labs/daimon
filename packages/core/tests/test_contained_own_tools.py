@@ -1,7 +1,11 @@
 """Every tool of Daimon's a contained private job can hold, listed and then really called.
 
-A scan of the source cannot see a check a tool makes in its own body. Here every tool is called
-with the job's contained credential and with its ordinary one, in each state a place can be in."""
+This is the matrix of what containment promises: every granted target that an ordinary credential
+of the same job can use with success stays reachable for the contained one. It has 22 tools
+(`CALLS`) in ten states (`_LACKS`), less two recorded exceptions: `_EMPTY`, and a connection
+whose server nobody has listed yet (the last test). The ordinary credential is a provider turn's,
+minted beside the contained one by `private_run`. A scan of the source cannot show this, since a
+tool also checks in its own body: here each is really called."""
 
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ from daimon.core.config import DiscordSettings, SlackSettings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.private_job import PRIVATE_DAIMON_TOOLS
+from daimon.core.stores.connections import forget_listed
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.asgi import mcp_session
@@ -116,8 +121,12 @@ _ORDINARY = {
     "a readable access policy": "access settings here could not be read",
     "a signing key": "Tools can only be used in a chat with Daimon or from a coding tool, not here.",
 }
-# Hidden, and an ordinary credential's call succeeds with an empty list.
-_EMPTY = {("an agent Anthropic keeps", "list_sessions")}
+# The exceptions, each with its reason. Here the tool is hidden, and an ordinary credential's call
+# succeeds with an empty list.
+_EMPTY = {
+    ("an agent Anthropic keeps", "list_sessions"): "the provider has no conversation of an agent "
+    "that Daimon keeps, so the list is always empty",
+}
 # These run on the app that has the connection's receiver and the skills.
 _ON_THE_RELAY = frozenset({"use_tool", "what_can_i_use", "load_skill", "list_loadable_skills"})
 
@@ -251,12 +260,9 @@ async def test_in_each_named_state_a_tool_is_hidden_only_where_an_ordinary_run_g
     tmp_path: Path,
     lacks: str,
 ) -> None:
-    """In these ten states a hidden tool is refused, and gives the ordinary credential a refusal
-    or an empty answer. A listed one does its work, or is refused in the ordinary words.
-
-    This is not so in every state. One exception is known: until something has listed a
-    connection's server once, a contained job is offered none of its reads, and an ordinary call
-    runs. This run's connection has been listed."""
+    """The matrix (see the top of this file). A hidden tool is refused, and gives the ordinary
+    credential a refusal or an empty answer. A listed one does its work, or is refused in the
+    ordinary words."""
     keyless = lacks == "an Anthropic key"
     if lacks == "Discord":
         call = cast(Any, signed_call)
@@ -398,3 +404,21 @@ async def test_a_private_job_keeps_its_own_tools_whatever_the_agents_saved_list_
             )
         assert await seen(run.ordinary) == ({"get_long_job"}, True)
         assert await seen(run.contained) == ({"get_long_job"}, True)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_contained_job_is_offered_no_read_of_a_server_nobody_has_listed_yet(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+) -> None:
+    """The one known loss. Nobody knows yet which of the server's tools read; an ordinary call asks
+    it and runs, and a contained list asks no server. Any one use ends it."""
+    async with private_run(read_setup, signed_call, wire, call_log) as run:
+        async with read_setup.sessions.begin() as session:
+            await forget_listed(
+                session, tenant_id=read_setup.room.tenant_id, connection_id=run.connection_id
+            )
+        assert "use_tool" not in await _listed(run.app, run.contained)
+        assert await run.read(run.contained) == (False, 0)
+        assert await run.read(run.ordinary) == (True, 1)
+        assert "use_tool" in await _listed(run.app, run.contained)
+        assert await run.read(run.contained) == (True, 1)
