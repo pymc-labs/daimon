@@ -248,6 +248,18 @@ def has_left(standings: Mapping[uuid.UUID, ChatStandingRow], person: WebPersonRo
     return standing is not None and not standing.admitted
 
 
+async def person_still_here(
+    session: AsyncSession, *, tenant_id: uuid.UUID, person_id: uuid.UUID
+) -> WebPersonRow | None:
+    """The person while they may use the workspace's web app: they exist, are active and have
+    not left the chat workspace. A visitor counts. Asked by their own id: linking a chat
+    account can move a person to another account at any moment."""
+    person = await people_store.get_person(session, tenant_id=tenant_id, person_id=person_id)
+    if person is None or person.status != "active":
+        return None
+    return None if has_left(await chat_standings(session, [person]), person) else person
+
+
 async def roles_of(
     session: AsyncSession,
     people: Sequence[WebPersonRow],

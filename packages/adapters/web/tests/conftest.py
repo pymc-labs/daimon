@@ -9,6 +9,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -172,7 +173,7 @@ def web_client() -> WebClientFactory:
     """`async with web_client(web, sessionmaker=...) as client:` talks to the app in-process.
 
     Requests go to `PUBLIC_URL`, so `Secure` cookies are sent back and the origin check sees
-    the address a browser would.
+    the address a browser would. `wrote` is called with each part of a body once it is sent.
     """
 
     @asynccontextmanager
@@ -188,6 +189,7 @@ def web_client() -> WebClientFactory:
         stripe: StripeClient | None = None,
         identity_key: Ed25519PrivateKey | None = None,
         anthropic: AsyncAnthropic | None = None,
+        wrote: Callable[[bytes], None] | None = None,
     ) -> AsyncIterator[httpx.AsyncClient]:
         web = web or web_settings()
         settings = settings or Settings(
@@ -214,8 +216,18 @@ def web_client() -> WebClientFactory:
                 else None,
                 **({"now": now} if now else {}),
             )
+            app = create_app(runtime)
+
+            async def watched(scope: Any, receive: Any, send: Any) -> None:
+                async def sent(message: Any) -> None:
+                    await send(message)
+                    if wrote is not None:
+                        wrote(message.get("body", b""))
+
+                await app(scope, receive, sent)
+
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=create_app(runtime)), base_url=PUBLIC_URL
+                transport=httpx.ASGITransport(app=watched), base_url=PUBLIC_URL
             ) as client:
                 yield client
 

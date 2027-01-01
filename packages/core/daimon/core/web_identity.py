@@ -333,6 +333,14 @@ def place_of(person_id: uuid.UUID) -> str:
     return f"{WEB_PLACE_PREFIX}{person_id}"
 
 
+def person_of(place: str) -> uuid.UUID | None:
+    """The person whose chats are in `place` (`place_of`), or None for any other place."""
+    try:
+        return uuid.UUID(place.removeprefix(WEB_PLACE_PREFIX))
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class WebPrincipal:
     """Who a person's turns run as, and how admission sees them."""

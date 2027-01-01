@@ -90,6 +90,7 @@ from .chat_support import (
     new_thread,
     one_session,
     own_transactions,  # noqa: F401
+    person_becomes,
     visitor_of,
 )
 
@@ -871,6 +872,50 @@ async def test_a_linked_member_is_recorded_and_gated_as_their_chat_account(
     with one_session():
         _, second = await _run(turns, db_session_factory, ws, "again")
     assert second[-1]["message"]["card"]["title"] == "Your credit has run out.", second
+
+
+@pytest.mark.parametrize(
+    ("kind", "change", "inputs", "said"),
+    [
+        ("member", "none", 1, AGENT_TEXT),
+        ("member", "unlisted", 1, AGENT_TEXT),
+        ("member", "linked", 1, AGENT_TEXT),
+        ("member", "suspended", 0, ""),
+        ("member", "left", 0, ""),
+        ("visitor", "none", 1, AGENT_TEXT),
+        ("visitor", "suspended", 0, ""),
+    ],
+)
+async def test_a_turn_sends_nothing_for_a_person_who_is_no_longer_here(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    kind: str,
+    change: str,
+    inputs: int,
+    said: str,
+) -> None:
+    """The change comes after every earlier check: the stream is open, the message not sent."""
+    ws = await funded_workspace(db_session_factory)
+    person = ws.person
+    if kind == "visitor":
+        person = await visitor_of(db_session_factory, ws)
+        await _exhaust(db_session_factory, ws, str(person.id), spent=False)
+    opened: list[str] = []
+    sent: list[dict[str, Any]] = []
+    router = build_turn_router(str(ws.tenant_id), sent_event_bodies=sent)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/stream"):
+            opened.append(request.url.path)
+            await person_becomes(db_session_factory, person, change)
+        return router.dispatch(request)
+
+    turns = build_turns(db_session_factory, router, tmp_path, handler)
+    with one_session():
+        _, events = await _run(turns, db_session_factory, Workspace(ws.tenant_id, person))
+
+    assert len(opened) == 1, "the turn got as far as its stream"
+    assert (len(sent), events[-1]["message"]["content"]) == (inputs, said)
 
 
 async def test_a_visitor_chats_in_a_place_no_one_else_shares(

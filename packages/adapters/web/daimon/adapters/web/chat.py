@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web import directory
-from daimon.adapters.web.caller import FILES_OFF, WebCaller, build_caller, requires
+from daimon.adapters.web.caller import FILES_OFF, WebCaller, build_caller, requires, viewer_of
 from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.chat_json import agent_json, message_json, session_json
 from daimon.adapters.web.chat_model import listed_models, thread_model
@@ -243,7 +243,7 @@ async def post_message(
         )
     except RuntimeError:
         raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None
-    return sse_response(stream)
+    return sse_response(stream, viewer_of(runtime, caller))
 
 
 def chat_router(runtime: WebRuntime) -> APIRouter:
@@ -468,7 +468,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(status_code=409, detail="Ask from the page.")
         current = live.streams.get(thread.id)
         if current is not None and current.message_id == body.id:
-            return sse_response(current)  # a retried post re-attaches
+            return sse_response(current, viewer_of(runtime, caller))  # a retried post re-attaches
         if not await chattable(caller, only=thread.agent_id):
             raise HTTPException(status_code=403, detail="This agent isn't available to you.")
         if live.streams.running(thread.id) is not None:
@@ -501,7 +501,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         idle = stream.closed or stream.waiting
         if idle and (after in (0, OTHER_TURN) or after >= stream.last_id):
             raise HTTPException(status_code=404, detail="Nothing is running in this chat.")
-        return sse_response(stream, after)
+        return sse_response(stream, viewer_of(runtime, caller), after)
 
     @router.post("/sessions/{session_id}/stop")
     async def stop(session_id: uuid.UUID, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
@@ -581,7 +581,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
                 )
         except RuntimeError:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None
-        return sse_response(stream)
+        return sse_response(stream, viewer_of(runtime, caller))
 
     async def answer_control(
         thread: WebThreadRow,
@@ -673,7 +673,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         )
         if refusal is not None:
             raise HTTPException(status_code=409, detail=refusal)
-        return sse_response(stream, after)
+        return sse_response(stream, viewer_of(runtime, caller), after)
 
     @router.post("/messages/{message_id}/feedback")
     async def feedback(message_id: uuid.UUID, body: Rating, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]

@@ -11,6 +11,7 @@ from typing import Annotated
 
 from daimon.adapters.web.cookies import session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
+from daimon.adapters.web.stream import StreamViewer
 from daimon.core.config import WebModuleKey
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -30,6 +31,7 @@ from daimon.core.web_roles_rules import (
     chat_standings,
     has_left,
     modules_for,
+    person_still_here,
     roles_of,
 )
 from daimon.core.web_roles_rules import (
@@ -175,6 +177,20 @@ async def _caller(
         await sessions_store.delete_session(db, token_sha256=digest)
     # Raised after the block, which commits the delete; raising inside would roll it back.
     raise _unauthorized()
+
+
+def viewer_of(runtime: WebRuntime, caller: WebCaller) -> StreamViewer:
+    """`caller` as the reader of a stream they open: suspended or gone from the workspace, they
+    get no more of it."""
+
+    async def ask() -> bool:
+        async with runtime.sessionmaker() as db:
+            person = await person_still_here(
+                db, tenant_id=caller.person.tenant_id, person_id=caller.person.id
+            )
+        return person is not None
+
+    return StreamViewer(ask)
 
 
 async def connections_on(runtime: WebRuntime, db: AsyncSession, tenant_id: uuid.UUID) -> bool:
