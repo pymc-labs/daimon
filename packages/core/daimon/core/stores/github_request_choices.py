@@ -247,8 +247,8 @@ class _AskedRepos:
     unconnected: int = 0
     names: tuple[str, ...] = ()
     own_only: int = 0
-    #: The agent works in some channels only and has no connection of its own for a repo. The
-    #: server-wide connection that Connect makes is not for it.
+    #: The agent works in some channels only and has no connection of its own that can write to a
+    #: repo. The server-wide connection that Connect makes is not for it.
     needs_own: bool = False
 
 
@@ -266,7 +266,20 @@ async def _asked_repos(session: AsyncSession, request: AccessRequest) -> _AskedR
     stored = await github_access.list_authorized_repos(
         session, tenant_id=request.tenant_id, agent_id=request.agent_id
     )
-    own = {row.repo_full_name.casefold() for row in stored if row.scope_agent_id is not None}
+    used = {
+        repo.repo_id
+        for repo in await github_access.list_agent_repos(
+            session, tenant_id=request.tenant_id, agent_id=request.agent_id
+        )
+    }
+    # A connection that can write may only be paused, and Connect can reach it again. And the
+    # agent's own page doesn't connect a repo that the agent already uses, so it can't help there.
+    own = {
+        row.repo_full_name.casefold()
+        for row in stored
+        if row.scope_agent_id is not None
+        and (row.repo_id in used or (row.status == "active" and row.max_access == "write"))
+    }
     addable: list[RepoChoice] = []
     read_only: list[RepoChoice] = []
     needs_own = False
@@ -277,8 +290,11 @@ async def _asked_repos(session: AsyncSession, request: AccessRequest) -> _AskedR
         )
         if repo is None or row is None or not await _reaches(session, row):
             needs_own |= panel.pinned and name not in own
+        elif repo.max_access == "write":
+            addable.append(repo)
         else:
-            (addable if repo.max_access == "write" else read_only).append(repo)
+            needs_own |= panel.pinned and name not in own
+            read_only.append(repo)
     public = await _server_names(session, request)
     return _AskedRepos(
         addable=tuple(addable),

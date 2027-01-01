@@ -309,6 +309,37 @@ async def some_channels_own_ended(scene: Scene) -> None:
     await scene.only_some_channels()
 
 
+@step("acme/site")
+async def some_channels_own_ended_in_use(scene: Scene) -> None:
+    """The agent's own page doesn't connect a repo again that the agent already uses."""
+    await scene.connect(1, "acme/site", own=True)
+    await scene.grant(1)
+    await scene.session.execute(update(TenantGitHubRepo).values(status="revoked"))
+    await scene.only_some_channels()
+
+
+@step("acme/site")
+async def some_channels_own_read(scene: Scene) -> None:
+    await scene.connect(1, "acme/site", own=True, access="read")
+    await scene.only_some_channels()
+
+
+@step("acme/site")
+async def some_channels_own_read_in_use(scene: Scene) -> None:
+    await scene.connect(1, "acme/site", own=True, access="read")
+    await scene.grant(1, "read")
+    await scene.only_some_channels()
+
+
+@step("acme/site")
+async def some_channels_own_paused(scene: Scene) -> None:
+    await scene.connect(1, "acme/site", own=True)
+    await scene.session.execute(
+        update(GitHubAppInstallation).values(suspended_at=datetime.now(UTC))
+    )
+    await scene.only_some_channels()
+
+
 @step("acme/new")
 async def some_channels_missing_beside_a_shared_repo(scene: Scene) -> None:
     """Its own page refuses it as well while it uses a shared repo."""
@@ -482,6 +513,16 @@ def _needs(name: str, build: Build, lines: list[str]) -> Case:
     return Case(name, build, lines, ["connect", "decline"], {"approve": CONNECT_FIRST}, done)
 
 
+def _needs_in_use(name: str, build: Build, lines: list[str]) -> Case:
+    """The same, and the agent already uses the repo."""
+    done = {
+        "connect": Left("waiting_github", "admin", grants=1, audit=2),
+        "decline": Left("declined", None, grants=1, audit=1),
+    }
+    refused, start = {"approve": CONNECT_FIRST}, Left("open", None, grants=1, audit=1)
+    return Case(name, build, lines, ["connect", "decline"], refused, done, start)
+
+
 def _needs_own(name: str, build: Build, lines: list[str]) -> Case:
     """A repo has to be connected for this agent alone: a server-wide connection won't count."""
     lines = [*lines, OWN_CONNECTION]
@@ -506,7 +547,11 @@ CASES = [
     _needs("paused", paused_app, [ONE_MISSING]),
     _needs_own("some-channels", some_channels, [ONE_MISSING]),
     _needs_own("some-channels-unknown", some_channels_unknown_repo, [ONE_MISSING]),
-    _needs("some-channels-own-ended", some_channels_own_ended, [ONE_MISSING]),
+    _needs_own("some-channels-own-ended", some_channels_own_ended, [ONE_MISSING]),
+    _needs_own("some-channels-own-read", some_channels_own_read, [ONE_READ_ONLY]),
+    _needs("some-channels-own-paused", some_channels_own_paused, [ONE_MISSING]),
+    _needs_in_use("some-channels-own-ended-in-use", some_channels_own_ended_in_use, [ONE_MISSING]),
+    _needs_in_use("some-channels-own-read-in-use", some_channels_own_read_in_use, [ONE_READ_ONLY]),
     Case(
         "some-channels-missing-shared", some_channels_missing_beside_a_shared_repo,
         [ONE_MISSING, CHANNELS], ["decline"], both_say(CHANNELS),
@@ -776,8 +821,10 @@ async def test_an_accepted_connect_ends_with_the_confirmation(
     [
         (some_channels, "acme/site"),
         (some_channels_unknown_repo, "acme/site"),
+        (some_channels_own_ended, "acme/site"),
+        (some_channels_own_read, "acme/site"),
     ],
-    ids=["connected", "unknown"],
+    ids=["connected", "unknown", "own-ended", "own-read"],
 )
 async def test_a_refused_connect_names_the_connection_that_helps(
     db_session: AsyncSession, build: Build, name: str
