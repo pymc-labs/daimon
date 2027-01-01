@@ -36,7 +36,7 @@ print(df.select_dtypes("number").quantile([0, .01, .25, .5, .75, .99, 1]).T)
 ```
 
 Percentiles .01 and .99 beside min and max are where a sentinel or a misplaced
-decimal shows; `.describe()` hides both. Styling is `pymc-artifact-style`'s.
+decimal shows; `.describe()` hides both.
 
 ## Match the method to the question
 

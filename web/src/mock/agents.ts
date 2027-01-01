@@ -73,7 +73,7 @@ const SKILLS: Skill[] = [
     "## Steps\n\n1. Summary table per column.\n2. Weekly trend per channel.\n3. Seasonality and holidays.\n4. Correlation between spend channels; flag pairs above 0.8."),
   SKILL("eda-storytelling", "Findings write-up", "Turn analysis into a short narrative with one chart per claim.",
     "Lead with the answer. One chart per claim, each with a one-line takeaway as its title."),
-  SKILL("pymc-artifact-style", "Chart style", "House style for charts and notebooks: palette, fonts, HDI bands.",
+  SKILL("chart-style", "Chart style", "House style for charts and notebooks: palette, fonts, HDI bands.",
     "## Charts\n\n- Palette: navy, teal, peach.\n- Credible intervals as shaded 94% HDI bands.\n- Axis labels in sentence case with units."),
   SKILL("marimo_notebooks", "Notebooks", "Build reactive marimo notebooks and publish them as reports.",
     "Use marimo for any analysis a person will rerun. One cell per step; no hidden state."),
@@ -268,7 +268,7 @@ function seed(): Rec[] {
   const mmm = history({
     name: "MMM Analyst", purpose: "Media mix models with PyMC-Marketing", avatar: face(4), model: m("claude-sonnet-5-5"),
     system: MMM_SYSTEM.replace("Pull spend and outcomes with the warehouse-pulls skill. Never invent spend.", "Never invent spend."),
-    skills: ["data-validation", "exploratory-data-analysis", "pymc-artifact-style"].map(skill),
+    skills: ["data-validation", "exploratory-data-analysis", "chart-style"].map(skill),
     tools: toolset(...CODE_TOOLS), mcp_servers: [server("almanac"), server("daimon")], places: [place("mmm-larkspur", { default: true })],
   }, "p_maya", 960, [
     [720, "p_priya", "Warehouse access", (c) => {
@@ -282,7 +282,7 @@ function seed(): Rec[] {
   ])
   const daimon = history({
     name: "Daimon", purpose: "General assistant", avatar: face(11), model: m("claude-sonnet-5-5"), system: DAIMON_SYSTEM,
-    skills: ["file-handling", "marimo_notebooks", "pymc-artifact-style", "data-validation", "data-cleaning", "exploratory-data-analysis", "eda-storytelling"].map(skill),
+    skills: ["file-handling", "marimo_notebooks", "chart-style", "data-validation", "data-cleaning", "exploratory-data-analysis", "eda-storytelling"].map(skill),
     tools: toolset(...CODE_TOOLS), mcp_servers: [server("almanac")], places: [place("general", { default: true }), clone(WEB)],
   }, "p_maya", 2400, [
     [1200, "p_jonas", null, (c) => { c.skills.push(skill("report-publish")) }],
@@ -292,7 +292,7 @@ function seed(): Rec[] {
   const pricing = history({
     name: "Pricing Analyst", purpose: "Price elasticity and promo lift", avatar: face(24), model: m("claude-sonnet-5-5"),
     system: "# Pricing Analyst\n\nYou estimate price elasticity and promotion lift with hierarchical Bayesian models.\n\n- Use the client's transaction tables in Almanac.\n- Report elasticities with 94% HDI per segment.",
-    skills: ["data-validation", "data-cleaning", "pymc-artifact-style"].map(skill), tools: toolset(...CODE_TOOLS),
+    skills: ["data-validation", "data-cleaning", "chart-style"].map(skill), tools: toolset(...CODE_TOOLS),
     mcp_servers: [server("almanac")], places: [place("pricing", { default: true }), clone(WEB)],
   }, "p_priya", 1300, [
     [160, "p_priya", null, (c) => { c.skills.push(skill("eda-storytelling")) }],
@@ -404,7 +404,7 @@ const TEMPLATES: (Template & { config: () => Omit<AgentConfig, "name" | "avatar"
   { id: "analyst", name: "Data analyst", purpose: "Cleans, explores and explains data", icon: "chart-line", skills: 5, model: "Sonnet 5.5",
     config: () => ({ purpose: "Cleans, explores and explains data", model: m("claude-sonnet-5-5"),
       system: "# Data analyst\n\nAnswer questions with data from Almanac. Validate before you analyse, and show the query behind every number.",
-      skills: ["data-validation", "data-cleaning", "exploratory-data-analysis", "eda-storytelling", "pymc-artifact-style"].map(skill),
+      skills: ["data-validation", "data-cleaning", "exploratory-data-analysis", "eda-storytelling", "chart-style"].map(skill),
       tools: toolset(...CODE_TOOLS), mcp_servers: [server("almanac")], places: [] }) },
   { id: "reviewer", name: "Code reviewer", purpose: "Reviews pull requests", icon: "git-pull-request", skills: 1, model: "Sonnet 5.5",
     config: () => ({ purpose: "Reviews pull requests", model: m("claude-sonnet-5-5", "medium"),

@@ -48,6 +48,7 @@ from mux.testing.drivers.gemini.default_capability import (
     PendingTransport,
     adapter,
 )
+from mux.testing.skill_bundles import large_skill_files
 from pydantic import BaseModel, JsonValue
 
 pytestmark = pytest.mark.usefixtures("gemini_recorded_clock")
@@ -141,23 +142,28 @@ async def test_full_authored_default_is_pending_before_provisioning(
 @pytest.mark.asyncio
 async def test_removing_pending_does_not_fake_a_default_pass(manifest: DefaultManifest) -> None:
     instance = adapter()
-    # A complete mapping alone cannot unblock the full binary/authenticated
-    # default. The other genuine preflight/provisioning gaps remain explicit.
+    # A complete mapping alone cannot unblock the authenticated default. With no
+    # upstream deployment evidence it still fails.
     result = await run_default_capability(
         manifest,
         replace(instance, pending=None),
     )
     assert result.status == "fail"
-    assert result.evidence == ("probe raised UnsupportedCapability",)
+    assert result.evidence == ("F1: upstream skill bytes changed",)
     instance.transport.assert_consumed()
 
 
 @pytest.mark.asyncio
-async def test_full_binary_default_skill_is_rejected_without_provider_io(
+async def test_a_large_binary_skill_is_rejected_without_provider_io(
     manifest: DefaultManifest,
 ) -> None:
     instance = adapter()
-    bundle = next(s.upload for s in manifest.skills if s.name == "pymc-artifact-style")
+    bundle = SkillUpload(
+        files=tuple(
+            SkillUploadFile(path=path, content=content)
+            for path, content in large_skill_files().items()
+        )
+    )
     assert sum(len(file.content) for file in bundle.files) > MAX_BUNDLE_BYTES
     assert any(file.path.endswith(".ttf") for file in bundle.files)
     with pytest.raises(UnsupportedCapability, match="skill_bundle_gcs_deployment"):
@@ -166,7 +172,7 @@ async def test_full_binary_default_skill_is_rejected_without_provider_io(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", [name for name in DEFAULT_SKILLS if name != "pymc-artifact-style"])
+@pytest.mark.parametrize("name", DEFAULT_SKILLS)
 async def test_complete_text_default_skill_is_feasible_offline(
     manifest: DefaultManifest, name: str
 ) -> None:

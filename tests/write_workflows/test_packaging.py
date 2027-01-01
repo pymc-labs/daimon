@@ -23,11 +23,6 @@ ROOT = Path(__file__).resolve().parents[2]
             {"operation": "delete", "body": {"object_ids": ["missing"]}},
         ),
         (
-            "toggl-edits",
-            "toggl_edits",
-            {"operation": "update", "workspace_id": 1, "entry_ids": [2]},
-        ),
-        (
             "image-workflow",
             "image_workflow",
             {"operation": "generate", "provider": "gemini", "prompt": "fixture"},
@@ -70,7 +65,6 @@ def test_optional_agents_have_skills_but_default_has_no_workflow_credentials():
     specs = load_agent_specs(ROOT / "defaults" / "agents-optional")
     expected = {
         "workspace-writer": {"workspace-write", "slides-workflow"},
-        "time-editor": {"toggl-edits"},
         "image-maker": {"image-workflow"},
     }
     for name, skills in expected.items():
@@ -80,10 +74,10 @@ def test_optional_agents_have_skills_but_default_has_no_workflow_credentials():
     assert not ({spec.name for spec in defaults} & set(expected))
 
 
-def test_all_four_packaged_runtimes_are_byte_identical():
+def test_all_three_packaged_runtimes_are_byte_identical():
     root = ROOT / "defaults" / "skills"
     canonical = (root / "workspace-write" / "scripts" / "workflow_io.py").read_bytes()
-    for name in ("slides-workflow", "toggl-edits", "image-workflow"):
+    for name in ("slides-workflow", "image-workflow"):
         assert (root / name / "scripts" / "workflow_io.py").read_bytes() == canonical
 
 

@@ -14,7 +14,7 @@ def main() -> int:
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     data = SOURCE.read_bytes()
-    for name in ("slides-workflow", "toggl-edits", "image-workflow"):
+    for name in ("slides-workflow", "image-workflow"):
         folder = ROOT / name / "scripts"
         if not folder.is_dir():
             print(f"missing skill scripts folder: {folder.relative_to(ROOT)}")

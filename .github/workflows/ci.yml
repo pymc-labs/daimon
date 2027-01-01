@@ -192,9 +192,6 @@ jobs:
         continue-on-error: true
         run: python3 scripts/check_new_sleeps.py --base HEAD^1
 
-      - name: artifact style lint self-test
-        run: python3 defaults/skills/pymc-artifact-style/lint/test_publish_lint.py
-
       - name: tariff expiry warnings
         continue-on-error: true
         run: uv run python scripts/check_price_expiry.py

@@ -61,6 +61,7 @@ from mux.drivers.gemini.skill_deployment import (
 )
 from mux.errors import ScopeViolation, UnsupportedCapability
 from mux.testing.drivers.anthropic.ma import MARouter
+from mux.testing.skill_bundles import large_skill_files
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import isolated_tools_of
@@ -74,6 +75,8 @@ DEFAULT = yaml.safe_load((ROOT / "defaults/agents/default.yaml").read_text())
 # A platform-limited custom skill (microsoft-365) is not on the seeded agent.
 CUSTOM = [s for s in DEFAULT["skills"] if s["type"] == "custom" and "platforms" not in s]
 BUILT_IN = [s for s in DEFAULT["skills"] if s["type"] == "anthropic"]
+#: The source skill these tests give large binary assets.
+LARGE_ASSETS_SKILL = "data-ingestion"
 #: A test tenant has no open copies seeded, so off Claude each built-in is a named loss.
 UNSEEDED_BUILT_INS = frozenset(f"skill:{s['skill_id']}" for s in BUILT_IN)
 PARAMS = {
@@ -163,6 +166,19 @@ def archive(files):
     return stream.getvalue()
 
 
+def source_skill_files(name: str) -> dict[str, bytes]:
+    """The checked-in skill's files; one of them also carries large binary assets."""
+    directory = ROOT / "defaults/skills" / name
+    files = {
+        p.relative_to(directory).as_posix(): p.read_bytes()
+        for p in sorted(directory.rglob("*"))
+        if p.is_file()
+    }
+    if name == LARGE_ASSETS_SKILL:  # one skill past the inline limits uploads at start
+        files |= {p: c for p, c in large_skill_files().items() if p != "SKILL.md"}
+    return files
+
+
 @functools.cache
 def default_skill_bundles() -> tuple[tuple[str, SkillUpload, str, bytes], ...]:
     """Read, validate and zip the checked-in default skills once per process.
@@ -174,12 +190,7 @@ def default_skill_bundles() -> tuple[tuple[str, SkillUpload, str, bytes], ...]:
     bundles = []
     for item in CUSTOM:
         name = item["skill_id"]
-        directory = ROOT / "defaults/skills" / name
-        files = {
-            p.relative_to(directory).as_posix(): p.read_bytes()
-            for p in sorted(directory.rglob("*"))
-            if p.is_file()
-        }
+        files = source_skill_files(name)
         bundle = SkillUpload(
             files=tuple(SkillUploadFile(path=p, content=b) for p, b in files.items())
         )
@@ -760,7 +771,7 @@ async def test_full_default_preparation_and_fresh_followup_turns(full, request):
     assert isinstance(full, tuple), "full source could not retain its authority"
     request, plan, canonical, native, calls, posts, token, *_ = full
     assert BUILT_IN, "the default agent carries Anthropic built-ins for this test to skip"
-    assert len(canonical.target_spec.skills) == len(CUSTOM) == 12, (
+    assert len(canonical.target_spec.skills) == len(CUSTOM) == 11, (
         "every authored skill is represented and the Anthropic built-ins are left out"
     )
     # Assert the native request carries the complete represented authority.
@@ -768,7 +779,7 @@ async def test_full_default_preparation_and_fresh_followup_turns(full, request):
     assert {
         tool["type"] for tool in native["tools"] if tool["type"] != "mcp_server"
     } == expected_tools
-    assert len(native["base_environment"]["sources"]) == 12
+    assert len(native["base_environment"]["sources"]) == 11
     assert all(s["type"] == "gcs" for s in native["base_environment"]["sources"])
     selected = await read_preparation_counterpart(scope_channel_runtimes(request)[0])
     assert selected.verified_counterpart == selected.counterpart
@@ -859,7 +870,7 @@ async def test_gemini_gated_mcp_tool_loss_is_explicit_and_keeps_siblings(full):
     assert target.declared_drops == (*markers, "memory", "sandbox")
     assert all(marker in target.system for marker in markers)
     assert not {"tools", "skills", "mcp"}.intersection(target.declared_drops)
-    assert len(target.skills) == len(native["base_environment"]["sources"]) == 12
+    assert len(target.skills) == len(native["base_environment"]["sources"]) == 11
     allowed = set(GATED_CATALOGUE) - confirmation_gated_tools()
     assert set(target.mcp_servers[0].tool_policy["allowed_tools"]) == allowed
     remote = next(tool for tool in native["tools"] if tool["type"] == "mcp_server")

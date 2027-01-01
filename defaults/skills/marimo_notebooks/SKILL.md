@@ -19,10 +19,8 @@ on the first cell, is worse than no notebook — it looks authoritative while
 being hollow. The three rules below exist to prevent exactly that. Read them
 before you build anything.
 
-**Style every new notebook with `pymc-artifact-style` by default.** Its marimo
-section ("Marimo notebooks — build with the bundled style cell") gives the
-PyMC look through a build script that adds the style cell for you. Use it
-unless the person asks for a different look.
+If an attached skill gives a house style, style the notebook with it; otherwise
+keep marimo's plain look.
 
 ## Scratch notebook or permanent blog
 

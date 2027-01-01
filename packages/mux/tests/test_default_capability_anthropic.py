@@ -398,7 +398,7 @@ async def test_scripted_default_agent_turn_and_repeatable_normalized_replay(tmp_
                 path, expected, partial(adapter, client, script)
             )
         assert result.status == "pass", result.evidence
-        assert len(script.requests) == 27  # 12 uploads/readbacks + agent create/get + session.
+        assert len(script.requests) == 25  # 11 uploads/readbacks + agent create/get + session.
         script.assert_consumed()
 
 

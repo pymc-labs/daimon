@@ -47,7 +47,14 @@ from mux.drivers.openai.skills import bundle_digest
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
-from .test_gemini_full_source import CUSTOM, F2_PARAMS, ROOT, archive, pinned_turn_labels
+from .test_gemini_full_source import (
+    CUSTOM,
+    F2_PARAMS,
+    ROOT,
+    archive,
+    pinned_turn_labels,
+    source_skill_files,
+)
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_openai_host import Wire
 from .test_openai_runtime_transport import clients_for
@@ -323,12 +330,7 @@ async def full_openai(switched_request, source_mcp, monkeypatch, tmp_path, reque
     mappings, archives = [], []
     for item in CUSTOM:
         name = item["skill_id"]
-        directory = ROOT / "defaults/skills" / name
-        files = {
-            p.relative_to(directory).as_posix(): p.read_bytes()
-            for p in sorted(directory.rglob("*"))
-            if p.is_file()
-        }
+        files = source_skill_files(name)
         bundle = SkillUpload(
             files=tuple(SkillUploadFile(path=p, content=b) for p, b in files.items())
         )
@@ -521,7 +523,7 @@ async def test_full_default_public_switch_real_factory_and_authenticated_session
 ):
     request, plan, canonical, wire, token, *_ = full_openai
     assert canonical.target_spec.declared_drops == ("memory",)
-    assert len(canonical.target_spec.skills) == 12
+    assert len(canonical.target_spec.skills) == 11
     assert tuple(tool.name for tool in canonical.target_spec.tools) == ("bash",)
     assert any(len(body) > 2_000_000 for body in wire.skills.values())
     runtime = build_openai_runtime(canonical)
@@ -559,7 +561,7 @@ async def test_full_default_public_switch_real_factory_and_authenticated_session
         assert outcome.state.error is None and not outcome.recovered
     assert len(wire.posts) == 1
     body = wire.posts[0]
-    assert len(body["environment"]["skills"]) == 12
+    assert len(body["environment"]["skills"]) == 11
     mcp = body["agent"]["tools"][0]
     import jwt
 
@@ -750,7 +752,7 @@ async def test_confirmation_gated_mcp_tool_is_declared_without_losing_siblings(f
     target = canonical.target_spec
     assert target.declared_drops == ("mcp_tool:daimon-mcp:add_skill", "memory")
     assert "mcp_tool:daimon-mcp:add_skill" in target.system
-    assert len(target.skills) == 12
+    assert len(target.skills) == 11
     assert target.mcp_servers[0].tool_policy["allowed_tools"] == ["search_tools", "call_tool"]
     assert wire.agent["tools"][-1]["allowed_tools"] == ["search_tools", "call_tool"]
     # Exact captured evidence alone cannot waive this loss: explicit consent
@@ -845,7 +847,7 @@ async def test_live_native_defaults_drop_gated_tools_and_preserve_siblings(full_
     request, _, canonical, wire, *_ = full_openai
     target = canonical.target_spec
     assert {tool.name for tool in target.tools} == {"bash", "web_search"}
-    assert len(target.skills) == 12
+    assert len(target.skills) == 11
     assert target.declared_drops == (
         "builtin_tool:web_fetch",
         "mcp_tool:daimon-mcp:add_skill",

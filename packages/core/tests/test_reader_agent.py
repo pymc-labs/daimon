@@ -135,16 +135,16 @@ def test_derive_reader_spec_collapses_tools_to_none_when_only_mcp_toolset_presen
 
 
 def test_derive_reader_spec_adds_report_reader_skill_alongside_existing_skills() -> None:
-    source = _agent_spec(skills=[SkillRef(type="custom", skill_id="pymc-artifact-style")])
+    source = _agent_spec(skills=[SkillRef(type="custom", skill_id="chart-style")])
 
     derived = derive_reader_spec(source)
 
     skill_ids = [ref.skill_id for ref in derived.skills]
-    assert skill_ids == ["pymc-artifact-style", READER_SKILL_NAME]
+    assert skill_ids == ["chart-style", READER_SKILL_NAME]
 
 
 def test_derive_reader_spec_is_idempotent_on_skills_and_system() -> None:
-    source = _agent_spec(skills=[SkillRef(type="custom", skill_id="pymc-artifact-style")])
+    source = _agent_spec(skills=[SkillRef(type="custom", skill_id="chart-style")])
 
     once = derive_reader_spec(source)
     twice = derive_reader_spec(once)
