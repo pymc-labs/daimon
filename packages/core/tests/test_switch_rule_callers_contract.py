@@ -1238,6 +1238,9 @@ _EXTRA_RULES = {
     ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): ProviderRule(
         "runtime", "raises", "current private conversation permission and agent choice"
     ),
+    ("packages/core/daimon/core/direct_messages.py", "_require_delivery_ahead"): ProviderRule(
+        "unrelated", "raises", "current membership lookup"
+    ),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): ProviderRule(
         "runtime", "raises", "current private conversation permission and agent choice"
     ),
@@ -1462,6 +1465,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/continuity/watch_turn.py", "_require_one_toolset_each"): (1, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): (1, 0),
+    ("packages/core/daimon/core/direct_messages.py", "_require_delivery_ahead"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "require_dm_turn_grant"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "start_cold_dm"): (1, 0),
