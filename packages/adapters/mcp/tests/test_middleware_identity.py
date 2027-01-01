@@ -1259,11 +1259,11 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     from daimon.core.github_credentials import build_multifernet, encrypt_token
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.scope import DeploymentDefault
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.agent_avatars import generate_default_png, replace_avatar
     from daimon.core.stores.file_uploads import create_upload, store_upload_content
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
     from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_account, make_tenant
     from mux.contracts.ids import ModelRef, Scope
     from mux.contracts.resources import AgentSpec
@@ -1290,7 +1290,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     await upsert_slack_bot_token(
         db_session, team_id="T_TEST", encrypted_token=encrypt_token(fernet, "xoxb-test")
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant,
         policy=TenantAccessPolicy(

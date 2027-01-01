@@ -38,11 +38,11 @@ from daimon.core.routine_service import (
 )
 from daimon.core.rule_views import RuleViewer
 from daimon.core.stores import agent_backends
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import RoutineDestinationKind
 from daimon.core.stores.execution_grants import record_tools_digest
 from daimon.core.stores.routines import claim_due_fireable
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine, new_routine_execution
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -803,7 +803,7 @@ async def test_save_reads_live_roles_only_for_a_role_gated_agent(
     sessionmaker = async_sessionmaker(bind=db_committing_engine, expire_on_commit=False)
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(session, platform="discord")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"other": AgentRule(invoker_role_ids=("123",))}),
@@ -844,7 +844,7 @@ async def test_a_surface_that_cannot_read_roles_says_so(
     sessionmaker = async_sessionmaker(bind=db_committing_engine, expire_on_commit=False)
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(session, platform="discord")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"other": AgentRule(invoker_role_ids=("123",))}),

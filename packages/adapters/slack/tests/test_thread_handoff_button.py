@@ -15,10 +15,10 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.thread_handoff import HAND_OVER_ACTION_ID, handle_hand_over_click
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_notices import take_agent_notices
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -66,7 +66,7 @@ async def _click(
         agent_name="research-bot",
     )
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     router = MARouter()
     router.add_agent(ma_agent(id="ag_research", name="research-bot", tenant_id=tenant.id))

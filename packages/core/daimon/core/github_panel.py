@@ -39,7 +39,12 @@ from daimon.core.stores.github_panel_grants import (
     remove_panel_grant,
     stage_panel_grant,
 )
-from daimon.core.stores.github_request_choices import CONNECT_FIRST_TEXT
+from daimon.core.stores.github_request_choices import (
+    AGENT_GONE_TEXT,
+    CONNECT_FIRST_TEXT,
+    OWN_CONNECTION_TEXT,
+    UNKNOWN_ADMIN_TEXT,
+)
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.security_audit import append_event
 from daimon.core.web_links import WebLinks
@@ -211,11 +216,16 @@ _PUBLIC_ERRORS = frozenset(
         "Select at least one repo.",
         "Only an admin can manage connected repos.",
         "Only an admin can connect GitHub.",
+        "Only an admin can approve this request.",
+        "Only an admin can connect repos.",
         CHANNEL_LIMITED_REPO_MESSAGE,
         PINNED_AGENT_MESSAGE,
         SERVER_WIDE_GRANT_MESSAGE,
         PERSON_WAIT_ERROR,
+        AGENT_GONE_TEXT,
         CONNECT_FIRST_TEXT,
+        OWN_CONNECTION_TEXT,
+        UNKNOWN_ADMIN_TEXT,
         "This request couldn't be saved just now. Try the button again.",
     }
 )

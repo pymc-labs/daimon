@@ -17,12 +17,12 @@ from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners, helper_asks
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TurnOriginRow, UploadedFile
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, mark_serving_helpers
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_web_person
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
@@ -112,7 +112,7 @@ async def _setup(
             owner_account_id=owner.id,
             source="created",
         )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

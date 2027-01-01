@@ -352,20 +352,7 @@ sessions.
 
 ### Restart behaviour
 
-Running turns get 60 seconds on shutdown, so give the container a 90-second stop
-grace (see [operations](operations.md#deploy-without-dropping-turns)). The next
-boot marks the card of each turn cut off as interrupted.
-
-The next process runs waiting messages, and asks the senders of those 10 minutes
-to 24 hours old to resend, where Daimon may post. A turn that had started is
-never rerun, but a follow-up that a running reply had taken can be answered
-twice if the process is cut off. Messages sent to 1:1 chats meanwhile are lost.
-
-Unless a clean stop was recorded, the next process takes over about three
-minutes after the old one's last heartbeat, at its next 30-second check, once
-the database has released the old lock. A process without its database for 140
-seconds stops; a forced exit 100 seconds later is the fallback. Its supervisor
-must restart it.
+Give the container a 90-second stop grace. See [Teams restarts](teams-restarts.md).
 
 ### Platform limits
 

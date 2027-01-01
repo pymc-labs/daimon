@@ -27,7 +27,8 @@ iframe { display: block; border: 0; width: 100%; flex: 1; min-height: 0; }
 .toast .quote { color: var(--mute); }
 .toast a { color: var(--link); font-weight: 500; text-decoration: none; white-space: nowrap; }
 .toast a:hover { text-decoration: underline; }
-#banner { z-index: 2; }
+#banner { z-index: 2; width: max-content; }
+#banner .text { white-space: normal; }
 .scrim { position: fixed; inset: 0; z-index: 3; display: none; align-items: center; justify-content: center;
   padding: 16px; background: rgb(0 0 0 / .4); }
 .scrim.on { display: flex; }
@@ -83,7 +84,8 @@ iframe { display: block; border: 0; width: 100%; flex: 1; min-height: 0; }
     if (validHash(location.hash)) toFrame({ nav: "hash", hash: location.hash });
   });
 
-  // Shown on the API's refusals: a sign-in that ended, or a public link that was replaced.
+  // Shown on the API's refusals: a sign-in that ended, a public link that was replaced, or an
+  // ask from a version that is not the current one.
   function banner(text, withSignIn) {
     $$("banner-text").textContent = text;
     signIn.style.display = withSignIn ? "" : "none";
@@ -171,10 +173,14 @@ iframe { display: block; border: 0; width: 100%; flex: 1; min-height: 0; }
     }
     return response;
   }
-  const failure = async (response) => ((await response.json().catch(() => ({}))).error || unreachable);
+  async function failure(response) {
+    const error = (await response.json().catch(() => ({}))).error || unreachable;
+    if (error.outdated) banner(error.message, false);
+    return error;
+  }
   // An ask streams the turn's text as it grows; the frame gets each step, then the reply.
   async function ask(params, progress) {
-    const response = await post("ask", params);
+    const response = await post("ask", { ...params, version: bridge.version });
     if (!response.ok || !response.body) throw await failure(response);
     toast(`$${bridge.title} asked:`, typeof params?.text === "string" ? params.text : "");
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -212,7 +218,7 @@ iframe { display: block; border: 0; width: 100%; flex: 1; min-height: 0; }
         no: "Not now",
       });
       if (!ok) throw { code: "forbidden", message: "The viewer said not now." };
-      const allowed = await post("consent", {});
+      const allowed = await post("consent", { agent_id: error.agent_id, version: bridge.version });
       if (!allowed.ok) throw await failure(allowed);
       return ask(params, progress);
     }

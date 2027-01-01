@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -11,14 +11,14 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
-from daimon.core.access_policy import real_thread_id
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.continuity.continuation import (
     ContinuationContextUnavailable,
     HumanMessage,
     RecentMessages,
 )
 from daimon.core.continuity.dispatch import dispatch_pending_continuations as dispatch_core
-from daimon.core.stores.domain import TaskContinuationRow
+from daimon.core.stores.domain import ContinuationReason, TaskContinuationRow
 from daimon.core.turn.protection import protection_state
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -87,8 +87,12 @@ async def dispatch_pending_continuations(
     run_follow_up: RunFollowUp,
     page_limit: int = DEFAULT_PAGE_LIMIT,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    only: Collection[ContinuationReason] | None = None,
 ) -> None:
-    """Dispatch under the caller's guard, preserving its active-turn check."""
+    """Dispatch under the caller's guard, preserving its active-turn check.
+
+    With `only`, the thread's other rows are left as they are.
+    """
 
     async def latest(row: TaskContinuationRow) -> RecentMessages:
         return await _latest_human_message_at(
@@ -137,4 +141,7 @@ async def dispatch_pending_continuations(
         notify_missing_seed=False,
         dispatch_errors=(SlackApiError,),
         now=now,
+        only=only,
+        # What is left here in a private chat names no channel that pays, as a timer there.
+        billed_here=thread_id.startswith(DM_SCOPE_PREFIX),
     )

@@ -79,6 +79,14 @@ Every line number on this page, here and under [Assumptions](#assumptions), is m
 | `ORetire` | an old release's card recovery: Teams `boot_sweep.py:80-93` and Slack `boot_sweep.py:461-479` retire an unposted card and leave its rows; Discord `release_unposted_messages` (`stores/discord_message_admissions.py:232-245`) sets them waiting | unchanged code |
 | every `Pass*` action, for a dark process | none | the reader: it runs the same pass with the switch off, and fails a writer's waiting row with a notice instead of running it |
 
+Teams runs this design in channels and group chats with `teams_message_lifecycle` on. There the actions are these methods, of `TeamsApp` unless another class is named:
+
+- `Claim`, `Enqueue` and `Offer`: `_claim_row` and `_queue_row`, which hands the message to `MessageQueue`.
+- `Select`, `Compose`, `CommitCard` and `PostCard`: `_run_rows`, `_run_row_turn` and `_hand_to_card`.
+- `LiveTell`, `Reconcile` and `UnsureCommit`: `_card_failed`, which calls `start_live_failure`.
+- `Error`, `Shutdown` and `Cancel`: `_end_row`, `_hold_row` and `_drain_writer`.
+- `Pass*`: `_run_pass` and `TeamsMessages`, the pass's platform. What a reader or an older release left waiting comes back through `_reclaim_rows`.
+
 **`MainCard` is an approximation of today's card recovery.**
 
 - On Discord the model reopens the messages of every dead owner's intent whose card id was never recorded, in one step. The code searches the thread first: a card that did land is recorded and edited (`turn_card_recovery.py:474-525`), and only two complete misses a minute apart reopen the messages (`turn_card_recovery.py:546-562`).

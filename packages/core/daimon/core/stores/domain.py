@@ -453,6 +453,17 @@ class ThreadSessionRow(BaseModel):
     public_thread: bool = False
 
     @property
+    def ran_in(self) -> str | None:
+        """The channel (or direct message) the session ran in: what a place is compared with.
+
+        `channel_id` and `budget_channel_id` name the channel it is billed to, which is another
+        one for a direct message opened from a channel, or an agent with a budget channel. On a
+        session made before places were recorded, the billed channel is all there is. Queries
+        use `ThreadSession.ran_in()`.
+        """
+        return self.origin_channel_id or self.channel_id
+
+    @property
     def place(self) -> SessionPlace | None:
         """Where the session runs, or None for a session made before it was recorded."""
         if self.origin_platform is None:
@@ -592,6 +603,9 @@ class TeamsMessageAdmissionRow(BaseModel):
     notice_sent: bool
     sent_at: datetime
     created_at: datetime
+    kind: str | None = None
+    sender_only: bool | None = None
+    ending: str | None = None
 
 
 class SlackUserTokenRow(BaseModel):

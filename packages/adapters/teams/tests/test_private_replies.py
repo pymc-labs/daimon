@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 import structlog
+from daimon.adapters.teams import private_replies as private_replies_module
 from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.card_actions import edit_origin_card, text_card
 from daimon.adapters.teams.commands import (
@@ -24,7 +26,9 @@ from daimon.adapters.teams.private_replies import (
     NOT_YET_PRIVATE,
     UNSHOWN,
     PrivateReplies,
+    SendGuard,
     reply_privately,
+    tell_sender_only,
 )
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -454,3 +458,96 @@ async def test_a_panel_is_edited_for_whoever_saw_it(kind: str, private: bool) ->
     await edit_origin_card(cast(Any, SimpleNamespace(activity=activity, send=send)), text_card("x"))
     (edit,) = send.await_args.args
     assert edit.id == "m-1" and _is_private(edit) is private
+
+
+# --- a process that records its messages: a command acts once, a refused answer stays unseen ---
+
+
+def _strict(
+    sender: FakeSender, seen: list[TeamsInbound], *, live: bool = True, allowed: bool = True
+) -> tuple[PrivateReplies, AsyncMock]:
+    read = AsyncMock(return_value=allowed)
+    replies = _replies(sender, seen)
+    replies._guard = SendGuard(live=lambda: live, allowed=read)  # pyright: ignore[reportPrivateUsage]
+    return replies, read
+
+
+@pytest.mark.parametrize("targeted", [False, True])
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_a_refused_new_answers_openly_without_a_second_run(
+    targeted: bool, allowed: bool
+) -> None:
+    sender, seen = FakeSender(refuse_on={0}), list[TeamsInbound]()
+    replies, read = _strict(sender, seen, allowed=allowed)
+    inbound = dataclasses.replace(
+        make_inbound("new", conversation=GROUP_CHAT_ID, kind="group"),
+        sender_id=SENDER_ID,
+        is_targeted=targeted,
+    )
+    await replies.run(inbound, TENANT, ("new", ""))
+    assert len(seen) == 1, "it restarts the chat once"
+    assert _is_private(sender.activities[0])
+    opened = sender.activities[1:]
+    assert len(opened) == (1 if allowed and not targeted else 0)
+    for activity in opened:
+        assert activity.text == "answer" and activity.recipient is None
+        assert not any(isinstance(e, TargetedMessageInfoEntity) for e in activity.entities or [])
+    assert read.await_count == (0 if targeted else 1)
+
+
+@pytest.mark.parametrize("way", ["tell", "refusal"])
+async def test_nothing_is_sent_once_the_handler_was_given_up(way: str) -> None:
+    sender, sent = FakeSender(), list[object]()
+    if way == "tell":
+        replies, _ = _strict(sender, [], live=False)
+        await replies.run(_channel("what is it?", targeted=True), TENANT, None)
+        assert not await tell_sender_only(sender, _channel("hi"), "no", live=lambda: False)
+    else:
+        ctx: Any = SimpleNamespace(
+            activity=MessageActivity.model_validate(make_channel_activity()),
+            send=AsyncMock(side_effect=sent.append),
+            reply=AsyncMock(side_effect=sent.append),
+        )
+        guard = SendGuard(live=lambda: False, allowed=AsyncMock(return_value=True))
+        await reply_privately(ctx, guard=guard)("no")
+    assert sender.sent == [] and sent == []
+
+
+async def test_a_fallback_shares_the_time_of_its_first_attempt() -> None:
+    """Refused after the time of one send was up: the open copy is not sent any more."""
+    guard = SendGuard(live=lambda: True, allowed=AsyncMock(return_value=True))
+    with patch.object(private_replies_module, "SEND_TIMEOUT_S", 0.0):
+        out_of_time = guard.attempt()
+    assert out_of_time() is False
+    sender = FakeSender(refuse_on={0})
+    replies = _replies(sender, [])
+    live = iter([True, False])
+    told = await replies.tell_sender(
+        _channel("hi"), "no", guard=guard, live=lambda: next(live, False)
+    )
+    assert told is False and len(sender.sent) == 1
+
+
+async def test_the_pointer_to_the_chat_leaves_the_arguments_out() -> None:
+    """Teams refused the private answer: the openly posted line names the command alone."""
+    sender = FakeSender(refuse_on={0, 1})
+    replies, _ = _strict(sender, [])
+    await replies.run(_channel("memory forget blue-whale"), TENANT, ("memory", "forget blue-whale"))
+    assert sender.sent
+    for activity in sender.activities[1:]:
+        assert "blue-whale" not in str(activity.model_dump())
+
+
+@pytest.mark.parametrize("keeps", [False, True])
+async def test_only_a_refused_new_keeps_a_copy_of_its_answer(keeps: bool) -> None:
+    """Where the process records its messages and posts that answer again; nowhere else."""
+    sender, seen = FakeSender(), list[TeamsInbound]()
+    replies = _strict(sender, seen)[0] if keeps else _replies(sender, seen)
+    inbound = dataclasses.replace(
+        make_inbound("new", conversation=GROUP_CHAT_ID, kind="group"), sender_id=SENDER_ID
+    )
+    with patch.object(private_replies_module.copy, "deepcopy", wraps=copy.deepcopy) as copied:
+        await replies.run(inbound, TENANT, ("help", ""))
+        assert copied.call_count == 0
+        await replies.run(inbound, TENANT, ("new", ""))
+        assert copied.call_count == (1 if keeps else 0)

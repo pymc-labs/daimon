@@ -677,6 +677,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
         "TeamsApp._orchestrate",
         "offer_for_answer",
     ): Row(2, frozenset(["same turn, already running"]), "Offers to a running reply."),
+    (
+        "adapters/teams/daimon/adapters/teams/app.py",
+        "TeamsApp._queue_row",
+        "offer_for_answer",
+    ): Row(1, frozenset(["same turn, already running"]), "Offers to a running reply."),
     ("adapters/teams/daimon/adapters/teams/app.py", "TeamsApp._bind_and_run", "bind_session"): Row(
         1, frozenset(["chat turn"]), "Chat turn binds the session before sending."
     ),

@@ -1520,7 +1520,7 @@ async def test_env_submission_decides_a_late_pin_inside_the_consume(
     """A pin landing after the early check is decided in the consume transaction."""
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.agent_pins import PIN_WRITE_REFUSAL
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant_id, fernet_key = await _seed_team(db_session)
     live_agent = ma_agent(id="agent_credentials", name="specialist", tenant_id=tenant_id)
@@ -1536,7 +1536,7 @@ async def test_env_submission_decides_a_late_pin_inside_the_consume(
         tenant_id=tenant_id,
         kind="env",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={"specialist": ("C_ELSEWHERE",)}),
@@ -1578,12 +1578,12 @@ async def test_env_file_submission_decides_a_late_pin_inside_the_consume(
     """A pin landing after the early check refuses the file in the consume transaction."""
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.agent_pins import PIN_WRITE_REFUSAL
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant_id, fernet_key = await _seed_team(db_session)
     live_agent = ma_agent(id="agent_env_file", name="specialist", tenant_id=tenant_id)
     token = await _seed_env_file_request(db_session, tenant_id=tenant_id, live_agent=live_agent)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={"specialist": ("C_ELSEWHERE",)}),

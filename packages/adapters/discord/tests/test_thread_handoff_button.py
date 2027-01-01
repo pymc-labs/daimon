@@ -24,10 +24,10 @@ from daimon.adapters.discord.thread_handoff import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.discord_card import component_text
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -51,7 +51,7 @@ async def _seed(db_session: AsyncSession, *, policy: TenantAccessPolicy | None =
         agent_name="research-bot",
     )
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     return tenant
 

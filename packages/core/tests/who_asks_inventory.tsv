@@ -74,6 +74,7 @@ packages/adapters/slack/daimon/adapters/slack/here.py|handle_here_command|load_h
 packages/adapters/slack/daimon/adapters/slack/web_button.py|web_links_at|links_at|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._orchestrate|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
 packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._orchestrate|current_answer_name|2|person|user_id|the asking person determines the routed answer or access
+packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._queue_row|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
 packages/adapters/teams/daimon/adapters/teams/card_actions.py|web_links|links_at|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/teams/daimon/adapters/teams/here.py|_load|load_here_card|1|other||this call does not choose a person-facing room answer
 packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.judge|resolve|1|place||this reads the place for setup, an operator, or a system task

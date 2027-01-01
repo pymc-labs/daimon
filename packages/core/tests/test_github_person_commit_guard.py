@@ -177,6 +177,7 @@ async def test_chat_approval_turns_a_serialization_abort_into_a_retry_card(
                 tenant_id=tenant.id,
                 request_id=request.id,
                 account_id=admin.id,
+                agent="unknown",
             )
         )
         watcher = await asyncpg.connect(

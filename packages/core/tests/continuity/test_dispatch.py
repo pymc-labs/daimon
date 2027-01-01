@@ -15,25 +15,48 @@ from daimon.core.anthropic_guard import AnthropicDisabled, anthropic_disabled
 from daimon.core.continuity.continuation import (
     ContinuationRequest,
     HumanMessage,
+    NothingLeftToRun,
     RecentMessages,
     ResponderChanged,
     record_continuation,
 )
 from daimon.core.continuity.dispatch import PROVIDER_REFUSED, dispatch_pending_continuations
+from daimon.core.continuity.private_chats import (
+    dispatch_private_continuations,
+    queue_has_the_word,
+)
 from daimon.core.continuity.wakes import WAKE_MAX_ATTEMPTS, WAKE_RETRY_DELAY, enqueue_wake
+from daimon.core.direct_messages import (
+    DirectMessageAccessRevoked,
+    DirectMessageMembershipUnknown,
+)
+from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.direct_messages import ConversationReplaced, DirectMessageRow
 from daimon.core.stores.domain import ContinuationReason, TaskContinuationRow
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import mark_turn_active
-from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
+from daimon.core.turn.errors import (
+    AdmissionDenied,
+    BackendRefusalCause,
+    SessionBusyError,
+    SessionPreparationFailed,
+    TurnNotStarted,
+)
 from daimon.core.turn_origin import build_handoff_notice
-from daimon.testing.factories import make_account, make_tenant, make_thread_session
+from daimon.testing.access_policy import seed_access_policy
+from daimon.testing.factories import (
+    make_account,
+    make_dm_conversation,
+    make_tenant,
+    make_thread_session,
+)
 from daimon.testing.ma_models import ma_agent
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -263,6 +286,77 @@ async def test_a_handoff_notifies_once_when_membership_attempts_are_exhausted(
     assert await _dispatch(db_session_factory, caller, run=denial) == ([], [])
 
 
+@pytest.mark.parametrize(
+    ("cause", "provider", "told"),
+    [
+        (
+            "provider_busy",
+            "openai",
+            "OpenAI is busy with other conversations right now.\n\nTry again in a minute.",
+        ),
+        (
+            "harness_unreachable",
+            "selfhosted",
+            "Daimon's agent server isn't available right now.\n\nTry again in a minute.",
+        ),
+    ],
+)
+async def test_a_provider_refusal_is_told_in_a_private_chat_once_its_retries_end(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    cause: BackendRefusalCause,
+    provider: str,
+    told: str,
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await get_tenant(session, caller[0])
+        assert tenant is not None
+        await make_dm_conversation(
+            session, tenant=tenant, account_id=caller[1], scope_id=_THREAD, source_channel_id=None
+        )
+    key = await _queue(
+        db_session_factory, caller, "w", reason="timer", available_at=datetime.now(UTC)
+    )
+    tries: list[str] = []
+    notices: list[str] = []
+
+    async def run_turn(_row: TaskContinuationRow, _chat: DirectMessageRow, seed: str) -> None:
+        tries.append(seed)
+        raise AdmissionDenied(reason="backend_unsupported", cause=cause, provider=provider)
+
+    async def tell(_row: TaskContinuationRow, words: str) -> None:
+        notices.append(words)
+
+    async def poll() -> None:
+        await dispatch_private_continuations(
+            db_session_factory,
+            _anthropic(caller[0]),
+            tenant_id=caller[0],
+            platform="teams",
+            scope_id=_THREAD,
+            run_turn=run_turn,
+            sent_at=lambda _id: None,
+            tell=tell,
+            reasons=("timer",),
+        )
+
+    await poll()
+    assert await _status(db_session_factory, key) == ("pending", None)
+    assert (len(tries), notices) == (1, []), "it is tried again, so nothing is said"
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text("UPDATE task_continuations SET available_at = now(), claimed_at = :first"),
+            {"first": datetime.now(UTC) - timedelta(days=1)},
+        )
+    await poll()
+    await poll()
+    assert (len(tries), notices) == (2, [told])
+    assert await _status(db_session_factory, key) == (
+        "skipped",
+        "admission_denied:backend_unsupported",
+    )
+
+
 async def test_a_handoff_refused_after_sending_is_settled_without_another_turn_or_notice(
     db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
 ) -> None:
@@ -343,7 +437,7 @@ async def test_notices_reach_only_a_thread_the_agent_may_post_in(
     if target == "protected":
         policy = TenantAccessPolicy(protected_channel_ids=("19:abc@thread.tacv2",))
         async with db_session_factory.begin() as session:
-            await set_access_policy(session, tenant_id=caller[0], policy=policy)
+            await seed_access_policy(session, tenant_id=caller[0], policy=policy)
     if target == "unknown":
 
         async def _policy_read_fails(*_args: object, **_kwargs: object) -> object:
@@ -435,3 +529,58 @@ async def test_a_claude_agent_on_a_self_hosted_model_gets_its_follow_up(
     )
     assert await _status(db_session_factory, key) == ("delivered", None)
     assert guarded == [True], "no side call of a self-hosted reply reaches Anthropic"
+
+
+def _after_a_send() -> AdmissionDenied:
+    refused = AdmissionDenied(reason="membership_unavailable")
+    refused.send_attempted = True
+    return refused
+
+
+@pytest.mark.parametrize(
+    ("ended", "silent"),
+    [
+        (AnthropicDisabled("Claude is off here"), True),
+        (ConversationReplaced("gone"), True),
+        (NothingLeftToRun("ran before"), True),
+        (ResponderChanged(target_name="a", current_name="b"), True),
+        (
+            SessionBusyError(
+                pending_reasons=("agent",), retry_after=datetime(2027, 1, 1, tzinfo=UTC)
+            ),
+            True,
+        ),
+        (TurnNotStarted("queue_full"), True),
+        (TurnNotStarted("stopped"), True),
+        (AdmissionDenied(reason="membership_unavailable"), True),
+        (_after_a_send(), False),
+        (AdmissionDenied(reason="invoker_not_allowed"), True),
+        (AdmissionDenied(reason="channel_budget_exceeded"), False),
+        (AdmissionDenied(reason="backend_unsupported"), False),
+        (DirectMessageAccessRevoked("dm_grant", message="no"), True),
+        (DirectMessageAccessRevoked("source_sealed", message="sealed"), False),
+        (DirectMessageAccessRevoked("claim_superseded", message="replaced"), False),
+        (DirectMessageMembershipUnknown(), False),
+        (
+            SessionPreparationFailed(
+                reasons=("agent",), stage="bind", retry_after=datetime(2027, 1, 1, tzinfo=UTC)
+            ),
+            False,
+        ),
+        (ProviderError("overloaded", retryable=True), False),
+        # The server went away after the turn was prepared: told once, not tried again.
+        (
+            TurnError(
+                kind="upstream",
+                cause=ProviderError("upstream", retryable=True, native_code="harness_unreachable"),
+            ),
+            False,
+        ),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else str(value),
+)
+def test_a_platform_is_silent_about_queued_work_only_where_the_queue_answers(
+    ended: Exception, silent: bool
+) -> None:
+    """Discord and Slack ask this one rule, so nobody is told twice or not at all."""
+    assert queue_has_the_word(ended) is silent

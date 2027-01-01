@@ -577,7 +577,7 @@ async def test_live_agent_tool_rule_stops_polling(runtime_watch, rule_kind):
 @pytest.mark.parametrize("restriction", ["runs_in", "invoker_roles"])
 async def test_current_agent_policy_denial_prevents_source_read(runtime_watch, restriction: str):
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     runtime, watch, _ = runtime_watch
     # The owner is an admin without the required role: an admin does not qualify.
@@ -590,7 +590,7 @@ async def test_current_agent_policy_denial_prevents_source_read(runtime_watch, r
         AgentRule(runs_in=()) if restriction == "runs_in" else AgentRule(invoker_role_ids=("123",))
     )
     async with runtime.session_factory.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=watch.tenant_id,
             policy=TenantAccessPolicy(agent_rules={"analyst": rule}),

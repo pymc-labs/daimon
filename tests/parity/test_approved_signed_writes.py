@@ -29,7 +29,6 @@ from daimon.core.host_calls import press_host_call
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.stores import tenant_ledger
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.host_call_cards import list_cards
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -40,6 +39,7 @@ from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import HttpUrl, SecretStr
@@ -295,7 +295,7 @@ async def test_the_turn_a_press_wakes_runs_the_write_as_the_person(
             db_session, tenant_id=tenant.id, platform=app.platform, external_id=app.user
         )
         if app.platform == "discord":
-            await set_access_policy(
+            await seed_access_policy(
                 db_session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(internal_role_ids=(_TEAM_ROLE,)),

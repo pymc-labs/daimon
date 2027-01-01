@@ -21,7 +21,6 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, RoutineFile, RoutinePayload
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import list_posts_in
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -30,6 +29,7 @@ from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.routines import FAILURE_NOTICE, record_result
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.room_spaces import put_room_in_space
@@ -364,7 +364,7 @@ async def test_a_channel_in_a_protected_category_falls_back_to_a_dm(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     row = await _routine(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(protected_category_ids=("77",)),
@@ -398,7 +398,7 @@ async def test_a_fallback_dm_to_closed_dms_is_skipped_without_counting_a_failure
 ) -> None:
     """Closed DMs repeat on every run, so they must not page; a server error still counts."""
     row = await _routine(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(protected_category_ids=("77",)),
@@ -418,7 +418,7 @@ async def test_an_uncached_thread_parent_is_resolved_before_category_protection(
     """Review regression: a thread whose parent was not cached used to skip the
     category check and post into a protected category."""
     row = await _routine(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(protected_category_ids=("77",)),
@@ -479,7 +479,7 @@ async def test_a_creator_no_longer_allowed_is_refused(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     row = await _routine(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(invoker_user_ids=("SOMEONE_ELSE",)),
@@ -555,7 +555,7 @@ async def test_a_creator_who_is_not_cleared_gets_nothing_not_even_a_dm(
     as permission to DM a creator the invoker policy no longer allows."""
     row = await _routine(db_session)
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
         await db_session.commit()
     if unreadable:
         await _unreadable_policy(monkeypatch, row.tenant_id)
@@ -681,7 +681,7 @@ async def test_an_isolated_channels_routine_never_leaves_it(
         agent_name="local",
         mode="agent",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(
@@ -820,7 +820,7 @@ async def test_role_loss_during_destination_lookup_refuses_delayed_delivery(
     from daimon.core.config import DirectMessagePolicy
 
     row = await _routine(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=row.tenant_id, policy=TenantAccessPolicy(invoker_role_ids=("123",))
     )
     await db_session.commit()
@@ -949,7 +949,7 @@ async def test_explicit_owner_dm_never_looks_up_channel_or_changes_conversation(
         from daimon.core.access_policy import ChannelRule
 
         async with db_session_factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=row.tenant_id,
                 policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
@@ -1037,7 +1037,7 @@ async def test_dm_partial_delivery_is_never_retried(db_session_factory, stop):
                 from daimon.core.access_policy import ChannelRule
 
                 async with db_session_factory.begin() as session:
-                    await set_access_policy(
+                    await seed_access_policy(
                         session,
                         tenant_id=row.tenant_id,
                         policy=TenantAccessPolicy(
@@ -1110,7 +1110,7 @@ async def test_dm_delivery_rechecks_all_live_agent_names(db_session_factory, age
             destination_kind="dm",
         )
         assert row is not None
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(agent_rules={"pinned name": AgentRule(runs_in=("456",))}),
@@ -1158,7 +1158,7 @@ async def test_dm_delivery_of_a_role_gated_alias_needs_the_owner_to_hold_its_rol
             destination_kind="dm",
         )
         assert row is not None
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(
@@ -1407,7 +1407,7 @@ async def test_fallback_files_recheck_privacy_after_download(
                 await set_dm_enabled(session, tenant_id=row.tenant_id, enabled=False)
             elif revocation == "isolation":
                 # The outbox does not store this resolved thread parent.
-                await set_access_policy(
+                await seed_access_policy(
                     session,
                     tenant_id=row.tenant_id,
                     policy=TenantAccessPolicy(
@@ -1887,7 +1887,7 @@ async def test_a_channel_routines_dm_fallback_rechecks_the_owners_standing(
     async with db_session_factory() as session:
         row = await _routine(session)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(internal_role_ids=("4001",)),

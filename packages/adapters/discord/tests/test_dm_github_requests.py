@@ -36,6 +36,7 @@ from daimon.core.config import CryptoSettings, GithubAppSettings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_delivery import poll_once
 from daimon.core.github_request_cards import dm_card_parts
+from daimon.core.github_request_decisions import decline
 from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -67,6 +68,9 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_github_repo,
 )
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.ma_models import ma_agent
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 
@@ -82,6 +86,7 @@ from .test_own_dm_cards import (
     Dm,
     posted_data,
     replaced,
+    talked,
 )
 from .test_own_dm_cards import dm as dm
 
@@ -214,15 +219,33 @@ class Chat:
     async def press(self, label: str, user: int = MAYA) -> None:
         await self.press_id(self.buttons[label], user)
 
-    async def press_id(self, custom_id: str, user: int = MAYA) -> None:
+    async def press_id(
+        self,
+        custom_id: str,
+        user: int = MAYA,
+        *,
+        once_taken: Callable[[], Awaitable[None]] | None = None,
+        before_shown: Callable[[], Awaitable[None]] | None = None,
+        after_shown: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         view = discord.ui.LayoutView.from_message(_message(self))
         it = self.dm.interaction(user, view)
         it.data = {"custom_id": custom_id}
         it.user.display_name = "Maya"
 
         async def shown(**sent: Any) -> None:
+            if before_shown is not None:
+                await before_shown()
             self.components = sent["view"].to_components()
+            if after_shown is not None:
+                await after_shown()
 
+        async def taken(**_: object) -> None:
+            it.response.is_done.return_value = True
+            if once_taken is not None:
+                await once_taken()
+
+        it.response.defer.side_effect = taken
         it.edit_original_response.side_effect = shown
         assert await handle_request_card(it, self.dm.bot.runtime)
         it.followup.send.assert_not_awaited()
@@ -402,7 +425,10 @@ async def confirm(dm: Dm, url: str, name: str) -> None:
     assert delivered == 1
 
 
-async def test_an_admin_adds_a_connected_repo_and_the_agent_goes_on(dm: Dm) -> None:
+@pytest.mark.parametrize("before", [False, True], ids=["first turn", "later turn"])
+async def test_an_admin_adds_a_connected_repo_and_the_agent_goes_on(dm: Dm, before: bool) -> None:
+    if before:
+        await talked(dm)
     chat = await ask(dm, ("Add repo", "approve"))
     await connect(dm, SITE)
     await chat.press("Add repo")
@@ -490,6 +516,292 @@ async def test_an_admin_who_connected_another_repo_is_asked_again_on_the_card(dm
 
     await chat.press("Connect and add")
     assert "Connect GitHub" in chat.buttons, "and can go on from there"
+
+
+def _status(status: str) -> Any:
+    return text(
+        "UPDATE github_access_requests SET status = :status, approved_by_account_id = "
+        "CASE WHEN :status = 'ready' THEN requester_account_id END"
+    ).bindparams(status=status)
+
+
+@pytest.mark.parametrize("shows_last", ["the second press", "the first press"])
+async def test_two_presses_of_add_repo_leave_the_answer_of_the_one_that_added_it(
+    dm: Dm, shows_last: str
+) -> None:
+    """Both start while the request is open. The first adds the repo; the second changes nothing."""
+    chat = await ask(dm, ("Add repo", "approve"))
+    await connect(dm, SITE)
+    agents = MARouter()
+    agent = ma_agent(id=AGENT, name="helper", tenant_id=dm.tenant_id)
+    agents.add_agent_list(agent)
+    agents.add_agent(agent)
+    asked, goes_on = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        number = sum(event.is_set() for event in asked)
+        if number < len(asked):
+            asked[number].set()
+            await goes_on[number].wait()
+        return agents.dispatch(request)
+
+    dm.bot.runtime = replace(dm.bot.runtime, anthropic=build_fake_anthropic(provider))
+    added, may_show = asyncio.Event(), asyncio.Event()
+
+    async def first_shows() -> None:
+        added.set()
+        await may_show.wait()
+
+    add = chat.buttons["Add repo"]
+    card = f"### {ADDED}\nServer: Acme\nRepo: {SITE}"
+    async with hang_limit("both presses"):
+        first = asyncio.create_task(chat.press_id(add, before_shown=first_shows))
+        await asked[0].wait()
+        second = asyncio.create_task(chat.press_id(add))
+        await asked[1].wait()
+        goes_on[0].set()
+        await added.wait()
+        if shows_last == "the second press":
+            may_show.set()
+            await first
+            assert (chat.text, chat.buttons) == (card, {})
+        goes_on[1].set()
+        await second
+        assert (chat.text, chat.buttons) == (card, {})
+        may_show.set()
+        await first
+    assert (chat.text, chat.buttons) == (card, {})
+    assert await chat.goes_on() == [ANSWER]
+
+
+ENDS = ["second Add repo", "cancel", "decline in the server", "expiry"]
+DECLINED = "An admin declined GitHub access for this request."
+ENDED = (ADDED, "Request cancelled.", DECLINED, STOPPED)
+CONNECT_CARD = "Connect GitHub"
+
+
+@pytest.mark.parametrize("end", ENDS)
+@pytest.mark.parametrize(
+    ("button", "connected", "moment", "says"),
+    [
+        # What the press writes when nothing else happens: that the repo was added.
+        ("approve", True, "before the write", ENDED),
+        ("approve", True, "during the write", (ADDED, ADDED, ADDED, ADDED)),
+        # The question again, with Connect.
+        ("approve", False, "before the write", ENDED),
+        ("approve", False, "during the write", ENDED),
+        # The link to connect the repo. Add repo does nothing while that link is open.
+        ("connect", False, "before the write", ENDED),
+        ("connect", False, "during the write", (CONNECT_CARD, *ENDED[1:])),
+    ],
+)
+async def test_the_card_says_how_the_request_ended_whichever_write_is_last(
+    dm: Dm, button: str, connected: bool, moment: str, says: tuple[str, ...], end: str
+) -> None:
+    """`end` finishes while one press is under way: before it writes the card, or after it has
+    read the request and before Discord shows what it wrote."""
+    chat = await ask(dm, ("The button", button))
+    if connected:
+        await connect(dm, SITE)
+    agents = MARouter()
+    agents.add_agent_list(ma_agent(id=AGENT, name="helper", tenant_id=dm.tenant_id))
+    buttons = f"github_request:{chat.request.id}"
+    finished: list[str] = []
+    lookups = 0
+
+    async def finish() -> None:
+        if finished:
+            return
+        finished.append(end)
+        if end == "second Add repo":
+            if not connected:
+                await connect(dm, SITE)
+            await chat.press_id(f"{buttons}:approve")
+        elif end == "cancel":
+            await chat.press_id(f"{buttons}:cancel")
+        elif end == "decline in the server":
+            await decline(dm.sessions, tenant_id=dm.tenant_id, request=chat.request)
+        else:
+            async with dm.sessions.begin() as session:
+                await session.execute(EXPIRE)
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        lookups += 1
+        # The question is written after a second look at the agent, the other cards after one.
+        asks_again = button == "approve" and not connected
+        if moment == "before the write" and lookups == (2 if asks_again else 1):
+            await finish()
+        return agents.dispatch(request)
+
+    dm.bot.runtime = replace(dm.bot.runtime, anthropic=build_fake_anthropic(provider))
+    async with hang_limit("the press"):
+        await chat.press_id(
+            f"{buttons}:{button}",
+            before_shown=finish if moment == "during the write" else None,
+        )
+    assert finished == [end]
+    said = says[ENDS.index(end)]
+    if said == CONNECT_CARD:
+        assert list(chat.buttons) == ["Connect GitHub", "Cancel request"]
+    else:
+        assert (chat.text, chat.buttons) == (f"### {said}\nServer: Acme\nRepo: {SITE}", {})
+
+
+@pytest.mark.parametrize("person_wait", [True, False], ids=["switch on", "switch off"])
+@pytest.mark.parametrize("moment", ["before the write", "during the write"])
+@pytest.mark.parametrize(
+    ("end", "said"),
+    [
+        ("signed in", "✓ helper is continuing."),
+        ("cancel", "Request cancelled."),
+        ("expiry", STOPPED),
+    ],
+)
+async def test_a_late_sign_in_link_never_covers_how_the_request_ended(
+    dm: Dm, person_wait: bool, moment: str, end: str, said: str
+) -> None:
+    """With the switch off, a request that waits for a sign-in is stored like any other."""
+    chat = await ask(
+        dm, ("Link GitHub", "link"), admin=False, linked=False, person_wait=person_wait
+    )
+    finished: list[str] = []
+
+    async def finish() -> None:
+        if finished:
+            return
+        finished.append(end)
+        if end == "cancel":
+            await chat.press("Cancel request")
+            return
+        async with dm.sessions.begin() as session:
+            if end == "expiry":
+                await session.execute(EXPIRE)
+            else:
+                assert await ready_and_continue(
+                    session, tenant_id=dm.tenant_id, request_id=chat.request.id
+                )
+
+    before = moment == "before the write"
+    async with hang_limit("the press"):
+        await chat.press_id(
+            chat.buttons["Link GitHub"],
+            once_taken=finish if before else None,
+            before_shown=None if before else finish,
+        )
+    assert finished == [end]
+    assert (chat.text, chat.buttons) == (f"### {said}\nServer: Acme\nRepo: {SITE}", {})
+
+
+@pytest.mark.parametrize(
+    ("last", "lead"),
+    [
+        ("the press", "Connect the repo first."),
+        ("the answer to the link", "You connected acme/other only."),
+    ],
+)
+async def test_a_used_connect_link_does_not_come_back(dm: Dm, last: str, lead: str) -> None:
+    """Maya connects another repo before the press that wrote the link looks at the request again."""
+    chat = await ask(dm, ("Connect and add", "connect"))
+    agents = MARouter()
+    agents.add_agent_list(ma_agent(id=AGENT, name="helper", tenant_id=dm.tenant_id))
+    answering, press_done = asyncio.Event(), asyncio.Event()
+    answers: list[asyncio.Task[None]] = []
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        if last == "the answer to the link" and answers and not answering.is_set():
+            answering.set()
+            await press_done.wait()
+        return agents.dispatch(request)
+
+    async def use_the_link() -> None:
+        if answers:
+            return
+        answers.append(
+            asyncio.create_task(confirm(dm, chat.buttons["Connect GitHub"], "acme/other"))
+        )
+        await (answers[0] if last == "the press" else answering.wait())
+
+    dm.bot.runtime = replace(dm.bot.runtime, anthropic=build_fake_anthropic(provider))
+    async with hang_limit("the press and the answer"):
+        await chat.press_id(chat.buttons["Connect and add"], after_shown=use_the_link)
+        press_done.set()
+        await answers[0]
+    assert chat.text == (
+        f"### Let helper use {SITE}?\nServer: Acme\n\n{lead} GitHub will ask someone who manages "
+        "it to confirm.\nThe agent can read and change the repo."
+    )
+    assert list(chat.buttons) == ["Connect and add", "Cancel request"]
+    assert not chat.posted and not await chat.granted()
+
+
+async def test_a_cancel_after_the_repo_was_added_says_that_it_was_added(dm: Dm) -> None:
+    chat = await ask(dm, ("Add repo", "approve"))
+    await connect(dm, SITE)
+    cancel = chat.buttons["Cancel request"]
+    await chat.press("Add repo")
+    await chat.press_id(cancel)
+    assert chat.text == f"### {ADDED}\nServer: Acme\nRepo: {SITE}" and not chat.buttons
+    assert await chat.granted()
+
+
+@pytest.mark.parametrize("label", ["Add repo", "Cancel request"])
+async def test_a_press_on_a_request_that_is_erased_meanwhile_says_so(dm: Dm, label: str) -> None:
+    chat = await ask(dm, ("Add repo", "approve"))
+    await connect(dm, SITE)
+
+    async def erased() -> None:
+        async with dm.sessions.begin() as session:
+            await session.execute(text("DELETE FROM github_access_requests"))
+
+    await chat.press_id(chat.buttons[label], once_taken=erased)
+    assert "This request is unavailable." in chat.text and "The question" in chat.text
+
+
+async def test_an_add_that_is_no_longer_possible_turns_into_connect_and_add(dm: Dm) -> None:
+    chat = await ask(dm, ("Add repo", "approve"))
+    await chat.press("Add repo")
+    assert chat.text == (
+        f"### Let helper use {SITE}?\nServer: Acme\n\nConnect the repo first. GitHub will ask "
+        "someone who manages it to confirm.\nThe agent can read and change the repo."
+    )
+    connect_id = f"github_request:{chat.request.id}:connect"
+    assert list(chat.buttons.items()) == [
+        ("Connect and add", connect_id),
+        ("Cancel request", f"github_request:{chat.request.id}:cancel"),
+    ]
+    await chat.press("Connect and add")
+    assert list(chat.buttons) == ["Connect GitHub", "Cancel request"]
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (EXPIRE, STOPPED),
+        (_status("cancelled"), "Request cancelled."),
+        (_status("declined"), "An admin declined GitHub access for this request."),
+        (_status("ready"), ADDED),
+    ],
+    ids=["expired", "cancelled", "declined", "ready"],
+)
+async def test_a_request_that_ends_while_the_presser_is_checked_stays_ended(
+    dm: Dm, change: Any, said: str
+) -> None:
+    chat = await ask(dm, ("Add repo", "approve"))
+    await connect(dm, SITE)
+
+    async def member(_tenant: uuid.UUID, _guild: str, _user: str) -> Membership:
+        async with dm.sessions.begin() as session:
+            await session.execute(change)
+        return Membership(is_member=True, is_admin=True)
+
+    turn_deps = replace(
+        dm.bot.runtime.turn_deps, membership_resolver=CachedMembershipResolver(member)
+    )
+    dm.bot.runtime = replace(dm.bot.runtime, turn_deps=turn_deps)
+    await chat.press("Add repo")
+    assert said in chat.text and not chat.buttons
+    assert not await chat.granted()
 
 
 async def test_a_member_whose_repo_an_admin_added_in_the_server_goes_on(dm: Dm) -> None:

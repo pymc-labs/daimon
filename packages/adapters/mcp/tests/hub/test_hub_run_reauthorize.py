@@ -21,10 +21,10 @@ from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.testing import AGENT_ID, build_turn_router
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import session_response
@@ -95,7 +95,7 @@ async def _hub_call(
     async def changing(req: httpx.Request) -> httpx.Response:
         if (req.method, req.url.path) == change_on:
             async with db_session_factory.begin() as session:
-                await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+                await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
                 if admin and demote:
                     await set_role(session, principal.account_id, Role.USER)
         return router.dispatch(req)

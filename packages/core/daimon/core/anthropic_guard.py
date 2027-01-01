@@ -138,6 +138,7 @@ async def guard_selfhosted_channel(
     force: bool = False,
     agent: AnsweringAgent | None = None,
     default: DeploymentDefault | None = None,
+    billed_here: bool = False,
 ) -> AsyncIterator[bool]:
     """Forbid provider helpers for the whole adapter operation, including child tasks.
 
@@ -172,6 +173,7 @@ async def guard_selfhosted_channel(
                 caller_id=caller_id,
                 agent_id=agent.agent_id if agent is not None else None,
                 daimon_record=agent is not None and agent.daimon_record,
+                billed_here=billed_here,
             )
         guard = _Guard(disabled=backend == "selfhosted", channel_id=channel_id)
     token = _guard.set(guard)

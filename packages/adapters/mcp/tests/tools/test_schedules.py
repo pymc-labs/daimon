@@ -58,7 +58,6 @@ from daimon.core.private_job_words import PRIVATE_JOB_CONFIRMATION
 from daimon.core.scope import DeploymentDefault
 from daimon.core.security_audit import capture_decision
 from daimon.core.stores import watches
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.domain import (
     AccountRow,
@@ -76,6 +75,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.watch_fixtures import install_poll_ports
@@ -817,7 +817,7 @@ async def test_what_the_caller_may_not_see_reads_as_an_id_that_does_not_exist(
     its note withheld."""
     async with world.sm.begin() as s:
         other = await make_account(s, tenant=world.tenant)
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=world.tenant.id,
             policy=TenantAccessPolicy(

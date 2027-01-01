@@ -158,11 +158,11 @@ cause, what survived, the next step and a request id that only admins see.
 Each turn also writes a best-effort outcome row for `daimon usage turns`, not
 an audit log.
 
-On shutdown every chat process marks that it is ending
-(`RunningTurns.begin_shutdown`). Discord refuses new turns, waits up to 60
-seconds, then cancels the rest. A turn cut short keeps its busy marker, so the
-next process delivers its answer or posts a restart notice. Any other end
-releases the marker.
+On shutdown every chat process marks its end
+(`RunningTurns.begin_shutdown`). Discord refuses new turns and cancels the rest
+after 60 seconds. [Teams](teams-restarts.md) refuses messages; recorded cards'
+turns can still start. A turn cut short keeps its marker: the next process
+delivers its answer or a restart notice. Any other end releases it.
 
 ### Outside text is data
 

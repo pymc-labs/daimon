@@ -149,7 +149,8 @@ export type ChannelApprovals = {
 }
 export type CostFooter = { shown: boolean; editable: boolean }
 export type ThreadOverrideKind = "participation" | "progress_plans" | "thread_rule" | "handoff"
-export type ToolRule = { agent: string; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number; active: boolean }
+/** `agent_id` is null for someone who cannot change rules, or is not shown agents. */
+export type ToolRule = { agent: string; agent_id: string | null; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number; active: boolean }
 /** `key` is a day (YYYY-MM-DD), an agent id or a person id; null when unknown. */
 export type SpendAmount = { key: string | null; name: string | null; usd: number; estimated?: boolean }
 
@@ -172,15 +173,18 @@ export type ChannelSettings = {
   teams_subscription: { status: "active" | "expired" | "missing"; expires_at: string | null } | null
   routines: { id: string; title: string; agent: string; cron: string; enabled: boolean; relation: "posts_here" | "made_here" | "both" }[]
   spend: { days: number; by_day: SpendAmount[]; by_agent: SpendAmount[]; by_person: SpendAmount[] } | null
+  /** By name. */
   agents: AgentRefs
+  /** The tool rules' agents, by the ID a rule carries. */
+  agents_by_id: AgentRefs
 }
 
 /** PUT /:id/environment, /api/channel-defaults/environment. A 428 asks to resend with `confirm_open_network`. */
 export type EnvironmentChange = { environment: string | null; expected: string | null; confirm_open_network?: boolean }
 /** POST /:id/skills. `skill` is a name or id to add, the skill id to remove; `expected` the skill ids as read. */
 export type SkillChange = { action: "add" | "remove"; skill: string; expected: string[] }
-/** PUT /:id/tool-rules. null rule clears; `expected_revision` is the rule's revision as read (0 when none). */
-export type ToolRuleChange = { agent: string; tool: string; rule: ToolRule["rule"]; scope?: ToolRule["scope"]; expected_revision: number }
+/** PUT /:id/tool-rules. The agent goes by its ID, or by its name where the page was given none. null rule clears; `expected_revision` is the rule's revision as read (0 when none). */
+export type ToolRuleChange = { agent_id?: string; agent?: string; tool: string; rule: ToolRule["rule"]; scope?: ToolRule["scope"]; expected_revision: number }
 /** POST /:id/provider-pin. `expected_local` is the pin as read, null for none. */
 export type PinSet = { value: string; expected_local: number | null }
 /** POST /:id/provider-pin/clear. */

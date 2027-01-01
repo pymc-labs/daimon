@@ -17,13 +17,13 @@ from daimon.core.agent_identity import AgentIdentity
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.owner_notices import OwnerNotice
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -249,7 +249,7 @@ async def test_a_protected_channel_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     row = await _routine(db_session, kind="channel", destination_id="C_ANN")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(protected_channel_ids=("C_ANN",)),
@@ -367,7 +367,7 @@ async def test_an_isolated_channels_routine_never_leaves_it(
         agent_name="local",
         mode="agent",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(
@@ -452,7 +452,7 @@ async def test_a_creator_who_is_not_cleared_gets_nothing_not_even_a_dm(
 
     row = await _routine(db_session, kind=kind, destination_id=destination_id)
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
         await db_session.commit()
     if unreadable:
 
@@ -678,7 +678,7 @@ async def test_fallback_files_recheck_privacy_after_download(
             if revocation == "dm_disabled":
                 await set_dm_enabled(session, tenant_id=row.tenant_id, enabled=False)
             elif revocation == "isolation":
-                await set_access_policy(
+                await seed_access_policy(
                     session,
                     tenant_id=row.tenant_id,
                     policy=TenantAccessPolicy(

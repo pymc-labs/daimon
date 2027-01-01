@@ -8,9 +8,9 @@ from daimon.adapters.discord import continuation_dispatch, watch_access
 from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import watches
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.testing.access_policy import seed_access_policy
 
 from .test_watch_access import PoisonCache, gateway_with_stale_owner
 from .watch_fixtures import WatchDiscordRest, enrolled_page_watch
@@ -64,7 +64,7 @@ async def test_watch_category_and_rules_are_live(db_session_factory, monkeypatch
     elif mode in {"allowed", "notice_race"}:
         policy = TenantAccessPolicy(category_rules={"901": {"writers": "none"}})
     async with factory.begin() as db:
-        await set_access_policy(db, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db, tenant_id=tenant.id, policy=policy)
     if mode == "policy_unreadable":
         from daimon.core.turn import protection
 

@@ -435,14 +435,14 @@ async def thread_in_channel(
     channel_id: str,
     thread_key: str,
 ) -> bool:
-    """Whether the workspace has a session in this thread, run for this channel."""
+    """Whether the workspace has a session in this thread that ran in this channel."""
     found = await session.scalar(
         select(ThreadSession.id)
         .where(
             ThreadSession.tenant_id == tenant_id,
             ThreadSession.platform == platform,
             ThreadSession.thread_id == thread_key,
-            ThreadSession.channel_id == channel_id,
+            ThreadSession.ran_in() == channel_id,
         )
         .limit(1)
     )
@@ -1148,12 +1148,12 @@ async def recorded_thread_parents(
     if not thread_ids:
         return {}
     rows = await session.execute(
-        select(ThreadSession.thread_id, ThreadSession.channel_id)
+        select(ThreadSession.thread_id, ThreadSession.ran_in())
         .where(
             ThreadSession.tenant_id == tenant_id,
             ThreadSession.thread_id.in_(thread_ids),
-            ThreadSession.channel_id.is_not(None),
-            ThreadSession.channel_id != ThreadSession.thread_id,
+            ThreadSession.ran_in().is_not(None),
+            ThreadSession.ran_in() != ThreadSession.thread_id,
         )
         .distinct()
     )
@@ -1194,7 +1194,8 @@ async def record_session_seals(
     ).scalars()
     for row in rows:
         row.seal_ids = sorted(set(row.seal_ids or ()) | seals)
-        if row.channel_id is None and channel_id is not None:
+        if row.origin_channel_id is None and row.channel_id is None:
+            # A row of before, whose place nothing recorded. Where it ran is never its budget.
             row.channel_id = channel_id
     await session.flush()
 

@@ -14,11 +14,11 @@ from daimon.adapters.slack.credential_submissions import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import (
     create_credential_request,
     peek_credential_request,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -63,7 +63,7 @@ async def test_a_pinned_target_is_refused_before_the_form_is_consumed(
             origin_thread_id="1700000000.000001",
         )
         # The pin lands after the card was posted.
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_channel_pins={"acme-config": ("C_ACME",)}),

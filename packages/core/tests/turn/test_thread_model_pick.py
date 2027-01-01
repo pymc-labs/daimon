@@ -21,7 +21,6 @@ from daimon.core.roster import load_roster
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import mux_state, security_audit
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import AgentBackendRevision, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.thread_models import (
@@ -44,6 +43,7 @@ from daimon.core.thread_models import (
     thread_backend,
 )
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.ma_models import ma_environment
 from mux.contracts.ids import ChannelRef, ModelRef
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -419,7 +419,7 @@ async def test_a_worded_pick_looks_up_the_asking_persons_answer_from_real_rows(o
     async with sessions.begin() as db:
         db.add(ChannelConfig(tenant_id=template.tenant_id, channel_id=room, agent_name="agent-a"))
         db.add(TenantConfig(tenant_id=template.tenant_id, agent_name="agent-a"))
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=template.tenant_id,
             policy=TenantAccessPolicy.model_validate(

@@ -239,7 +239,7 @@ async def locked_thread_sessions(
         RecordedSession(
             account_id=row.account_id,
             facts=SessionFacts(
-                channel=row.channel_id,
+                channel=row.ran_in,
                 thread=row.thread_id,
                 owned=True,
                 seal_ids=frozenset({_UNREAD_SEAL})

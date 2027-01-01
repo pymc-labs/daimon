@@ -543,13 +543,13 @@ async def test_an_authorize_refusal_a_tool_raises_is_audited_with_its_reason(
     from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.scope import DeploymentDefault
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.domain import Role
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant, account = uuid.uuid4(), uuid.uuid4()
     await seed_identity(committing_sessionmaker, tenant, account)
     async with committing_sessionmaker() as session, session.begin():
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant, policy=TenantAccessPolicy(protected_channel_ids=("c1",))
         )
     server = make_audited_server(committing_sessionmaker, tenant, account)

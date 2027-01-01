@@ -16,7 +16,7 @@ from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
@@ -24,6 +24,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import put_named_spaces
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.testing.access_policy import seed_access_policy
 from sqlalchemy import Connection, event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -59,7 +60,7 @@ async def put_room_in_space(
         surface="cli",
     )
     spaces = {} if space is None else {space: {"member_roles": [TEAM_ROLE], "rooms": [room]}}
-    await set_access_policy(
+    await seed_access_policy(
         session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy.model_validate(
@@ -98,7 +99,7 @@ async def save_space_agents(
         space: {"member_roles": [TEAM_ROLE], **({"agent": agent} if agent else {})}
         for space, agent in agents.items()
     }
-    await set_access_policy(
+    await seed_access_policy(
         session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy.model_validate({**policy.model_dump(), "spaces": spaces}),
@@ -123,7 +124,7 @@ async def save_setup_thread_of_a_ruled_agent(
             surface="cli",
         )
     space = {"rooms": [room], "guest_roles": [guest_role], "agent": "space-agent"}
-    await set_access_policy(
+    await seed_access_policy(
         session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy.model_validate(

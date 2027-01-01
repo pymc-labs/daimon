@@ -20,8 +20,8 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.thread_agent_bindings import create_binding, update_lifecycle
+from daimon.testing.access_policy import seed_access_policy
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -75,7 +75,7 @@ async def _seed(
     await provision_tenant(factory, platform="discord", workspace_id=GUILD)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
     async with factory.begin() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(

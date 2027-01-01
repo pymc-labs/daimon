@@ -16,7 +16,6 @@ from daimon.core._models import ThreadModelSetting
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import OPUS_FAST, ModelSelection
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.thread_models import (
     get_thread_effort,
     get_thread_model,
@@ -43,6 +42,7 @@ from daimon.core.thread_models import (
 )
 from daimon.core.who_answers import starts_over
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -339,7 +339,7 @@ async def test_only_people_who_may_start_a_turn_there_may_change_the_model(
 ) -> None:
     tenant = await make_tenant(db_session)
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     assert (
         await may_choose_thread_model(

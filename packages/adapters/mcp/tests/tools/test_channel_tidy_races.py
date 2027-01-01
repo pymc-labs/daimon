@@ -12,12 +12,9 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
 from daimon.core.channel_tidy import content_hash
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.stores.access_policy import (
-    load_access_policy,
-    policy_write_transaction,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import load_access_policy, policy_write_transaction
 from daimon.core.stores.agent_posts import get_post
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
@@ -38,7 +35,7 @@ def fake(monkeypatch):
 async def write_policy(world, policy):
     # Use the real policy writer's lock on a separate pooled connection.
     async with policy_write_transaction(world.sessionmaker, tenant_id=world.tenant_id) as session:
-        await set_access_policy(session, tenant_id=world.tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=world.tenant_id, policy=policy)
 
 
 def agent_payload(world, agent):

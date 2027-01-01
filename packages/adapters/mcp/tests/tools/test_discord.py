@@ -43,8 +43,8 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.posted_controls import build_posted_card
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
@@ -1249,7 +1249,7 @@ async def test_send_message_into_a_protected_channel_is_refused_and_posts_nothin
     everyone_perms: int,
 ) -> None:
     tenant = await make_tenant(db_session, workspace_id="111")
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
 
     async def handler(route: discord.http.Route, _kwargs: dict[str, Any]) -> Any:

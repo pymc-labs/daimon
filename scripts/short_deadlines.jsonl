@@ -118,6 +118,7 @@
 {"constant": "daimon.adapters.slack.app._DRAIN_GRACE_S", "site": 1, "test": "packages/adapters/slack/tests/test_app.py::test_a_turn_still_running_after_the_drain_grace_keeps_its_marker"}
 {"constant": "daimon.core.dm_debounce.RECHECK_S", "site": 1, "test": "packages/adapters/slack/tests/test_cold_dm.py::test_cold_dm_when_another_process_takes_the_pick_then_the_holder_answers"}
 {"constant": "daimon.adapters.slack.direct_messages.PICK_SECONDS", "site": 1, "test": "packages/adapters/slack/tests/test_cold_dm.py::test_cold_dm_when_nobody_picks_then_the_choice_expires_and_a_late_click_is_refused"}
+{"constant": "daimon.core.output_delivery._POLL_DELAYS_S", "site": 1, "test": "packages/adapters/slack/tests/test_dm_github_requests.py::one_listing_settles"}
 {"constant": "daimon.adapters.slack.app._ORPHAN_RECOVERY_RETRY_DELAY_S", "site": 1, "test": "packages/adapters/slack/tests/test_orphan_recovery_gate.py::test_transient_orphan_recovery_failure_retries_before_admission"}
 {"constant": "daimon.core.ma.ORPHAN_INTERRUPT_TIMEOUT_S", "site": 1, "test": "packages/adapters/slack/tests/test_orphaned_turns.py::test_a_provider_that_never_answers_does_not_hold_the_sweep"}
 {"constant": "daimon.core.turn.orphan_card.ORPHAN_RESULT_READ_TIMEOUT_S", "site": 1, "test": "packages/adapters/slack/tests/test_orphaned_turns.py::test_a_provider_that_never_answers_does_not_hold_the_sweep"}

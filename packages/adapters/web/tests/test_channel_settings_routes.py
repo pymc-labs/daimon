@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Collection, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,17 +12,35 @@ from daimon.adapters.web import channels as channels_module
 from daimon.core import routine_service
 from daimon.core.authz import Subject
 from daimon.core.config import Settings, TurnSettings
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_MANAGED,
+    MA_METADATA_KEY_NAME,
+    MA_METADATA_KEY_READER_OF,
+    MA_METADATA_KEY_READER_SOURCE,
+)
+from daimon.core.features.service import set_workspace_feature
+from daimon.core.platform_names import ChannelSighting
 from daimon.core.routine_service import RoutineRefused
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.connections import create_connection
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.domain import FeatureTarget, WebPersonRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.platform_names import upsert_channel_names
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.builders import new_routine
 from daimon.testing.turn_router import AGENT_ID
+from httpx import AsyncClient
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .agent_support import provider_choice
+from .agent_support import (
+    OWN,
+    agent_client,
+    agent_people,
+    make_admin,
+    provider_choice,
+    sign_in_token,
+)
 from .conftest import WebClientFactory
 from .test_channels_routes import _channels  # pyright: ignore[reportPrivateUsage]
 
@@ -91,6 +110,175 @@ async def test_the_channel_settings_say_which_tool_rules_count_with_tool_safety_
     assert {r["tool"]: r["active"] for r in rules["rules"]} == {
         "notes/write": True, "plain/read": False,
     }  # fmt: skip
+
+
+NOTES = "https://notes.example.com/mcp"
+RULES_URL = "/api/channels/c1/tool-rules"
+
+
+@asynccontextmanager
+async def _helper_in_c1(
+    db_session: AsyncSession,
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    stamped: Mapping[str, Mapping[str, str]] | None = None,
+    **others: str,
+) -> AsyncIterator[tuple[AsyncClient, WebPersonRow]]:
+    """An admin of a workspace with `#general`, a connection and the agent `helper`, whose
+    ID is `ag_w`, beside `others`: an ID, and that agent's name; `stamped` adds metadata."""
+    agents, admin, _member = await agent_people(
+        db_session, mcp_servers=[{"type": "url", "name": "notes", "url": NOTES}]
+    )
+    agents.others = [
+        agents.agent.model_copy(
+            update={
+                "id": other,
+                "name": name,
+                "metadata": {
+                    **agents.agent.metadata,
+                    MA_METADATA_KEY_NAME: name,
+                    **(stamped or {}).get(other, {}),
+                },
+            }
+        )
+        for other, name in others.items()
+    ]
+    await make_admin(factory, admin)
+    async with factory.begin() as db:
+        tenant = await get_tenant(db, admin.tenant_id)
+        assert tenant is not None
+        await create_connection(
+            db, tenant_id=tenant.id, key="notes", name="Notes", sign_in="none", url=NOTES,
+            signed_server=None, added_by=None,
+        )  # fmt: skip
+        await upsert_channel_names(
+            db, tenant_id=tenant.id, platform=tenant.platform,
+            names={"c1": ChannelSighting("general")},
+        )  # fmt: skip
+    token = await sign_in_token(factory, admin)
+    async with agent_client(agents, tenant.id, factory, token, with_turns=True) as client:
+        client.headers.update(OWN)
+        yield client, admin
+
+
+async def _put_rule(client: AsyncClient, **more: object) -> tuple[int, str | None]:
+    change = {"tool": "notes/write", "expected_revision": 0, **more}
+    answer = await client.put(RULES_URL, json=change)
+    return answer.status_code, answer.json().get("detail")
+
+
+async def test_a_tool_rule_stays_with_the_agent_it_was_shown_for(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Two agents have one name and no rule yet, so both are at revision 0."""
+    nobody = (422, "Pick an agent from this workspace.")
+    async with _helper_in_c1(db_session, db_session_factory, ag_namesake="helper") as (client, _):
+        assert await _put_rule(client, agent_id="ag_namesake", rule="deny") == (200, None)
+        assert await _put_rule(client, agent_id="ag_w", rule="ask") == (200, None)
+        assert await _put_rule(client, agent_id="ag_gone", rule="ask") == nobody
+        # A page opened before the release sends the name, which is no one agent's here.
+        assert await _put_rule(client, agent="helper", rule="ask") == nobody
+        assert await _put_rule(client, rule="ask") == nobody
+        shown = (await client.get("/api/channels/c1/settings")).json()
+    rules = shown["tool_rules"]["rules"]
+    assert {(r["agent_id"], r["rule"], r["revision"]) for r in rules} == {
+        ("ag_namesake", "deny", 1),
+        ("ag_w", "ask", 1),
+    }
+
+
+async def test_an_agent_named_like_anothers_id_is_shown_as_itself(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A page opened before the release looks an agent up by its name, a newer one by its ID."""
+    async with _helper_in_c1(db_session, db_session_factory, ag_b="ag_w") as (client, _):
+        assert await _put_rule(client, agent_id="ag_w", rule="deny") == (200, None)
+        assert await _put_rule(client, agent="ag_w", rule="ask") == (200, None)
+        shown = (await client.get("/api/channels/c1/settings")).json()
+    assert {(r["agent"], r["agent_id"], r["rule"]) for r in shown["tool_rules"]["rules"]} == {
+        ("helper", "ag_w", "deny"),
+        ("ag_w", "ag_b", "ask"),
+    }
+    assert {key: ref["id"] for key, ref in shown["agents"].items()} == {
+        "helper": "ag_w",
+        "ag_w": "ag_b",
+    }
+    assert {key: ref["name"] for key, ref in shown["agents_by_id"].items()} == {
+        "ag_w": "helper",
+        "ag_b": "ag_w",
+    }
+
+
+async def test_the_renamed_built_in_agent_answers_to_its_old_name_and_to_its_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A rule from before the rename still names it `daimon`."""
+    built_in = {"ag_b": {MA_METADATA_KEY_MANAGED: "true"}}
+    async with _helper_in_c1(db_session, db_session_factory, stamped=built_in, ag_b="default") as (
+        client,
+        _,
+    ):
+        assert await _put_rule(client, agent="daimon", rule="ask") == (200, None)
+        assert await _put_rule(client, agent_id="ag_b", rule="deny", expected_revision=1) == (
+            200,
+            None,
+        )
+        shown = (await client.get("/api/channels/c1/settings")).json()
+    rules = shown["tool_rules"]["rules"]
+    assert [(r["agent_id"], r["rule"], r["revision"]) for r in rules] == [("ag_b", "deny", 2)]
+
+
+async def test_an_old_name_that_another_agent_has_now_is_nobodys(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    built_in = {"ag_b": {MA_METADATA_KEY_MANAGED: "true"}}
+    async with _helper_in_c1(
+        db_session, db_session_factory, stamped=built_in, ag_b="default", ag_own="daimon"
+    ) as (client, _):
+        assert await _put_rule(client, agent="daimon", rule="ask") == (
+            422,
+            "Pick an agent from this workspace.",
+        )
+        assert await _put_rule(client, agent_id="ag_own", rule="ask") == (200, None)
+
+
+async def test_a_reports_reader_does_not_take_its_agents_name(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    reader = {"ag_r": {MA_METADATA_KEY_READER_OF: "ag_w", MA_METADATA_KEY_READER_SOURCE: "helper"}}
+    async with _helper_in_c1(
+        db_session, db_session_factory, stamped=reader, ag_r="helper-reader"
+    ) as (client, _):
+        assert await _put_rule(client, agent="helper", rule="ask") == (200, None)
+        shown = (await client.get("/api/channels/c1/settings")).json()
+    assert [(r["agent_id"], r["rule"]) for r in shown["tool_rules"]["rules"]] == [("ag_w", "ask")]
+
+
+async def test_an_admin_who_sees_no_agents_gets_no_id_and_still_changes_a_rule_by_name(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _helper_in_c1(db_session, db_session_factory) as (client, admin):
+        assert await _put_rule(client, agent_id="ag_w", rule="deny") == (200, None)
+        async with db_session_factory.begin() as db:
+            await set_workspace_feature(
+                db, None, tenant_id=admin.tenant_id, platform="web", key="web.agents",
+                value="off", account_id=admin.account_id, surface="web",
+            )  # fmt: skip
+        shown = (await client.get("/api/channels/c1/settings")).json()
+        assert await _put_rule(client, agent="helper", rule="ask", expected_revision=1) == (
+            200,
+            None,
+        )
+        after = (await client.get("/api/channels/c1/settings")).json()["tool_rules"]
+    [rule] = shown["tool_rules"]["rules"]
+    assert (shown["tool_rules"]["editable"], rule["agent"], rule["agent_id"]) == (
+        True,
+        "helper",
+        None,
+    )
+    assert shown["agents"] == {"helper": {"id": None, "name": "Private agent", "avatar": None}}
+    assert shown["agents_by_id"] == {}
+    assert [(r["agent_id"], r["rule"], r["revision"]) for r in after["rules"]] == [(None, "ask", 2)]
 
 
 async def test_workspace_defaults_give_value_and_source_apart(

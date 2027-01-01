@@ -41,7 +41,6 @@ from daimon.core.model_switch import ModelPicker
 from daimon.core.models_catalog import ModelChoice
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_owners import set_owner
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.domain import FeatureTarget
@@ -51,6 +50,7 @@ from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_spaces import save_unreadable_policy
@@ -366,7 +366,7 @@ def server(
                     set_by=None,
                     surface="cli",
                 )
-            await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+            await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
         return _Server(db_session_factory, tenant_id, more_agents)
 
     return build

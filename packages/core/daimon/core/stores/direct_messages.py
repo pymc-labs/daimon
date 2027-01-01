@@ -43,6 +43,10 @@ class DirectMessageBusy(DaimonError):
     """A previous message still owns this private conversation."""
 
 
+class ConversationReplaced(UserFacingError):
+    """The private conversation a turn was for is gone: deleted, or a new one took its place."""
+
+
 def owner_dm_fence(platform: str, owner: str) -> str:
     """The advisory fence each running DM turn of `owner` holds; it frees when the process dies."""
     return f"owner_dm:{platform}:{owner}"
@@ -257,12 +261,14 @@ async def claim_message(
         with_for_update=True,
     )
     if row is None:
-        raise UserFacingError(
+        raise ConversationReplaced(
             "No private conversation is open here.\n\n"
             "Run /dm-me in the channel you want to continue from."
         )
     if row.scope_id != expected_scope_id:
-        raise UserFacingError("That private conversation changed. Please send your message again.")
+        raise ConversationReplaced(
+            "That private conversation changed. Please send your message again."
+        )
     unseen = [i for i in dict.fromkeys(message_ids) if i not in row.recent_message_ids]
     if not unseen:
         return None

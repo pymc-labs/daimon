@@ -52,7 +52,9 @@ from daimon.core.native_admins import AdminAttestationUnavailable
 from daimon.core.stores import github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
+from daimon.core.stores.github_access_requests import lookup_request, request_access
 from daimon.core.stores.github_installation_reconciliation import get as get_reconciliation
+from daimon.core.stores.github_request_actions import approve_connection_request
 from daimon.core.stores.security_audit import list_events
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -1856,6 +1858,79 @@ async def test_editor_add_preserves_unselected_stale_grant(editor_env: _EditorEn
     )
     assert added.status_code == 200
     assert await env.saved_repo_ids() == [7701, 7801]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("own_repo_id", "access", "status", "listed"),
+    [
+        (101, "write", "active", False),
+        (90, "write", "revoked", False),
+        (201, "read", "active", True),
+    ],
+    ids=["refresh-missed-it", "replaced", "older-repo-takes-the-name"],
+)
+async def test_connecting_for_everyone_finishes_a_request_of_an_agent_with_its_own_connection(
+    editor_env: _EditorEnv, own_repo_id: int, access: Any, status: str, listed: bool
+) -> None:
+    """GitHub lists the repo again, or another repo has its name by now."""
+    env = editor_env
+    name, account_id = "editor/repo-101", await env._account_id()
+    async with env.sessionmaker.begin() as session:
+        await github_connect.write_repo_confirmation(
+            session, tenant_id=env.tenant_id, scope_agent_id=env.agent_id,
+            repo=github_connect.RepoConfirmation(
+                repo_id=own_repo_id, owner_id=55, installation_id=77, full_name=name,
+                max_access=access,
+            ),
+            github_user_id=17, account_id=account_id, max_access=access, now=datetime.now(UTC),
+        )  # fmt: skip
+        await session.flush()
+        await github_app_installations.upsert_github_app(
+            session, installation_id=77, account_id=55, account_login="editor",
+            account_type="User", repository_selection="selected", suspended_at=None,
+        )  # fmt: skip
+        await session.execute(
+            text(
+                "UPDATE github_app_installations SET github_repo_full_names = :names, "
+                "github_refreshed_at = now()"
+            ),
+            {"names": [name] if listed else []},
+        )
+        await session.execute(
+            text("UPDATE tenant_github_repos SET status = :status"), {"status": status}
+        )
+        request = await request_access(
+            session, tenant_id=env.tenant_id, requester_account_id=account_id,
+            requester_platform_user_id="editor", platform="discord", parent_channel_id="room",
+            thread_id="thread", agent_id=env.agent_id, ma_agent_id="ag_editor",
+            agent_name="Editor", repo_name=name, requested_work="Fix the footer", is_admin=True,
+            required_ability="write",
+        )  # fmt: skip
+        decision = {
+            "tenant_id": env.tenant_id, "request_id": request.id, "account_id": account_id
+        }  # fmt: skip
+        assert await approve_connection_request(session, **decision)
+        invitation = await github_connect.mint_invitation(
+            session, tenant_id=env.tenant_id, requester_account_id=account_id,
+            requester_platform_user_id="editor", origin_platform="discord",
+        )  # fmt: skip
+
+    start = await env.browser.get(f"/oauth/github/connect/{invitation}")
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    await env.browser.get("/oauth/github/callback", params={"state": state, "code": "code"})
+    picker = await env.browser.get("/oauth/github/confirm", params={"state": state})
+    assert 'name="repo" value="101"' in picker.text
+    saved = await env.browser.post(
+        "/oauth/github/confirm", data={"state": state, "repo": "101", "access": "write"}
+    )
+    assert saved.status_code == 200
+    async with env.sessionmaker() as session:
+        row = await lookup_request(session, request_id=request.id)
+        works = await session.scalar(text("SELECT count(*) FROM task_continuations"))
+    assert row is not None
+    assert (row.status, works) == ("ready", 1)
+    assert await env.saved_repo_ids() == [101]
 
 
 @pytest.mark.asyncio

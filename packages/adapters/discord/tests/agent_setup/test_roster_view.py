@@ -456,10 +456,10 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     from daimon.adapters.discord.agent_setup.github_home import load_home
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
     from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.daimon_admins import change_grant
     from daimon.core.stores.domain import FeatureTarget
     from daimon.core.stores.feature_values import set_feature_value
+    from daimon.testing.access_policy import seed_access_policy
 
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(
@@ -493,7 +493,7 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
             ),
             {"tenant_id": tenant.id, "agent_id": agent_id},
         )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"hidden": AgentRule(runs_in=("333",))}),

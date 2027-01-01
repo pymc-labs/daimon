@@ -24,10 +24,10 @@ from daimon.core.errors import UserFacingError
 from daimon.core.features.registry import DEFAULT
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.routine_sandbox import PIN_UNAVAILABLE_REFUSAL, own_opt_in, routine_place
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
 from daimon.core.stores.domain import AgentSandboxPin, RoutineRow, SandboxPin
 from daimon.core.stores.routines import create_routine, get_routine, prompt_sha256
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from pydantic import PostgresDsn, SecretStr
@@ -218,7 +218,7 @@ async def test_agent_opt_in_works_while_a_channel_is_kept_to_its_own_agents(
     """The operator's CLI is held to no channel, so a sealed channel elsewhere refuses nothing."""
     [row] = await _routines(db_session_factory, 1)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(

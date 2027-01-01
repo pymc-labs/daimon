@@ -25,10 +25,10 @@ from daimon.core.stores import agent_backends, platform_names
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store_alias
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import AgentSandboxPin, WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.routines import list_routines_for_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
@@ -290,7 +290,7 @@ async def test_web_resume_refuses_a_later_restricted_dm_source(rig: Rig, private
                 destination_kind="dm", destination_id=owner_id, private=private,
                 source_channel_id=_CHANNEL, enabled=False,
             )  # fmt: skip
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=ws.tenant_id,
                 policy=TenantAccessPolicy(channel_rules={_CHANNEL: ChannelRule(readers="inside")}),
@@ -336,7 +336,7 @@ async def test_web_edit_can_leave_dm_after_source_is_restricted(rig: Rig, destin
             await platform_names.upsert_channel_names(
                 db, tenant_id=ws.tenant_id, platform="discord", names={_CHANNEL: "general"}
             )
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=ws.tenant_id,
                 policy=TenantAccessPolicy(channel_rules={_CHANNEL: ChannelRule(readers="inside")}),
@@ -483,7 +483,7 @@ async def test_a_member_may_deliver_only_to_a_channel_their_platform_shows_them(
                 platform="discord",
                 names={_CHANNEL: "general", "222": "secret", "333": "board", "444": "hidden"},
             )
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=ws.tenant_id,
                 policy=TenantAccessPolicy(

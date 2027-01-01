@@ -21,8 +21,8 @@ from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.scope import DeploymentDefault
 from daimon.core.security_audit import capture_decision
 from daimon.core.stores import channel_skills
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TenantRow
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
@@ -115,7 +115,7 @@ async def test_an_isolated_agents_upload_is_left_out_of_a_listing_from_outside(
     tenant, account_id = await _seed(committing_sessionmaker)
     runtime = _runtime(committing_sessionmaker, tenant)
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

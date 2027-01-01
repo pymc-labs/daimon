@@ -15,13 +15,13 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.roster import load_roster
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import answering, current_answer_name
 from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.who_answers import NoAnswer, Person, Place
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -473,7 +473,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         db_session, tenant=tenant, agent_name="room-agent", environment_name="default"
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy.model_validate(
@@ -707,7 +707,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
 
     for with_agent_rule in (False, True):
         if with_agent_rule:
-            await set_access_policy(
+            await seed_access_policy(
                 db_session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy.model_validate(
@@ -749,7 +749,7 @@ async def test_unmirrored_person_keeps_room_commands_and_auto_reply_without_a_ro
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000003")
     room = "720000000000000003"
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(internal_role_ids=("710000000000000002",)),

@@ -45,7 +45,6 @@ from daimon.core.routine_approval import revision_now
 from daimon.core.session_mutation import session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import contained_sessions
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.gemini_runtime_state import delete_records_for_account
 from daimon.core.stores.mux_state import PostgresStateStore, get_binding, put_binding
 from daimon.core.stores.routines import get_routine
@@ -58,6 +57,7 @@ from daimon.core.turn.gemini_state import PostgresGeminiStorage
 from daimon.core.turn.mutation_gate import SharedGate, unattended_gate
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.unattended import native_owner_gate
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.coordination import wait_parked
 from daimon.testing.db import build_test_engine
@@ -1026,7 +1026,7 @@ class _Members:
 async def _needs(rig: Rig, role: str) -> None:
     policy = TenantAccessPolicy(agent_rules={"worker": AgentRule(invoker_role_ids=(role,))})
     async with rig.sessions.begin() as db:
-        await set_access_policy(db, tenant_id=rig.run.tenant_id, policy=policy)
+        await seed_access_policy(db, tenant_id=rig.run.tenant_id, policy=policy)
 
 
 def _gate_of(

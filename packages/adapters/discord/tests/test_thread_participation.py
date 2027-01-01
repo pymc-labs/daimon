@@ -27,7 +27,6 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores import thread_participation as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -39,6 +38,7 @@ from daimon.core.thread_participation import (
     ClassifierMessage,
     ClassifierVerdict,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_channel_budget, make_tenant
 from mux.contracts.completions import CompletionUsage
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -241,7 +241,7 @@ async def test_two_agents_in_one_thread_share_the_hourly_automatic_reply_cap(
         agent_name="staff-agent",
         mode="agent",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy.model_validate(
@@ -315,7 +315,7 @@ async def test_two_spaces_naming_two_agents_skip_without_a_classifier_call(
     """Admission refuses this person as `several_agents`, so nothing pays to ask first."""
     tenant = await _funded_tenant(db_session)
     first, second = 710000000000000003, 710000000000000004
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy.model_validate(
@@ -548,7 +548,7 @@ async def test_an_outside_room_pin_is_refused_before_the_classifier(
             agent_name=agent,
             mode="agent",
         )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

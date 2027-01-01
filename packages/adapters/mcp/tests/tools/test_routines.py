@@ -37,11 +37,11 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_cli_mcp_token
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, list_routines_for_tenant
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.teams_graph import GraphUnavailable
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import INIT_BODY, INIT_HEADERS, asgi_lifespan, call_mcp_tool
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -1270,11 +1270,11 @@ async def _create(
     policy: object | None = None,
     require_destination: bool = False,
 ) -> object:
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await make_tenant(db_session, platform=platform)  # type: ignore[arg-type]
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)  # type: ignore[arg-type]
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)  # type: ignore[arg-type]
     await db_session.commit()
     client = _ma_client_with_agents(
         [_ma_agent(agent_id="ag_resolved", name="daimon", tenant_id=tenant.id)]
@@ -1557,7 +1557,7 @@ async def test_update_routine_can_leave_dm_after_source_is_restricted(
         agent_id="agent_a", agent_name="daimon", cron_expr="0 9 * * *",
         timezone_="UTC", trigger_message="orig", destination_kind="dm", channel_id="55",
     )  # fmt: skip
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={"55": ChannelRule(readers="inside")}),
     )  # fmt: skip
@@ -1786,7 +1786,7 @@ async def test_create_routine_refuses_a_pinned_agent_without_a_pinned_destinatio
 ) -> None:
     """A routine would run the pinned agent headless, outside any channel."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("111111111111111111",)}),
@@ -1941,7 +1941,7 @@ async def test_update_routine_refuses_moving_a_pinned_agent_out_of_its_channels(
     anywhere but a pinned channel, whether by dropping the destination or by
     switching an unpinned routine onto the pinned agent. Admins included."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"daimon": (_PINNED_CHANNEL,)}),
@@ -1996,7 +1996,7 @@ async def test_create_routine_checks_the_pin_on_every_name_of_the_resolved_agent
 ) -> None:
     """The caller names the config name; the pin is on the display name."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"Acme Display": (_PINNED_CHANNEL,)}),
@@ -2036,7 +2036,7 @@ async def test_update_routine_checks_the_pin_on_the_existing_agents_display_name
         timezone_="UTC",
         trigger_message="report",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"Acme Display": (_PINNED_CHANNEL,)}),
@@ -2076,7 +2076,7 @@ async def test_an_empty_name_pin_does_not_pin_a_routine_on_create_or_update(
     saves a routine with no destination, on create and on update.
     """
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"": (_PINNED_CHANNEL,)}),
@@ -2366,7 +2366,7 @@ async def test_mcp_thread_to_dm_checks_and_retains_original_thread(
         channel_id="456",
     )
     if restricted:
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
@@ -2408,7 +2408,7 @@ async def test_mcp_thread_to_dm_checks_and_retains_original_thread(
             )
             assert (converted.channel_id, converted.source_thread_id) == ("456", "789")
             async with committing_sessionmaker.begin() as session:
-                await set_access_policy(
+                await seed_access_policy(
                     session,
                     tenant_id=tenant.id,
                     policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
@@ -2455,7 +2455,7 @@ async def test_mcp_dm_creation_verifies_and_retains_thread_origin(
         shared_channel=False,
     )
     if restricted:
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={restricted: ChannelRule(readers="inside")}),
@@ -2556,7 +2556,7 @@ async def test_authenticated_mcp_dm_conversion_enforces_thread_seal(
     )
     seal = TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")})
     if sealed_before:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=seal)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=seal)
     await db_session.commit()
 
     def channel(request):
@@ -2628,7 +2628,7 @@ async def test_authenticated_mcp_dm_conversion_enforces_thread_seal(
                 assert saved is not None and saved.destination_kind is None
                 assert (saved.source_channel_id, saved.source_thread_id) == (None, None)
                 assert not saved.source_provenance_known
-                await set_access_policy(session, tenant_id=tenant.id, policy=seal)
+                await seed_access_policy(session, tenant_id=tenant.id, policy=seal)
         response = await call_mcp_tool(
             app,
             token=token,
@@ -2646,7 +2646,7 @@ async def test_authenticated_mcp_dm_conversion_enforces_thread_seal(
         if not sealed_before and not clear_first:
             assert (saved.channel_id, saved.source_thread_id) == ("456", "789")
             async with committing_sessionmaker.begin() as session:
-                await set_access_policy(session, tenant_id=tenant.id, policy=seal)
+                await seed_access_policy(session, tenant_id=tenant.id, policy=seal)
             response = await call_mcp_tool(
                 app,
                 token=token,
@@ -2759,7 +2759,7 @@ async def test_authenticated_routine_creation_preserves_private_or_guild_origin(
         shared_channel=False,
     )
     if source == "restricted":
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
@@ -2841,7 +2841,7 @@ async def test_authenticated_routine_creation_preserves_private_or_guild_origin(
                 # Sealing between creation and selection cannot erase the thread.
                 if has_thread:
                     async with committing_sessionmaker.begin() as session:
-                        await set_access_policy(
+                        await seed_access_policy(
                             session,
                             tenant_id=tenant.id,
                             policy=TenantAccessPolicy(
@@ -2957,7 +2957,7 @@ async def test_authenticated_retarget_never_rewrites_creation_source(
         source_thread_id="789" if known else None,
         source_provenance_known=known,
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),

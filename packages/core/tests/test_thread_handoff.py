@@ -16,7 +16,7 @@ from functools import partial
 
 import pytest
 import pytest_asyncio
-from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import (
     Action,
     AgentReach,
@@ -30,9 +30,9 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.native_admins import AdminCaller
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import dm_access as dm_store
-from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
-from daimon.core.stores.domain import TenantRow, ThreadAgentBindingRow
+from daimon.core.stores.domain import SessionPlace, TenantRow, ThreadAgentBindingRow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import append_event, list_events
 from daimon.core.stores.thread_agent_bindings import create_binding, get_binding
@@ -42,10 +42,14 @@ from daimon.core.thread_handoff import (
     RecordedSession,
     ThreadHandoffRefused,
     hand_over_thread,
+    locked_thread_sessions,
+    may_carry_work,
     switch_dm_groups,
     switch_thread_on_request,
 )
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
+from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent
@@ -151,7 +155,7 @@ async def _seed(session: AsyncSession, *, policy: TenantAccessPolicy | None = No
     )
     if policy is not None:
         await lock_access_policy(session, tenant_id=tenant.id)
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     await session.commit()
     return tenant
 
@@ -298,7 +302,7 @@ async def test_a_pin_committed_before_the_decision_refuses_the_switch(
 
     async with factory() as editor, editor.begin():
         await lock_access_policy(editor, tenant_id=tenant_id)
-        await set_access_policy(editor, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
+        await seed_access_policy(editor, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
         switching = asyncio.create_task(switch())
         await _until_lock_wait(race_engine, await switcher_pid)
     with pytest.raises(ThreadHandoffRefused) as refused:
@@ -337,7 +341,7 @@ async def test_a_pin_arriving_after_the_decision_waits_for_the_switch(
                 thread_id="T1",
             )
             bound_when_edit_locked.append(bound is not None)
-            await set_access_policy(session, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
+            await seed_access_policy(session, tenant_id=tenant_id, policy=_PIN_ELSEWHERE)
 
     switching = asyncio.create_task(switch())
     editing: asyncio.Task[None] | None = None
@@ -686,7 +690,7 @@ async def test_handoff_role_gate_fetches_target_invoker_membership_before_bindin
     from daimon.core.membership import CachedMembershipResolver, Membership
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="111")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -1275,3 +1279,35 @@ def test_switch_confirmation_names_the_destination_keys_and_connections() -> Non
     assert render_switched("Ada") == (
         "Your latest message is being sent to Ada. Ada uses its own keys and connections."
     )
+
+
+async def test_work_is_carried_by_the_rules_of_the_channel_a_session_ran_in(
+    db_session: AsyncSession,
+) -> None:
+    """Who pays says nothing of who may read: a session that ran in a room only read from
+    inside is not passed on from another, and one that room only pays for is."""
+    tenant = await make_tenant(db_session, platform="discord")
+    account = await make_account(db_session, tenant=tenant)
+    policy = TenantAccessPolicy(channel_rules={"limited": ChannelRule(readers="inside")})
+    target = HandoffDestination("ag_new", "target", AgentRef.of("target"))
+
+    async def carried(ran_in: str, billed: str, seal_ids: frozenset[str]) -> bool:
+        thread = f"{ran_in}-{billed}-{len(seal_ids)}"
+        await new_thread_session(
+            db_session, tenant_id=tenant.id, thread_id=thread, account_id=account.id,
+            ma_session_id=f"sesn-{thread}", ma_agent_id="ag_old", channel_id=billed,
+            budget_channel_id=billed, seal_ids=seal_ids,
+            place=SessionPlace("discord", ran_in, thread),
+        )  # fmt: skip
+        recorded = await locked_thread_sessions(
+            db_session, tenant_id=tenant.id, platform="discord", thread_id=thread
+        )
+        return may_carry_work(
+            policy, destination=target, parent_channel_id="open", thread_id=thread,
+            recorded=recorded, account_id=account.id,
+        )  # fmt: skip
+
+    none = frozenset[str]()
+    assert await carried("open", "limited", none), "the channel that pays is not read"
+    assert not await carried("limited", "open", none), "what was said there stays there"
+    assert not await carried("open", "open", frozenset({"limited"})), "nor its source"

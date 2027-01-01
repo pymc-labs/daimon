@@ -78,7 +78,7 @@ from daimon.core.session_preparation import (
 from daimon.core.session_snapshot import hash_env_bytes, hash_mcp_servers, hash_tools
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import usage_events
-from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.agent_memory_stores import (
     clear_memory_store,
@@ -124,6 +124,7 @@ from daimon.core.turn.prepare import (
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_sweep import settle_stamped_session
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat, new_agent_file, new_thread_session, plain_turn_deps
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -3870,7 +3871,7 @@ async def test_admission_origin_controls_restriction_without_mounting_memory(
         db_session, tenant=tenant, agent_name="daimon", environment_name="default"
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -4213,7 +4214,7 @@ async def _changed_channel_agent(
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     if sealed:
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(sealed_channel_ids=("channel-1",)),
@@ -4320,7 +4321,7 @@ async def test_a_handoff_carries_the_old_work_only_to_an_agent_inside_its_seal(
 async def _handoff_policy(factory, tenant_id, value):
     async with factory.begin() as db:
         await lock_access_policy(db, tenant_id=tenant_id)
-        await set_access_policy(db, tenant_id=tenant_id, policy=value)
+        await seed_access_policy(db, tenant_id=tenant_id, policy=value)
 
 
 @pytest.mark.parametrize("status", [400, 429, 500])
@@ -6904,10 +6905,10 @@ async def _receiver_creation_world(
     from daimon.core.mcp_identity import relay_url
     from daimon.core.spaces import from_yaml_spaces
     from daimon.core.stores import audience_facts, discord_raw_facts, watches
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.spaces import put_named_spaces
     from daimon.core.stores.thread_sessions import mark_dead
     from daimon.core.turn.admission import AdmissionGrant
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_platform_principal, make_thread_session
 
     from .test_door_selection import REVISE
@@ -7049,7 +7050,7 @@ async def _receiver_creation_world(
                 }
             }
         )
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy.model_validate(
@@ -7211,7 +7212,7 @@ async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_
                 changed = from_yaml_spaces(
                     {"south": {"member_roles": [_RECEIVER_TEAM], "rooms": [_RECEIVER_ROOM]}}
                 )
-                await set_access_policy(
+                await seed_access_policy(
                     db,
                     tenant_id=tenant_id,
                     policy=TenantAccessPolicy.model_validate(

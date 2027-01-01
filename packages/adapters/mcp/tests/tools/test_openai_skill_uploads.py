@@ -20,8 +20,8 @@ from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.neutral_resources import HostAgentView, NeutralResourceHost
 from daimon.core.skills.ingest import SkillBundle
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.neutral_catalog import AgentRevision
+from daimon.testing.access_policy import seed_access_policy
 from fastmcp.exceptions import ToolError
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope
@@ -363,7 +363,7 @@ async def test_an_agent_another_channel_keeps_to_itself_is_refused_alike_from_he
         auth, origin = await _cards_off_turn(world, owned=False)
         assert not auth.is_admin
         async with db_session_factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=world.tenant_id,
                 policy=TenantAccessPolicy(

@@ -18,7 +18,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.admin_common import listed_agents
 from daimon.adapters.web.caller import WebCaller, requires
-from daimon.adapters.web.channel_agents import AgentRefJson, agent_refs
+from daimon.adapters.web.channel_agents import AgentRefJson, agent_refs, agents_by_id, sees_agents
 from daimon.adapters.web.channels import (
     ChangeResultJson,
     actor_of,
@@ -58,7 +58,7 @@ from daimon.core.channel_settings import (
 from daimon.core.connections.rule_names import as_shown, rule_names
 from daimon.core.credit_views import recent_start
 from daimon.core.defaults.loader import load_platform_skills
-from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY
+from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY, MA_METADATA_KEY_READER_OF
 from daimon.core.errors import SkillsListTruncatedError
 from daimon.core.features.registry import DEFAULT, Tier
 from daimon.core.features.service import TierSetting, read_features
@@ -121,6 +121,9 @@ class SkillJson(BaseModel):
 
 class ToolRuleJson(BaseModel):
     agent: str
+    agent_id: str | None
+    """Whose rule it is, for the people who can change it and see its agent. Two agents can
+    share a name."""
     tool: str
     tool_label: str
     """The tool as people read it, without its server."""
@@ -216,7 +219,9 @@ class ChannelSettingsJson(BaseModel):
     teams_subscription: SubscriptionJson | None
     routines: list[RoutineJson]
     agents: dict[str, AgentRefJson]
-    """The agents the tool rules and routines name, by key."""
+    """By name, as rules, routines and threads record an agent."""
+    agents_by_id: dict[str, AgentRefJson]
+    """The agents of the tool rules, by the ID each rule carries."""
     spend: SpendBreakdownJson | None
     """None for a member: spend figures are an admin's."""
 
@@ -251,7 +256,9 @@ class SkillChange(BaseModel):
 
 
 class ToolRuleChange(BaseModel):
-    agent: str
+    agent_id: str | None = None
+    agent: str | None = None
+    """Its name, from a page that was not given the ID."""
     tool: str
     rule: Literal["allow", "ask", "deny"] | None
     scope: Literal["chat", "chat_and_routines"] = "chat"
@@ -404,6 +411,29 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                 return agent
         raise HTTPException(422, _NO_AGENT)
 
+    async def rule_agent(caller: WebCaller, body: ToolRuleChange) -> BetaManagedAgentsAgent:
+        """The agent the page showed; a bare name counts only while one agent has it. A report's
+        reader also answers to its source's names, which here mean the source."""
+        if not (body.agent_id or body.agent):
+            raise HTTPException(422, _NO_AGENT)
+
+        def names(agent: BetaManagedAgentsAgent) -> tuple[str | None, ...]:
+            kept = {k: v for k, v in agent.metadata.items() if k != MA_METADATA_KEY_READER_OF}
+            return agent_pin_names(agent.name, kept)
+
+        found = [
+            agent
+            for agent in await agents(caller)
+            if (
+                agent.id == body.agent_id
+                if body.agent_id is not None
+                else body.agent in names(agent)
+            )
+        ]
+        if len(found) != 1:
+            raise HTTPException(422, _NO_AGENT)
+        return found[0]
+
     async def model_offer(tenant_id: uuid.UUID) -> ModelOffer | None:
         """The workspace's model offer, or None when choosing a provider is off here."""
         service = make_backend_service(
@@ -517,6 +547,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         person_name = {k: v.display_name or v.handle for k, v in people.items()}
         if not is_admin(caller.role):
             routines = await member_routines(caller, routines)
+        by_ids = is_admin(caller.role) and sees_agents(caller)
         refs = await agent_refs(
             runtime,
             caller,
@@ -538,6 +569,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                 rules=[
                     ToolRuleJson(
                         agent=r.agent_name,
+                        agent_id=r.agent_id if by_ids else None,
                         tool=r.tool_key,
                         server_name=split_tool(r.tool_key)[0],
                         tool_label=split_tool(r.tool_key)[1],
@@ -585,6 +617,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                 for r, rel in routines
             ],
             agents=refs,
+            agents_by_id=await agents_by_id(runtime, caller, (r.agent_id for r in rules if by_ids)),
             spend=None
             if spend is None
             else SpendBreakdownJson(
@@ -684,7 +717,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         caller: ChannelAdmin, channel_id: str, body: ToolRuleChange
     ) -> ChangeResultJson:
         platform = await platform_row(caller, channel_id)
-        agent = await agent_named(caller, body.agent)
+        agent = await rule_agent(caller, body)
         with channel_refusals():
             await set_tool_rule(
                 runtime.sessionmaker,

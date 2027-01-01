@@ -106,10 +106,10 @@ async def test_an_ordinary_member_in_an_unshared_channel_is_not_held(
 async def test_a_room_tied_agent_asks_before_publishing_even_without_a_hold(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await _seed_admittable_tenant(db_session, policy=None)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"daimon": (CHANNEL,)}),
@@ -331,12 +331,12 @@ async def test_reauthorize_keeps_the_hold_and_the_subject(
 async def test_a_protection_added_after_admission_still_refuses_a_held_turn(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await _seed_admittable_tenant(db_session, policy=None)
     deps = _deps_for(db_session_factory, tmp_path, tenant)
     admission = await _admit(db_session_factory, tmp_path, tenant, channel_shared=True)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(protected_channel_ids=(CHANNEL,))
     )
     await db_session.commit()
@@ -349,11 +349,11 @@ async def test_a_default_agent_still_runs_in_a_shared_channel_under_agent_rules(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     """The hold is separate from the agent's rules: a pin naming the channel still admits."""
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await _seed_admittable_tenant(db_session, policy=None)
     pins = TenantAccessPolicy(agent_channel_pins={"daimon": (CHANNEL, "C_OPS")})
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=pins)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=pins)
     await db_session.commit()
     admission = await _admit(
         db_session_factory, tmp_path, tenant, org=RequesterOrg.OTHER, home_id=HOME

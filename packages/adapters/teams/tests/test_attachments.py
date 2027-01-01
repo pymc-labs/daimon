@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 from functools import partial
 
@@ -11,15 +12,20 @@ from daimon.adapters.teams.attachments import (
     MAX_ATTACHMENTS,
     ChannelMedia,
     InboundFile,
+    PreparedAttachments,
     SharedFile,
     parse_attachments,
     prepare_attachments,
+    readable_until,
 )
+from daimon.core.media.files import WorkspaceFile
+from daimon.core.media.video import VideoAttachment
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGE_DIMENSION,
     UNFIT_REASON,
 )
+from daimon.testing.stopped_clock import stopped_clock
 from microsoft_teams.api import FILE_DOWNLOAD_INFO_CONTENT_TYPE, Attachment
 from PIL import Image
 
@@ -266,3 +272,35 @@ async def test_a_shared_clip_is_offered_as_video_and_a_document_is_not() -> None
         assert offered.name == "clip.mp4"
         assert await offered.read() == b"bytes"
     assert DOWNLOAD_URL in prepared.prefix, "the clip keeps its download line"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("took", [9.0, 10.0])
+async def test_the_files_of_an_offer_share_one_deadline(took: float, fails: bool) -> None:
+    """Also for a read that ends late before the loop could interrupt it, with its bytes or
+    with an error: a late one cancels the offer, which is not posted then."""
+    with stopped_clock() as clock:
+
+        async def read(seconds: float, *, broken: bool = False) -> bytes:
+            clock._now += seconds  # no step of the loop in between, so no timer fires
+            if broken:
+                raise OSError("no such file")
+            return b"words"
+
+        last = partial(read, took - 4, broken=fails)
+        found = readable_until(
+            clock.now() + 10,
+            PreparedAttachments(
+                [],
+                "",
+                files=(WorkspaceFile("last", 5, last),),
+                videos=(VideoAttachment("first", 5, partial(read, 4)),),
+            ),
+        )
+        assert await found.videos[0].read() == b"words"
+        late = took >= 10
+        if not late and not fails:
+            assert await found.files[0].read() == b"words"
+        else:
+            with pytest.raises(asyncio.CancelledError if late else OSError):
+                await found.files[0].read()

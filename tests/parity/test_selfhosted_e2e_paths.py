@@ -34,6 +34,7 @@ from daimon.adapters.scheduler.workflows import (
     run_once,
 )
 from daimon.adapters.slack import direct_messages as slack_dms
+from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.adapters.web.app import create_app
@@ -44,6 +45,7 @@ from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import McpIdentitySettings, Settings, WebSettings
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.continuity.timers import schedule_timer
 from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
 from daimon.core.continuity.watch_reports import poll_watch_reports_once
 from daimon.core.github_credentials import build_multifernet, encrypt_token
@@ -58,7 +60,7 @@ from daimon.core.stores import (
     web_people,
     web_sessions,
 )
-from daimon.core.stores.access_policy import configured_providers, set_access_policy
+from daimon.core.stores.access_policy import configured_providers
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
@@ -67,6 +69,7 @@ from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.runs import start_run
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_platform_principal, mark_principal_foreign
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.watch_fixtures import add_firing
@@ -145,8 +148,9 @@ class SelfHostedSlack(SlackDriver):
             text=text,
         )
 
-    async def direct_message(self, text: str) -> list[str]:
-        """`/dm-me` in the channel, then a private message there, answered at once."""
+    async def direct_message(self, text: str, *, timer: str | None = None) -> list[str]:
+        """`/dm-me` in the channel, then a private message there, answered at once. With `timer`
+        the agent sets one there for it, and it comes due."""
         e2e, key = self.e2e, Fernet.generate_key().decode()
         async with e2e.sessionmaker.begin() as db:
             token = encrypt_token(build_multifernet((key,)), "xoxb-e2e")
@@ -163,7 +167,7 @@ class SelfHostedSlack(SlackDriver):
                 )
         await self.set_no_request_channel(e2e.sessionmaker, e2e.tenant_id)
         runtime = self._make_runtime(e2e.sessionmaker, MARouter(), fernet_key=key)
-        member = {"id": PERSON, "team_id": WORKSPACE}
+        member = {"id": PERSON, "team_id": WORKSPACE, "deleted": False, "is_bot": False}
         dm = {"type": "message", "channel_type": "im", "channel": "D1", "user": PERSON}
         with aioresponses() as slack:
             slack.get(  # pyright: ignore[reportUnknownMemberType]
@@ -187,7 +191,30 @@ class SelfHostedSlack(SlackDriver):
             await slack_dms.handle_direct_message(
                 runtime, {**dm, "ts": f"{time.time():.6f}", "text": text}, team_id=WORKSPACE
             )
+            if timer is not None:
+                await self.timer_comes_due(runtime, timer)
             return _extract_posted_texts(slack)
+
+    async def timer_comes_due(self, runtime: SlackRuntime, note: str) -> None:
+        e2e, app = self.e2e, SlackApp(runtime=runtime)
+        async with e2e.sessionmaker() as db:
+            chat = (
+                await db.execute(text("SELECT scope_id FROM direct_message_conversations"))
+            ).scalar_one()
+        await schedule_timer(
+            e2e.sessionmaker, tenant_id=e2e.tenant_id, platform="slack", parent_channel_id="D1",
+            thread_id=chat, requester_account_id=e2e.account_id, requester_external_user_id=PERSON,
+            target_ma_agent_id=e2e.agent_id, target_name="e2e", note=note,
+            fire_at=datetime.now(UTC) + timedelta(hours=1),
+        )  # fmt: skip
+        async with e2e.sessionmaker.begin() as db:
+            await db.execute(text("UPDATE task_continuations SET available_at = now()"))
+        await poll_wakes_once(
+            e2e.sessionmaker, platform="slack", open_thread=app._open_wake_thread,  # pyright: ignore[reportPrivateUsage]
+            now=datetime.now(UTC) + timedelta(seconds=1),
+        )  # fmt: skip
+        while tasks := list(app._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+            await asyncio.gather(*tasks)
 
 
 async def test_a_slack_channel_mention_gets_a_self_hosted_reply(e2e: E2E) -> None:
@@ -210,6 +237,23 @@ async def test_a_slack_private_message_gets_a_self_hosted_reply(e2e: E2E) -> Non
 
     assert any("Hello in private" in text for text in posted), posted
     await billed_once(e2e, 100, 20)
+
+
+async def test_a_timer_runs_in_a_slack_private_chat_opened_from_a_channel(e2e: E2E) -> None:
+    """An agent on Claude is refused there (`provider_at_fire`); this one never was."""
+    e2e.pi.script(replying("Time to stretch"))
+    usage = Usage(input_tokens=100, output_tokens=20)
+    e2e.gateway.script([say("Time to stretch", usage=usage), say("Time to stretch", usage=usage)])
+
+    await SelfHostedSlack(e2e=e2e).direct_message("Say hello", timer="remind me to stretch")
+
+    asked = [str(command) for command in e2e.pi.records("command")]
+    assert sum("remind me to stretch" in each for each in asked) == 1, asked
+    async with e2e.sessionmaker() as db:
+        [[status, why]] = await db.execute(
+            text("SELECT status, skip_reason FROM task_continuations")
+        )
+    assert (status, why) == ("delivered", None)
 
 
 # Teams names its organisations and people by Entra id.
@@ -816,7 +860,7 @@ async def test_a_self_hosted_report_stays_back_only_for_who_may_read_it(
                     await db.execute(text("DELETE FROM selfhosted_setups"))
                 if "room_sealed" in changes:
                     policy = TenantAccessPolicy(sealed_channel_ids=(ROOM,))
-                    await set_access_policy(db, tenant_id=discord_e2e.tenant_id, policy=policy)
+                    await seed_access_policy(db, tenant_id=discord_e2e.tenant_id, policy=policy)
                 if "owner_is_a_guest" in changes:
                     await mark_principal_foreign(db, account_id=discord_e2e.account_id)
         return answer

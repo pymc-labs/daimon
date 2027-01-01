@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.turn.protection import (
     CategoryLookup,
     ConfirmedProtection,
@@ -12,6 +11,7 @@ from daimon.core.turn.protection import (
     matched_writers_none,
     protection_state,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -97,7 +97,7 @@ async def test_protection_state_follows_the_policy(
 ) -> None:
     tenant = await make_tenant(db_session)
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
 
     state = await protection_state(
@@ -128,7 +128,7 @@ async def test_the_category_lookup_runs_only_when_it_can_change_the_answer(
     policy: TenantAccessPolicy,
 ) -> None:
     tenant = await make_tenant(db_session)
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     calls: list[str] = []
 
@@ -182,7 +182,7 @@ async def test_a_failed_category_lookup_is_unknown(
     error: Exception,
 ) -> None:
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(protected_category_ids=("k1",))
     )
     await db_session.commit()

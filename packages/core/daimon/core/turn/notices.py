@@ -46,6 +46,10 @@ from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "FAILED_NOTICE",
+    "FORM_FAILED_NOTICE",
+    "REFUSED_NOTICE",
+    "UNSURE_NOTICE",
     "MODEL_BLOCKED_ERROR",
     "ai_failure_copy",
     "ai_service_copy",
@@ -59,6 +63,15 @@ __all__ = [
     "render_termination_notice",
     "short_ref",
 ]
+
+# What a person is told later about a message that ended without an answer, on every platform.
+FAILED_NOTICE = "I couldn't get to your message. Please send it again."
+UNSURE_NOTICE = "I may not have handled your last message. If you got no answer, send it again."
+REFUSED_NOTICE = "I couldn't take your message. Send it again to see why."
+FORM_FAILED_NOTICE = (
+    "I couldn't get to your form. Ask me for it again, or send your answers as a message."
+)
+
 
 _IN_FLIGHT_SHOWN = 5
 _SERVERS_SHOWN = 3

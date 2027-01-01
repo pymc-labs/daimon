@@ -125,7 +125,7 @@ async def test_queued_member_snapshot_cannot_restore_a_removed_role(
 
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.membership import CachedMembershipResolver
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     from .conftest import make_tenant
     from .harness import make_bot
@@ -137,7 +137,7 @@ async def test_queued_member_snapshot_cannot_restore_a_removed_role(
 
     tenant = await make_tenant(db_session, workspace_id="123456")
     await _setup_workspace_and_config(db_session, tenant.id)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_role_ids=("123",))
     )
     await db_session.commit()

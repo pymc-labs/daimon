@@ -43,7 +43,6 @@ from daimon.core.config import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import PostRole, get_post
 from daimon.core.stores.domain import Role
 from daimon.core.stores.security_audit import SecurityAuditRow, list_events
@@ -53,6 +52,7 @@ from daimon.core.stores.turn_card_intents import (
     retire_turn_card_intent,
 )
 from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
@@ -265,7 +265,7 @@ async def test_a_protected_teams_channel_refuses_tidying(
     auth, origin = await world.turn()
     activity = await world.post(auth)
     async with committing_sessionmaker.begin() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy(protected_channel_ids=(_CHANNEL,)),
@@ -667,7 +667,7 @@ async def test_a_routine_part_in_a_protected_channel_stops_the_reply_before_any_
             delivery_id=delivery,
         )
     async with committing_sessionmaker.begin() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy(protected_channel_ids=(other_channel,)),

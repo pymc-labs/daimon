@@ -55,7 +55,6 @@ from daimon.core.stores.access_policy import (
     compiled_spaces,
     load_access_policy,
     load_access_policy_and_revision,
-    set_access_policy,
 )
 from daimon.core.stores.agent_rename import rename_policy_keys
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
@@ -77,6 +76,7 @@ from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.who_answers import Answers, Person, Setup, who_answers
 from daimon.core.who_answers import Place as AnswerPlace
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.factories import (
     make_account,
@@ -161,7 +161,7 @@ async def _world(
             installation_id=4401,
         )
         if internal_roles:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant,
                 policy=TenantAccessPolicy(
@@ -520,7 +520,7 @@ async def test_apply_refuses_a_change_made_since_the_check(
     path = _file(tmp_path)
     base = _base(await _check(w, path))
     async with w.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=w.tenant, policy=TenantAccessPolicy(excluded_room_ids=(OPEN_ROOM,))
         )
     with pytest.raises(SpacesRefused, match=r"changed since you checked \(now revision 1\)"):
@@ -593,7 +593,7 @@ async def test_apply_reports_verification_failure_after_commit(
             assert stored.rev == 1, "the apply committed before the intervening change"
             match drift:
                 case "revision":
-                    await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+                    await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
                 case "policy" | "nested-type" | "space-order" | "unreadable-policy":
                     key, value = {
                         "policy": (["excluded_room_ids"], [OPEN_ROOM]),
@@ -654,7 +654,7 @@ MOVED_ON = (
 async def _answered_by_helper(sessions: async_sessionmaker[AsyncSession]) -> World:
     w = await _world(sessions)
     async with w.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=w.tenant,
             policy=TenantAccessPolicy(agent_rules={"helper": AgentRule(runs_in=(OPEN_ROOM,))}),
@@ -1881,7 +1881,7 @@ def test_export_then_apply_stores_every_stored_shape_unchanged(stored: dict[str,
 async def _saved(w: World, policy: Mapping[str, Any]) -> None:
     stored = {**policy, "space_order": list(policy["spaces"])}
     async with w.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=w.tenant, policy=TenantAccessPolicy.model_validate(stored)
         )
 

@@ -46,7 +46,6 @@ from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import purge_account, purge_principal
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import dm_access as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import (
     delete_conversations_for_account,
     dm_enabled,
@@ -56,6 +55,7 @@ from daimon.core.stores.direct_messages import (
 )
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_dm_conversation,
@@ -151,7 +151,7 @@ async def test_a_chat_closed_by_its_channel_names_the_channel(db_session_factory
         await make_dm_conversation(
             session, tenant=tenant, account_id=account.id, source_channel_id=source
         )
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
         why = await private_chat_over(
             session, tenant_id=tenant.id, account_id=account.id, platform="discord",
             scope_id="dm:1",
@@ -599,7 +599,7 @@ async def test_require_dm_delivery_rechecks_standing_in_mode_on(
     tenant, _, admission, deps = await cold(db_session_factory)
     reply = await reply_for(deps, admission, tenant)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("4001",))
         )
     deps = replace(
@@ -633,7 +633,7 @@ async def test_require_dm_delivery_with_unknown_membership_refuses_only_in_mode_
     tenant, _, admission, deps = await cold(db_session_factory)
     reply = await reply_for(deps, admission, tenant)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("4001",))
         )
     deps = replace(
@@ -834,7 +834,7 @@ async def test_a_finished_reply_is_refused_once_its_source_is_sealed(db_session_
     await replace_dm(deps, admission, tenant, reply, "new")
     await require_dm_delivery(deps, reply)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("1",))
         )
     with pytest.raises(DirectMessageAccessRevoked):

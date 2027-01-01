@@ -141,6 +141,7 @@ async def _process(
     provider: Provider,
     *,
     wait: str = "0",
+    writes: bool = False,
 ) -> AsyncIterator[TeamsHttpService]:
     """`wait` is the admin's setting for how long a personal chat waits for more messages."""
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider.files)) as http:
@@ -149,6 +150,7 @@ async def _process(
             anthropic=provider.anthropic,
             deployment_default=TURN_DEFAULT,
             http_client=http,
+            writes_messages=writes,
         )
         runtime.settings.features["dm_debounce_seconds"] = wait
         async with running_service(runtime, fake) as service:
@@ -171,7 +173,7 @@ async def _start_a_reply(
     def open_() -> None:
         steering.current.set(reply)  # as in the turn, whose context each steer runs in
         steer = provider.steer if hosted is None else hosted.io(session)._steer  # pyright: ignore[reportPrivateUsage]
-        reply.open(session, steer, end)
+        reply.open(session, steer, end, reports_inputs=service.turns.runtime.writes_messages)
 
     turn = contextvars.copy_context()
     turn.run(open_)
@@ -439,6 +441,65 @@ async def test_a_follow_up_the_harness_has_is_closed_though_its_journal_write_fa
 
     assert provider.sent == [("turn", ONE), ("into the running reply", TWO)]
     assert await _rows(db_session_factory) == {"activity-1": True, "activity-2": True}
+
+
+@pytest.mark.parametrize(
+    ("known_by", "sent", "ending"),
+    [
+        ("the answer to the post", [("into the running reply", TWO)], "taken"),
+        ("the reply's stream", [("into the running reply", TWO)], "taken"),
+        ("nothing", [("into the running reply", TWO)], "unknown"),
+        ("it never arrived", [], "unknown"),
+    ],
+)
+async def test_a_recorded_follow_up_is_never_sent_twice_whatever_was_lost(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    known_by: str,
+    sent: list[tuple[str, str]],
+    ending: str,
+) -> None:
+    """With the messages' ends recorded, over the real self-hosted transport: the cursor write
+    fails, then the process is lost. What it knows it writes down; what it does not know is
+    never asked about, as asking could deliver it, and the next process tells the person."""
+    provider = Provider()
+    hosted = Hosted(provider, answer_lost=known_by != "the answer to the post")
+    async with _process(db_session_factory, teams_api_fake, provider, writes=True) as first:
+        await _start_a_reply(first, provider, "channel", hosted=hosted)
+        attempts: list[str] = []
+
+        def tried() -> None:
+            attempts.append("tried")
+            if known_by == "it never arrived":
+                first.turns.runtime.heartbeat.lost.set()
+                raise ConnectionError("no connection")
+
+        provider.on_steer = tried
+        await _offered(first, _activity("channel", TWO, "activity-2"))
+        if known_by == "the reply's stream":
+            with pytest.raises(ConnectionError, match="database"):
+                await hosted.show("activity-2")
+        if ending == "taken":
+            assert hosted.journal.await_count == 1, "the write that failed"
+        first.turns.runtime.heartbeat.lost.set()
+        provider.answer.set()
+        await end_process(db_session_factory, first.turns.runtime.owner_key)
+        async with _process(db_session_factory, teams_api_fake, provider, writes=True) as second:
+            await settle(first.turns)
+            for _ in range(2):
+                await second.turns._run_pass()  # pyright: ignore[reportPrivateUsage]
+                await settle(second.turns)
+
+    assert attempts == ["tried"]
+    assert provider.sent == [("turn", ONE), *sent]
+    async with db_session_factory() as session:
+        found = await session.execute(
+            text("SELECT message_id, ending FROM teams_message_admissions")
+        )
+        assert {row.message_id: row.ending for row in found} == {
+            "activity-1": "card",
+            "activity-2": ending,
+        }
 
 
 async def _left_by_a_gone_process(

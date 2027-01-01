@@ -30,6 +30,8 @@ from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
 from daimon.core.continuity.continuation import (
     HANDOFF_WORK_LEFT_OUT,
+    NothingLeftToRun,
+    approved_calls_left,
     check_wake_responder,
     continuation_attended,
     handoff_work_may_cross,
@@ -288,8 +290,10 @@ async def require_dm_turn_grant(
     platform: str,
     user_id: str,
     groups: frozenset[str] | None,
+    queued: bool = False,
 ) -> None:
-    """The admitted agent must still admit this person; unknown groups fail closed.
+    """The admitted agent must still admit this person; unknown groups fail closed, and `queued`
+    work they may have kept out is refused so that it is tried again.
 
     An admin keeps their exemption from the agent's pins, except in a cold DM, as before.
     """
@@ -307,6 +311,8 @@ async def require_dm_turn_grant(
             groups=groups,
             admin_exempt=admission.grant is not None and not admission.grant.cold_dm,
         )
+    if not permitted and queued and groups is None:
+        raise AdmissionDenied(reason="membership_unavailable")
     if not permitted:
         raise DirectMessageAccessRevoked("dm_grant", message=DM_AGENT_REFUSED)
 
@@ -1061,7 +1067,7 @@ async def reply_to_dm_result(
     message_id: str,
     expected_scope_id: str,
     text: str,
-    role: Role,
+    role: Role = Role.USER,
     role_ids: tuple[str, ...] = (),
     merged_message_ids: Sequence[str] = (),
     prefix: str = "",
@@ -1077,6 +1083,7 @@ async def reply_to_dm_result(
     card_for: Callable[[DirectMessageRow], DmTurnCard] | None = None,
     platform_channel_id: str | None = None,
     groups: frozenset[str] | None = None,
+    standing: Callable[[], Awaitable[tuple[Role, frozenset[str] | None]]] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
     continues: TaskContinuationRow | None = None,
 ) -> DirectMessageReply | None:
@@ -1104,6 +1111,8 @@ async def reply_to_dm_result(
     sending the answer. A turn whose fence drops raises `DirectMessageClaimLost`.
     Off Discord, the bound agent's DM grant and locks are rechecked here with
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
+    `standing` reads the role and the groups once the turn has waited for the person's
+    other replies, in place of `role` and `groups`, which may have changed meanwhile.
 
     `continues` is the queued work this turn carries on after a request card
     or a finished job (`continuity.private_chats`), with `text` its seed and `message_id` its
@@ -1130,6 +1139,12 @@ async def reply_to_dm_result(
         answered: uuid.UUID | None = None
         bound = False
         try:
+            if continues is not None and not await approved_calls_left(
+                deps.sessionmaker, continues, now=now
+            ):
+                raise NothingLeftToRun("The approved calls ran in an earlier turn.")
+            if standing is not None:
+                role, groups = await standing()
             async with deps.sessionmaker() as session:
                 if not await dm_enabled(session, tenant_id=conversation.tenant_id):
                     raise DirectMessageAccessRevoked(
@@ -1183,6 +1198,7 @@ async def reply_to_dm_result(
                     platform=conversation.platform,
                     user_id=conversation.external_user_id,
                     groups=groups,
+                    queued=continues is not None,
                 )
             left: ThreadSessionRow | None = None
             if continues is not None:

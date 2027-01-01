@@ -42,6 +42,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores.domain import ReadStamp, Role
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -2170,7 +2171,7 @@ async def test_erasure_and_policy_changes_serialize_with_the_decision(
                 await _change_principal(db, run, erase=writer == "principal")
             elif writer == "policy":
                 assert (
-                    await access_policy.set_access_policy(
+                    await seed_access_policy(
                         db, tenant_id=pin.tenant_id, policy=TenantAccessPolicy()
                     )
                     == 1

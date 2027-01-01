@@ -19,11 +19,11 @@ const helper = {
   ],
 }
 const rule = (tool: string, rule: ToolRule["rule"], active: boolean): ToolRule =>
-  ({ agent: "helper", tool, tool_label: tool.split("/")[1]!, server_name: tool.split("/")[0]!, rule, scope: "chat", revision: 1, active })
+  ({ agent: "helper", agent_id: "ag1", tool, tool_label: tool.split("/")[1]!, server_name: tool.split("/")[0]!, rule, scope: "chat", revision: 1, active })
 const channel = { id: "c1", can_manage: true } as unknown as ChannelDetail
 
-function show(toolRules: Partial<ChannelSettings["tool_rules"]>) {
-  const s = { agents: { helper: { id: "ag1", name: "helper" } }, tool_rules: { editable: true, active: false, connection_urls: [], rules: [], ...toolRules } } as unknown as ChannelSettings
+function show(toolRules: Partial<ChannelSettings["tool_rules"]>, agents: object = { agents: { helper: { id: "ag1", name: "helper" } }, agents_by_id: { ag1: { id: "ag1", name: "helper" } } }) {
+  const s = { ...agents, tool_rules: { editable: true, active: false, connection_urls: [], rules: [], ...toolRules } } as unknown as ChannelSettings
   render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><ToolRules c={channel} s={s} /></MemoryRouter></QueryClientProvider>)
 }
 
@@ -33,6 +33,37 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = () => {}
   Element.prototype.hasPointerCapture = () => false
   vi.mocked(api.get).mockImplementation(async (url: string) => ({ "/api/me": { capabilities: [] }, "/api/agents/ag1": helper, "/api/agents": [{ id: "ag1", name: "helper", avatar: null }] })[url] as never)
+})
+
+it("writes each change to the agent it was shown for, though two have one name", async () => {
+  const older = { ...helper, id: "ag_older" }
+  vi.mocked(api.get).mockImplementation(async (url: string) => ({ "/api/me": { capabilities: [] }, "/api/agents/ag_older": older, "/api/agents": [helper, older] })[url] as never)
+  vi.mocked(api.put).mockResolvedValue({ channel, notes: [] } as never)
+  show({ active: true, rules: [rule("notes/write", "ask", true), { ...rule("notes/write", "deny", true), agent_id: "ag_older", revision: 4 }] }, {
+    agents: { helper: { id: "ag1", name: "helper" }, ag_older: { id: "ag_b", name: "named like an ID" } },
+    agents_by_id: { ag1: { id: "ag1", name: "helper" }, ag_older: { id: "ag_older", name: "helper" } },
+  })
+  expect(await screen.findAllByText("helper")).toHaveLength(2)
+  expect(screen.queryByText("named like an ID")).toBeNull()
+  await userEvent.click((await screen.findAllByRole("button", { name: "Clear" }))[1]!)
+  expect(api.put).toHaveBeenLastCalledWith("/api/channels/c1/tool-rules", { agent_id: "ag_older", tool: "notes/write", rule: null, scope: "chat", expected_revision: 4 })
+
+  await userEvent.click(await screen.findByRole("combobox", { name: "Agent" }))
+  await userEvent.click((await screen.findAllByRole("option", { name: "helper" }))[1]!)
+  await userEvent.click(screen.getByRole("combobox", { name: "Tool" }))
+  await userEvent.click(await screen.findByRole("option", { name: "Plain: read" }))
+  await userEvent.click(screen.getAllByRole("combobox", { name: "Rule" }).at(-1)!)
+  await userEvent.click(await screen.findByRole("option", { name: "Deny" }))
+  await userEvent.click(screen.getByRole("button", { name: "Add" }))
+  expect(api.put).toHaveBeenLastCalledWith("/api/channels/c1/tool-rules", { agent_id: "ag_older", tool: "plain/read", rule: "deny", scope: "chat", expected_revision: 0 })
+})
+
+it("lets an admin who is shown no agent IDs change a rule, by the agent's name", async () => {
+  vi.mocked(api.put).mockResolvedValue({ channel, notes: [] } as never)
+  show({ active: true, rules: [{ ...rule("notes/write", "ask", true), agent_id: null }] }, { agents: { helper: { id: null, name: "Private agent" } }, agents_by_id: {} })
+  expect(await screen.findByText("Private agent")).toBeInTheDocument()
+  await userEvent.click(screen.getByRole("button", { name: "Clear" }))
+  expect(api.put).toHaveBeenLastCalledWith("/api/channels/c1/tool-rules", { agent: "helper", tool: "notes/write", rule: null, scope: "chat", expected_revision: 1 })
 })
 
 describe("ToolRules with tool safety off", () => {

@@ -6,6 +6,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import aiohttp
+import structlog
 from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
@@ -15,62 +17,91 @@ from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.card_step import as_notice
-from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
-from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.discord_card import component_text
 from daimon.core.dm_access import private_chat_over
-from daimon.core.github_connect_cards import CONNECT_GITHUB_EMOJI, resolve_connect_card
-from daimon.core.github_panel import safe_github_error, sync_connect_admin
-from daimon.core.github_request_cards import dm_card_parts, dm_card_repos, dm_card_server
+from daimon.core.github_connect_cards import resolve_connect_card
+from daimon.core.github_panel import sync_connect_admin
+from daimon.core.github_request_cards import (
+    dm_card_parts,
+    dm_card_repos,
+    dm_card_server,
+    requester_card,
+)
 from daimon.core.github_request_decisions import (
-    DECLINED,
     WAITING,
     ConnectOrigin,
+    RequesterUpdate,
     added_text,
+    agent_state,
     approve_connected,
     approve_with_connect,
+    choices_now,
     decline,
+    refusal_text,
+    review,
+    write_requester_card,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.direct_messages import get_conversation
-from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
-    PERSON_WAIT_ERROR,
-    AccessRequest,
     cancel_request,
     dismiss_delivery,
     get_delivery,
     is_person_wait,
     lookup_request,
 )
-from daimon.core.stores.github_app_installations import get as get_app_installation
-from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_personal_links import mint_link
+from daimon.core.stores.github_request_choices import (
+    DECISION_LABELS,
+    AdminChoices,
+    ConnectFirst,
+)
 from daimon.core.stores.identity import (
     find_platform_principal,
     list_platform_principals_for_account,
 )
 from daimon.core.stores.tenants import get_tenant
-from sqlalchemy.ext.asyncio import AsyncSession
 
 import discord
 
+log = structlog.get_logger(__name__)
+
+
+def _requester_view(request_id: uuid.UUID, update: RequesterUpdate) -> discord.ui.LayoutView:
+    # A persistent id: the bot's listener answers it after any restart.
+    cancel: discord.ui.Button[Any] = discord.ui.Button(
+        label="Cancel request", custom_id=f"github_request:{request_id}:cancel"
+    )
+    return github_card(update.text, controls=card_rows([cancel] if update.can_cancel else []))
+
+
+def _connect_view(choices: AdminChoices) -> discord.ui.LayoutView:
+    """The question of an admin's own card, once its repo has to be connected first."""
+    own = requester_card(choices.request, choices=choices)
+    title, _, detail = own.public_text.partition("\n")
+    buttons: list[discord.ui.Button[Any]] = [
+        discord.ui.Button(
+            label=own.primary,
+            style=discord.ButtonStyle.primary,
+            custom_id=f"github_request:{choices.request.id}:connect",
+        ),
+        discord.ui.Button(
+            label="Cancel request", custom_id=f"github_request:{choices.request.id}:cancel"
+        ),
+    ]
+    return card_view(detail, title=title, controls=card_rows(buttons))
+
 
 async def update_requester_card(
-    client: discord.Client,
-    runtime: DiscordRuntime,
-    request_id: uuid.UUID,
-    *,
-    text: str,
-    can_cancel: bool,
-    link_url: str | None = None,
-    skip_account_id: uuid.UUID | None = None,
+    client: discord.Client, runtime: DiscordRuntime, request_id: uuid.UUID
 ) -> None:
-    """Keep the asker's in-thread card in step with an admin decision."""
+    """Make the asker's in-thread card say how their request stands now.
+
+    A card or thread that is gone, or that Daimon can't reach, is tried once and leaves a log
+    line. The decision stands."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
-        if request is None or request.requester_account_id == skip_account_id:
+        if request is None:
             return
         delivery = await get_delivery(
             session,
@@ -78,82 +109,26 @@ async def update_requester_card(
             request_id=request.id,
             recipient_account_id=request.requester_account_id,
         )
-    if delivery is None or delivery.message_id is None:
+    thread_id = real_thread_id(request.thread_id)
+    if delivery is None or delivery.message_id is None or thread_id is None:
         return
-    try:
-        thread = await client.fetch_channel(int(request.thread_id))
-        if not isinstance(thread, discord.Thread):
-            return
-        buttons: list[discord.ui.Item[discord.ui.LayoutView]] = []
-        if link_url:
-            buttons.append(
-                discord.ui.Button(
-                    label="Connect GitHub",
-                    emoji=CONNECT_GITHUB_EMOJI,
-                    custom_id=f"github_request:{request.id}:link",
-                )
+    message_id = delivery.message_id
+
+    async def write(update: RequesterUpdate) -> bool:
+        try:
+            thread = await client.fetch_channel(int(thread_id))
+            if not isinstance(thread, discord.Thread):
+                return False
+            await thread.get_partial_message(int(message_id)).edit(
+                **card_edit(_requester_view(request_id, update)),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
-        if can_cancel:
-            buttons.append(
-                discord.ui.Button(
-                    label="Cancel request",
-                    custom_id=f"github_request:{request.id}:cancel",
-                )
-            )
-        # Persistent ids: the bot's listener answers these after any restart.
-        controls = card_rows(buttons)
-        card = (
-            await resolve_connect_card(
-                runtime.sessionmaker,
-                runtime.settings,
-                tenant_id=request.tenant_id,
-                platform="discord",
-                workspace_id=str(thread.guild.id),
-                agent_name=request.agent_name,
-                agent_id=request.ma_agent_id,
-            )
-            if link_url
-            else None
-        )
-        view = (
-            connect_card(card, controls=controls) if card else github_card(text, controls=controls)
-        )
-        await thread.get_partial_message(int(delivery.message_id)).edit(
-            **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
-        )
-    except (discord.HTTPException, ValueError):
-        return
+        except (discord.DiscordException, aiohttp.ClientError, OSError, ValueError) as error:
+            log.info("discord.github_request.card_not_changed", error=str(error))
+            return False
+        return True
 
-
-async def connected_names(session: AsyncSession, request: AccessRequest) -> list[str]:
-    """The repos of a request that are connected to its server now."""
-    connected: dict[str, str] = {}
-    for repo in await list_authorized_repos(session, tenant_id=request.tenant_id):
-        if repo.status != "active":
-            continue
-        installation = await get_app_installation(session, installation_id=repo.installation_id)
-        if installation_covers_repo(installation, repo.repo_full_name):
-            connected[repo.repo_full_name.casefold()] = repo.repo_full_name
-    return [connected[n.casefold()] for n in request.repo_names if n.casefold() in connected]
-
-
-async def agent_refusal(runtime: DiscordRuntime, request: AccessRequest) -> str | None:
-    """Why even an admin may not give this request's agent a repo now; None when they may."""
-    live_agent = await find_agent_by_derived_uuid(
-        runtime.anthropic,
-        tenant_id=request.tenant_id,
-        agent_id=request.agent_id,
-        records=runtime.sessionmaker,
-    )
-    if live_agent is None or live_agent.id != request.ma_agent_id:
-        return "This agent is unavailable."
-    facts = TargetFacts(
-        is_daimon_managed=live_agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true",
-        is_reachable_in_tenant=False,
-    )
-    if decide_operation("github_grant", is_admin=True, target=facts) != "allow":
-        return "You cannot change this agent's GitHub repos."
-    return None
+    await write_requester_card(runtime.sessionmaker, request_id, write)
 
 
 async def _unavailable(interaction: discord.Interaction) -> None:
@@ -376,8 +351,42 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         else:
             await interaction.response.edit_message(**card_edit(view))
 
+    own_card = (
+        not shared_action
+        and principal is not None
+        and principal.account_id == request.requester_account_id
+    )
+
+    async def show_result(
+        view: discord.ui.LayoutView, *, while_open: discord.ui.LayoutView | None = None
+    ) -> None:
+        """After a decision: a private card says what was pressed, the requester's own card how
+        the request stands. `while_open` is that card while the request still waits for them.
+        Without either that card stays, and the presser gets a notice."""
+        if not own_card:
+            await edit_card(view)
+            return
+
+        async def write(update: RequesterUpdate) -> bool:
+            nonlocal deferred
+            asks = while_open if update.is_open else None
+            await edit_card(asks or _requester_view(request_id, update))
+            deferred = True
+            return True
+
+        asks_again = while_open is not None
+        written = await write_requester_card(
+            runtime.sessionmaker, request_id, write, asks=asks_again
+        )
+        if not (written or asks_again or action == "connect"):  # The link answers a Connect.
+            await reply("This request is unavailable.")
+
+    async def update_other_card() -> None:
+        if not own_card:
+            await update_requester_card(interaction.client, runtime, request_id)
+
     async def refusal(error: ValueError) -> None:
-        await reply(safe_github_error(error))
+        await reply(refusal_text(error, reviewed=shared_action))
 
     if shared_action:
         if (
@@ -405,9 +414,6 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         if not is_member_guild_admin(member, guild_owner_id=guild.owner_id):
             await reply("Only a server admin can review GitHub requests.")
             return True
-        if action in {"approve", "connect", "decline"} and is_person_wait(request):
-            await refusal(ValueError(PERSON_WAIT_ERROR))
-            return True
         async with runtime.sessionmaker.begin() as session:
             await sync_connect_admin(
                 session,
@@ -423,33 +429,29 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 external_id=str(interaction.user.id),
             )
         if action == "review":
-            if request.status not in ("open", "waiting_github"):
-                await reply("This request is unavailable.")
+            choices = await review(
+                runtime.sessionmaker,
+                runtime.anthropic,
+                request=request,
+                account_id=principal.account_id if principal else None,
+            )
+            if choices is None or choices.closed is not None:
+                await reply((choices and choices.closed) or "This request is unavailable.")
                 return True
-            async with runtime.sessionmaker() as session:
-                connected = await connected_names(session, request)
-            other_count = len(request.repo_names) - len(connected)
-            repo_lines = [f"Repo: {name}" for name in connected]
-            if other_count:
-                repo_lines.append(f"{other_count} other repo(s) not connected yet")
             # Persistent ids: the bot's listener answers these, not this view.
             decisions: list[discord.ui.Item[Any]] = [
                 discord.ui.Button[Any](
-                    label=label,
+                    label=DECISION_LABELS[decision],
                     custom_id=f"github_request:{request_id}:{decision}:{request.admin_card_message_id}",
                 )
-                for label, decision in (
-                    ("Approve", "approve"),
-                    ("Decline", "decline"),
-                    ("Connect and add", "connect"),
-                )
+                for decision in choices.offered
             ]
-            detail = card_view(
-                "\n".join(repo_lines),
+            details = card_view(
+                "\n".join(choices.lines(discord.utils.escape_markdown)),
                 title=f"{request.agent_name} needs GitHub access",
                 controls=card_rows(decisions),
             )
-            await interaction.edit_original_response(**card_edit(detail))
+            await interaction.edit_original_response(**card_edit(details))
             return True
     elif (
         principal is None
@@ -524,7 +526,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 request_id=request_id,
                 account_id=principal.account_id,
             )
-        await edit_card(
+        await show_result(
             github_card("Request cancelled." if cancelled else "This request is unavailable.")
         )
         return True
@@ -561,13 +563,6 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     if not is_admin:
         await reply("Only a server admin can approve GitHub requests.")
         return True
-    if action in {"approve", "connect", "decline"} and is_person_wait(request):
-        await refusal(ValueError(PERSON_WAIT_ERROR))
-        return True
-    unusable = await agent_refusal(runtime, request)
-    if unusable is not None:
-        await reply(unusable)
-        return True
     if action == "decline":
         try:
             declined = await decline(
@@ -576,17 +571,11 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         except ValueError as error:
             await refusal(error)
             return True
-        await edit_card(github_card("Declined." if declined else "This request is unavailable."))
+        await show_result(github_card("Declined." if declined else "This request is unavailable."))
         if declined:
-            await update_requester_card(
-                interaction.client,
-                runtime,
-                request_id,
-                text=DECLINED.text,
-                can_cancel=DECLINED.can_cancel,
-                skip_account_id=principal.account_id,
-            )
+            await update_other_card()
         return True
+    agent = await agent_state(runtime.anthropic, runtime.sessionmaker, request)
     if action == "approve":
         try:
             approved = await approve_connected(
@@ -594,24 +583,28 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 tenant_id=request.tenant_id,
                 request_id=request_id,
                 account_id=principal.account_id,
+                agent=agent,
             )
         except ValueError as error:
+            if own_card and isinstance(error, ConnectFirst):
+                # It has no review to open again, so it gets the button that works.
+                choices = await choices_now(
+                    runtime.sessionmaker,
+                    request_id=request_id,
+                    account_id=principal.account_id,
+                    agent=agent,
+                )
+                if choices is not None and choices.adds == "connect":
+                    await show_result(github_card(WAITING.text), while_open=_connect_view(choices))
             await refusal(error)
             return True
-        await edit_card(
+        await show_result(
             github_card(
                 added_text(request.agent_name) if approved else "This request is unavailable."
             )
         )
         if approved:
-            await update_requester_card(
-                interaction.client,
-                runtime,
-                request_id,
-                text=added_text(request.agent_name),
-                can_cancel=False,
-                skip_account_id=principal.account_id,
-            )
+            await update_other_card()
         return True
     try:
         url, changed = await approve_with_connect(
@@ -631,6 +624,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 followup_token=f"{interaction.application_id}:{interaction.token}",
                 followup_expires_at=datetime.now(UTC) + timedelta(minutes=15),
             ),
+            agent=agent,
         )
     except ValueError as error:
         await refusal(error)
@@ -641,7 +635,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     from daimon.adapters.discord.agent_setup.github_home import connect_button
 
     # The link the presser waits for comes after this card.
-    await as_notice(lambda: edit_card(github_card(WAITING.text)), call="discord.waiting_card")
+    await as_notice(lambda: show_result(github_card(WAITING.text)), call="discord.waiting_card")
     card = await resolve_connect_card(
         runtime.sessionmaker,
         runtime.settings,
@@ -654,12 +648,5 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     await interaction.followup.send(
         view=connect_card(card, controls=card_rows([connect_button(url)])), ephemeral=True
     )
-    await update_requester_card(
-        interaction.client,
-        runtime,
-        request_id,
-        text=WAITING.text,
-        can_cancel=WAITING.can_cancel,
-        skip_account_id=principal.account_id,
-    )
+    await update_other_card()
     return True

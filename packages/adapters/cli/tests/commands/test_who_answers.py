@@ -21,7 +21,6 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import dm_access as dm_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.discord_raw_facts import Channel, RawFacts, replace_raw_facts
@@ -34,6 +33,7 @@ from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import (
     make_dm_conversation,
@@ -243,7 +243,7 @@ async def test_preview_agrees_with_admission_turn_start_table(
             session, tenant=tenant, agent_name="agent-a", environment_name="default"
         )
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
         if user == "actual-person" or user in {"foreign-person", "foreign-guest"}:
             await upsert_member(
                 session,
@@ -439,7 +439,7 @@ async def test_role_preview_checks_the_same_agent_role_gate_as_a_person(
     sessions = schema_sessionmaker
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="1002")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

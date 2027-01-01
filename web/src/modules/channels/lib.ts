@@ -358,13 +358,14 @@ export const toolName = (r: Pick<ToolRule, "server_name" | "tool_label">) => (r.
 export const RULES = { allow: "Allow", ask: "Ask", deny: "Deny" } as const
 export const SCOPES = { chat: "Chat", chat_and_routines: "Chat and routines" } as const
 
-/** The write for a rule: `expected_revision` is the revision of the same agent and tool as read, 0 when none. */
+/** The write for a rule: `expected_revision` is the revision of the same agent and tool as read, 0 when none. Two agents can share a name, so the agent goes by its ID, and by its name where the server gives none. */
 export function toolRuleChange(
-  next: Pick<ToolRule, "agent" | "tool" | "rule"> & { scope?: ToolRule["scope"] },
+  next: Pick<ToolRule, "agent_id" | "tool" | "rule"> & Partial<Pick<ToolRule, "agent" | "scope">>,
   rules: ToolRule[],
 ): ToolRuleChange {
-  const prior = rules.find((r) => r.agent === next.agent && r.tool === next.tool)
-  return { agent: next.agent, tool: next.tool, rule: next.rule, scope: next.scope ?? prior?.scope, expected_revision: prior?.revision ?? 0 }
+  const prior = rules.find((r) => r.agent_id === next.agent_id && (r.agent_id != null || r.agent === next.agent) && r.tool === next.tool)
+  const agent = next.agent_id == null ? { agent: next.agent } : { agent_id: next.agent_id }
+  return { ...agent, tool: next.tool, rule: next.rule, scope: next.scope ?? prior?.scope, expected_revision: prior?.revision ?? 0 }
 }
 
 const DEFAULT_SOURCE = { workspace: "Workspace", deployment: "Built-in default" } as const

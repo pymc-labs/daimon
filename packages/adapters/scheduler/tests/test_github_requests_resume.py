@@ -19,7 +19,7 @@ from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.github_app_session import prepare_app_access
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.github_requester_access import PermissionCache
-from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores import github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -31,7 +31,7 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.task_continuations import get_continuation
-from daimon.core.stores.tenants import set_provision_status
+from daimon.core.stores.tenants import get_tenant, set_provision_status
 from daimon.testing.factories import (
     make_account,
     make_agent_github_grant,
@@ -337,6 +337,144 @@ async def test_a_direct_message_goes_on_only_with_the_access_it_asked_for(
     await _check_after_the_pass(committing_sessionmaker, request, admin_id, goes_on=goes_on)
 
 
+async def _confirm_connection(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, admin_id: uuid.UUID,
+    agent_id: uuid.UUID | None,
+) -> None:  # fmt: skip
+    """An admin connects repo 70 on GitHub's page, which always gives write."""
+    async with sessions.begin() as session:
+        token = await github_connect.mint_invitation(
+            session, tenant_id=tenant_id, requester_account_id=admin_id, agent_id=agent_id,
+            agent_name="Helper" if agent_id else None, agent_ma_id="agent" if agent_id else None,
+        )  # fmt: skip
+        state = uuid.uuid4().hex
+        await github_connect.create_flow(
+            session, invitation_hash=github_connect.digest(token), state=state, cookie="cookie",
+            encrypted_verifier=b"encrypted",
+        )  # fmt: skip
+    async with sessions.begin() as session:
+        assert await github_connect.confirm(
+            session, state=state, cookie="cookie", github_user_id=17,
+            repos=[
+                github_connect.RepoConfirmation(
+                    repo_id=70, owner_id=55, installation_id=7, full_name="one/repo",
+                    max_access="write",
+                )
+            ],
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+@pytest.mark.parametrize(
+    ("before", "raised", "granter", "goes_on"),
+    [
+        ({"server": "read"}, "server", "Alice", True),
+        ({"server": "read"}, "server", "erased", True),
+        ({"agent": "read"}, "agent", "Alice", True),
+        ({"server": "read"}, "agent", "Alice", True),
+        ({"agent": "read", "server": "read"}, "server", "Alice", False),
+        ({"agent": "write", "server": "read"}, "server", "Alice", False),
+    ],
+    ids=[
+        "the server's", "the server's, its granter erased", "the agent's own",
+        "a new one of its own", "one it does not use", "one it does not use, and it can write",
+    ],
+)  # fmt: skip
+async def test_a_connection_raised_to_write_lets_a_direct_message_go_on_once(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], mode: str,
+    before: dict[str, str], raised: str, granter: str, goes_on: bool,
+) -> None:  # fmt: skip
+    """Alice gave the agent the repo long ago. Bob confirms its connection with write now."""
+    async with committing_sessionmaker.begin() as session:
+        request, bob = await _dm_request(session, mode=mode)
+        tenant = await get_tenant(session, request.tenant_id)
+        assert tenant is not None
+        alice = (await make_account(session, tenant=tenant)).id
+        await set_role(session, alice, Role.ADMIN)
+        scopes = {"agent": request.agent_id, "server": None}
+        await github_app_installations.upsert(
+            session, installation_id=7, account_login="one", repo_full_names=["one/repo"]
+        )
+        for scope, limit in before.items():
+            await make_tenant_github_repo(
+                session, tenant_id=request.tenant_id, repo_id=70, full_name="one/repo",
+                installation_id=7, scope_agent_id=scopes[scope],
+            )  # fmt: skip
+            await session.execute(
+                text(
+                    "UPDATE tenant_github_repos SET max_access = :limit, "
+                    "authorized_at = authorized_at - interval '1 hour' "
+                    "WHERE scope_agent_id IS NOT DISTINCT FROM :agent"
+                ),
+                {"limit": limit, "agent": scopes[scope]},
+            )
+        await github_access.stage_grant(
+            session, tenant_id=request.tenant_id, agent_id=request.agent_id, repo_id=70,
+            baseline_access="write", ceiling_access="write", granted_by_account_id=alice,
+        )  # fmt: skip
+        await session.execute(
+            text("UPDATE agent_github_grants SET granted_at = granted_at - interval '1 hour'")
+        )
+        if granter == "erased":
+            await session.execute(text("DELETE FROM accounts WHERE id = :id"), {"id": alice})
+    grant = text("SELECT granted_at, granted_by_account_id FROM agent_github_grants")
+    async with committing_sessionmaker() as session:
+        history = (await session.execute(grant)).one()
+    assert history[1] == (None if granter == "erased" else alice)
+    await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
+    await _check_after_the_pass(committing_sessionmaker, request, bob, goes_on=False)
+
+    await _confirm_connection(committing_sessionmaker, request.tenant_id, bob, scopes[raised])
+    await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
+    await _check_after_the_pass(committing_sessionmaker, request, bob, goes_on=goes_on)
+    async with committing_sessionmaker() as session:
+        assert (await session.execute(grant)).one() == history, "the panel's date and name stay"
+    if not goes_on:
+        return
+
+    async with committing_sessionmaker.begin() as session:
+        successor = await request_access(
+            session, tenant_id=request.tenant_id,
+            requester_account_id=request.requester_account_id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="channel", thread_id="dm:limit", agent_id=request.agent_id,
+            ma_agent_id="agent", agent_name="Helper", repo_name="one/repo",
+            requested_work="Continue the next task", is_admin=False,
+        )  # fmt: skip
+    await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
+    async with committing_sessionmaker() as session:
+        saved = await get_request(session, tenant_id=request.tenant_id, request_id=successor.id)
+    assert saved is not None and saved.status == "open", "the same access wakes nothing more"
+
+
+async def test_an_erased_admin_who_confirmed_later_does_not_hide_the_one_who_granted(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Alice gives the agent the repo after the request. Bob confirms its connection, and goes."""
+    async with committing_sessionmaker.begin() as session:
+        request, bob = await _dm_request(session, mode="on")
+        tenant = await get_tenant(session, request.tenant_id)
+        assert tenant is not None
+        alice = (await make_account(session, tenant=tenant)).id
+        await set_role(session, alice, Role.ADMIN)
+        await github_app_installations.upsert(
+            session, installation_id=7, account_login="one", repo_full_names=["one/repo"]
+        )
+        await make_tenant_github_repo(
+            session, tenant_id=request.tenant_id, repo_id=70, full_name="one/repo",
+            installation_id=7,
+        )  # fmt: skip
+        await github_access.stage_grant(
+            session, tenant_id=request.tenant_id, agent_id=request.agent_id, repo_id=70,
+            baseline_access="write", ceiling_access="write", granted_by_account_id=alice,
+        )  # fmt: skip
+    await _confirm_connection(committing_sessionmaker, request.tenant_id, bob, None)
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(text("DELETE FROM accounts WHERE id = :id"), {"id": bob})
+    await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
+    await _check_after_the_pass(committing_sessionmaker, request, alice, goes_on=True)
+
+
 @pytest.mark.parametrize(
     ("mode", "ability", "repo", "newer", "goes_on"),
     [
@@ -429,12 +567,13 @@ async def test_the_pass_counts_the_repos_that_token_preparation_gives(
             )
             for ability in ("read", "write")
         ]  # fmt: skip
-    can_write = {grant.repo_id for grant in writable.values()}
-    assert {
-        grant.repo_id: "write" if grant.repo_id in can_write else "read"
-        for grant in readable.values()
-    } == counted
-    assert can_write == {repo_id for repo_id, access in counted.items() if access == "write"}
+    names = (
+        {number: f"org{number}/repo" for number in range(1, 14)}
+        if newer is None
+        else {6: "one/repo", 7: newer}
+    )
+    assert readable.keys() == {names[repo_id] for repo_id in counted}
+    assert writable.keys() == {names[i] for i, access in counted.items() if access == "write"}
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])

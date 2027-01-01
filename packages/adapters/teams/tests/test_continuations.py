@@ -19,7 +19,6 @@ from daimon.core.continuity.continuation import ContinuationRequest, ResponderCh
 from daimon.core.continuity.wakes import WakeThread, enqueue_wake, poll_wakes_once
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.platform_names import ChannelSighting
 from daimon.core.stores.task_continuations import get_continuation, record_continuation
@@ -37,6 +36,7 @@ from daimon.core.turn.notices import admission_refusal_text
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.slots import release_turn_slot
 from daimon.core.turn_origin import HandoffNotice, build_handoff_notice
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -459,7 +459,7 @@ async def test_a_continuation_in_a_protected_channel_settles_without_a_word(
     teams, account_id = await _app(db_session_factory, sender)
     policy = TenantAccessPolicy(protected_channel_ids=(CHANNEL_ID,))
     async with db_session_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     key = await _hand_off(db_session_factory, account_id, THREAD_ID, parent=CHANNEL_ID)
 
     with patched_admission():

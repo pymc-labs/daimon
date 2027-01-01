@@ -42,7 +42,6 @@ from daimon.core.posted_controls import (
 )
 from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG
 from daimon.core.security_audit import AuditDecision, capture_decision
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import get_agent_file, list_agent_files, put_agent_file
 from daimon.core.stores.credential_requests import (
     consume_credential_request,
@@ -52,6 +51,7 @@ from daimon.core.stores.credential_requests import (
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -526,7 +526,7 @@ async def test_a_pinned_agents_form_from_outside_its_channels_is_refused_at_subm
     """A pin added after the card was posted still holds when the value is submitted."""
     row = await _request(db_session_factory, account_id)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("19:other-channel",)}),
@@ -550,7 +550,7 @@ async def test_an_admin_form_for_a_private_channels_agent_needs_the_click_from_t
     sealed = "19:sealed@thread.tacv2"
     row = await _request(db_session_factory, account_id, parent=sealed)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(
@@ -582,7 +582,7 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
 ) -> None:
     row = await _request(db_session_factory, account_id, kind=kind)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("19:other-channel",)}),

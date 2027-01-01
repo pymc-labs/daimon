@@ -24,9 +24,9 @@ from daimon.adapters.mcp.tools.propagation import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_environments import save_scope_environment
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_read import get_scope
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_environment
 from fastmcp.exceptions import ToolError
@@ -325,7 +325,7 @@ async def _seal(
     sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, channel_id: str
 ) -> None:
     async with sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(sealed_channel_ids=(channel_id,)),
