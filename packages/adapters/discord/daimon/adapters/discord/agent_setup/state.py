@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.agent_detail_lists import DetailListName
 from daimon.core.agent_details import AgentDetails
@@ -73,6 +73,18 @@ class WebhookBlock:
     channel_name: str
     denied_by: Literal["@everyone", "roles", "member"]
     roles: tuple[DenyingRole, ...] = ()
+
+
+_KEPT_BY_AN_OPEN_PANEL: Final = frozenset(
+    {
+        "render_seq",
+        "details_request_seq",
+        "roster_page",
+        "routing_page",
+        "owned_agent_ids",
+        "avatar_urls",
+    }
+)
 
 
 @dataclasses.dataclass
@@ -168,6 +180,16 @@ class PanelState:
     # Channels whose overwrites deny Manage Webhooks while the server grants
     # it, for the same admin note. Empty hides the lines.
     webhook_blocks: tuple[WebhookBlock, ...] = ()
+
+    def take_roster(self, fresh: PanelState) -> None:
+        """Show the roster `fresh` just read on the panel that is open.
+
+        Everything is replaced but what the open panel itself keeps: its render order, the
+        pages it stands on and what Details already found out.
+        """
+        for field in dataclasses.fields(self):
+            if field.name not in _KEPT_BY_AN_OPEN_PANEL:
+                setattr(self, field.name, getattr(fresh, field.name))
 
     def select_agent(self, agent: RosterAgent) -> None:
         """Point Details and setup at `agent`, keeping the legacy selection in step.

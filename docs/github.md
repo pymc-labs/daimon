@@ -62,13 +62,14 @@ A Claude conversation keeps the version it started with; a self-hosted model rea
 the file again for each reply. A `CLAUDE.md` in a subfolder is not added.
 
 In Discord or Slack, `/github` shows the server connection, your personal
-GitHub link and waiting requests. Admins and agent owners can also open GitHub
-from `/agent-setup` to see an agent's repos. Admins can review requests and
-disconnect the server connection.
+GitHub link and waiting requests. Admins and agent owners who can open
+`/agent-setup` can see an agent's repos there. On Discord, outside people can
+use `/github home` even when setup is closed to them. Admins can review requests
+and disconnect the server connection.
 
 A workspace admin can pair a chat person with a GitHub account from the CLI.
-The person can have their own GitHub sign-in too; it takes precedence while active.
-Removing a personal sign-in leaves the admin pairing in place.
+The person's own GitHub sign-in takes precedence while active. Removing it
+leaves the admin pairing in place.
 
 ```bash
 daimon github people pair --tenant <workspace-uuid> --platform discord --user <platform-user-id> --username <github-username>
@@ -77,9 +78,9 @@ daimon github people list --tenant <workspace-uuid>
 daimon github people unpair --tenant <workspace-uuid> --platform discord --user <platform-user-id>
 ```
 
-The CLI user must be a workspace admin. A pairing for a chat person without a
-Daimon account takes effect when their account is created. The command records
-GitHub's numeric account ID, so a username change does not move the pairing.
+A pairing for a chat person without a Daimon account takes effect when their
+account is created. The command records GitHub's numeric account ID, so a
+username change does not move the pairing.
 
 ### Issue links and grants from the CLI
 

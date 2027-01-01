@@ -504,6 +504,7 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     state.github_link_offered = True
     view = RosterView(state, runtime=runtime, allowed_user_id=42)
     interaction = _clicker(responded=True)
+    interaction.client.runtime = runtime
     interaction.user = MagicMock(spec=discord.User)
     interaction.user.id = 42
     interaction.guild = None
@@ -524,6 +525,7 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     back_click = _clicker(responded=True)
     back_click.user.id = 42
     back_click.guild_id = GUILD_ID
+    back_click.guild, back_click.channel = None, interaction.channel
     await home._on_back(back_click)  # pyright: ignore[reportPrivateUsage]
     roster = back_click.edit_original_response.call_args.kwargs["view"]
     assert roster.state is state and roster.state.is_admin
@@ -533,7 +535,10 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     assert interaction.edit_original_response.await_count == edits_before_timeout
 
     member_state = _state(agents=(_agent("helper"),), is_admin=False)
-    promoted_page = await load_home(member_state, runtime=runtime, user_id=42, platform_admin=True)
+    interaction.user = MagicMock(spec=discord.Member)
+    interaction.user.id, interaction.user.roles = 42, []
+    interaction.user.guild_permissions = discord.Permissions(administrator=True)
+    promoted_page = await load_home(member_state, interaction, runtime=runtime)
     assert "hidden" in _text(promoted_page)
     assert len(member_state.roster_agents) == 1
 

@@ -31,7 +31,9 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_github_repo,
 )
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import role_and_invitations as _role_and_invitations
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -129,6 +131,10 @@ async def test_home_keeps_suspended_repo_count_for_managers_only(
 ) -> None:
     tenant_id, accounts, runtime = world
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=_AGENT.ma_agent_id)
+    router = MARouter()
+    router.add_agent_list(ma_agent(id="ag_helper", name="helper", tenant_id=tenant_id))
+    runtime.anthropic = build_fake_anthropic(router.dispatch)
+    runtime.deployment_default = DeploymentDefault(agent_name="helper")
     async with db_session_factory.begin() as session:
         await make_github_app_installation(
             session,
@@ -161,10 +167,12 @@ async def test_home_keeps_suspended_repo_count_for_managers_only(
         )
     for user, admin, owned in ((1, False, True), (2, True, False), (3, False, False)):
         state = _state(accounts[user])
-        state.roster_agents = (_AGENT,)
-        state.is_admin = admin
-        state.owned_agent_ids = {_AGENT.ma_agent_id} if owned else set()
-        home = await load_home(state, runtime=runtime, user_id=user, platform_admin=admin)
+        click = MagicMock(guild_id=_GUILD)
+        click.client.runtime = runtime
+        click.user = MagicMock(spec=discord.Member)
+        click.user.id, click.user.roles = user, []
+        click.user.guild_permissions = discord.Permissions(administrator=admin)
+        home = await load_home(state, click, runtime=runtime)
         rendered = "\n".join(component_text(home.to_components()))
         manages = admin or owned
         assert ("helper: 1 repo" in rendered) == manages

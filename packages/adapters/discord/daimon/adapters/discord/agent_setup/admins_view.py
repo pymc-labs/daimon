@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from daimon.adapters.discord.agent_setup.door import SetupModal
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.checks import is_platform_admin
@@ -13,7 +14,7 @@ from daimon.core.stores.daimon_admins import AdminGrant, change_grant, list_admi
 import discord
 
 
-class AdminGrantModal(discord.ui.Modal, title="Daimon admins"):
+class AdminGrantModal(SetupModal, title="Daimon admins"):
     subject: discord.ui.TextInput[AdminGrantModal] = discord.ui.TextInput(
         label="User or role ID", max_length=21
     )

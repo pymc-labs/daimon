@@ -497,7 +497,11 @@ class DetailsView(PanelViewBase):
                 )
             if len(picker.choices) > SELECT_LIMIT:
                 search_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
-                search_row.add_item(search_button(state.model_query, self._on_model_search))
+                search_row.add_item(
+                    search_button(
+                        state.model_query, self._on_model_search, check=self.interaction_check
+                    )
+                )
                 container.add_item(search_row)
             if picker.efforts:
                 effort_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()

@@ -26,6 +26,7 @@ from daimon.adapters.discord.agent_setup.state import (
     ThreadContext,
     WebhookBlock,
 )
+from daimon.adapters.discord.checks import event_roles
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import channel_backend
 from daimon.core.access_policy import TenantAccessPolicy
@@ -47,9 +48,11 @@ from daimon.core.roster import RosterAgent, load_roster
 from daimon.core.rule_views import RuleViewer, load_rule_viewer
 from daimon.core.scope import ChannelConfigRow
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.answering import resolve_asking_person
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.thread_agent_bindings import answers_here, get_binding
 from daimon.core.web_links import links_at, panel_links
+from daimon.core.who_answers import Person
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import discord
@@ -270,7 +273,7 @@ def _channel_label(state: PanelState) -> str | None:
     return f"#{state.channel_name}"
 
 
-def _panel_location(
+def panel_location(
     interaction: discord.Interaction,
 ) -> tuple[str | None, str | None, str | None]:
     """The interaction's (channel id, channel name, thread id).
@@ -289,6 +292,34 @@ def _panel_location(
     return str(channel.id), channel.name, thread_id
 
 
+async def panel_person(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    channel_id: str | None,
+    user: discord.User | discord.Member,
+    is_admin: bool,
+) -> Person | None:
+    """Who a member's panel is about, from the roles on this very click.
+
+    A member is shown the agent that answers them, which for someone from outside the
+    team is their Space's agent and not the room's. An admin sets up the room, so their
+    panel has no person and stays about the agent the room answers with.
+    """
+    if is_admin:
+        return None
+    return (
+        await resolve_asking_person(
+            session,
+            tenant_id=tenant_id,
+            platform="discord",
+            channel_id=channel_id,
+            user_id=str(user.id),
+            event_role_ids=event_roles(user),
+        )
+    ).person
+
+
 async def load_roster_state(
     runtime: DiscordRuntime,
     interaction: discord.Interaction,
@@ -299,13 +330,16 @@ async def load_roster_state(
 ) -> PanelState:
     """Everything the roster screen renders, in one session.
 
+    It is about the place, not the person: whoever gets here sets up what the room answers
+    with. The GitHub page lists the person's own agents (`github_home.load_home`).
+
     The selection starts on the thread's setup target when the panel was opened
     in a live setup conversation and that target is still on the roster, and on
     whichever agent answers here otherwise — so the primary action already
     points somewhere sensible before the reader touches anything.
     """
     assert interaction.guild_id is not None, "the setup panel is guild-only"
-    channel_id, channel_name, thread_id = _panel_location(interaction)
+    channel_id, channel_name, thread_id = panel_location(interaction)
     if channel_id is None:
         raise UserFacingError("Run `/agent-setup` in a server channel.")
 

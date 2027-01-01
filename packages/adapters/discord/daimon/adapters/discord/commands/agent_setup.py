@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import anthropic
 import structlog
+from daimon.adapters.discord.agent_setup.door import refuse_at_setup_door
 from daimon.adapters.discord.agent_setup.github_new_repo import (
     send_pending_notice as send_pending_new_repo_notice,
 )
@@ -103,6 +104,8 @@ class AgentSetupCog(commands.Cog):
                     **card_edit(notice_card(_not_ready_message(tenant_row.provision_status))),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
+                return
+            if await refuse_at_setup_door(interaction):
                 return
             state = await load_roster_state(
                 runtime, interaction, tenant_id=tenant_id, is_admin=is_admin

@@ -17,6 +17,7 @@ import uuid
 import anthropic
 import structlog
 from daimon.adapters.discord.agent_setup.details_view import DetailsView
+from daimon.adapters.discord.agent_setup.door import SetupModal
 from daimon.adapters.discord.agent_setup.hydrate import load_details_for, panel_viewer
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.agent_setup.tenant import resolve_tenant_for_panel
@@ -61,7 +62,7 @@ def _capture_new_agent_exception(
         structlog.contextvars.unbind_contextvars(*bound)
 
 
-class NewAgentModal(discord.ui.Modal, title="New agent"):
+class NewAgentModal(SetupModal, title="New agent"):
     """Three fields: name, what it should help with, model. No turn fires."""
 
     def __init__(

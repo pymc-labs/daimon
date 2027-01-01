@@ -14,6 +14,7 @@ from typing import Any, Final, cast
 
 import anthropic
 import structlog
+from daimon.adapters.discord.agent_setup.door import SetupModal
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import notice_card
@@ -190,7 +191,7 @@ class ChannelSkillsView(PanelViewBase):
         await self.swap_to(interaction, await self.rebuilt())
 
 
-class AddChannelSkillModal(discord.ui.Modal):
+class AddChannelSkillModal(SetupModal):
     """Name a skill to add to this channel."""
 
     def __init__(self, view: ChannelSkillsView) -> None:
