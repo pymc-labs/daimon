@@ -7,12 +7,14 @@ import ast
 import asyncio
 import dataclasses
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from daimon.core._models import FeatureValue, Space
+from daimon.core._models import DiscordAudienceState, FeatureValue, Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.config import McpIdentitySettings
@@ -38,6 +40,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy_and_revision,
     set_access_policy,
 )
+from daimon.core.stores.agent_rename import rename_policy_keys
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -45,10 +48,13 @@ from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspac
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import OwnCard
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.shared_helpers import settings as make_settings
 from pydantic import JsonValue
+from sqlalchemy import event, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.util import await_only
 
 from ..stores.test_discord_raw_facts import FACTS
 from ..test_door_selection import REVISE
@@ -491,6 +497,120 @@ async def test_a_spaces_file_read_before_a_share_does_not_undo_it(place: Place) 
         async with place.deps.sessions.begin() as session:
             await _apply(place, session, read_first=True)
     assert await place.entries() == {"north": ("ledger",), "south": ()}
+
+
+async def test_a_share_during_an_agent_rename_waits_and_keeps_the_rename(place: Place) -> None:
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    async with place.deps.sessions.begin() as session:
+        policy = await load_access_policy(session, tenant_id=place.tenant_id)
+        north = {**policy.spaces["north"], "agent": "helper"}
+        await set_access_policy(
+            session,
+            tenant_id=place.tenant_id,
+            policy=policy.model_copy(update={"spaces": {**policy.spaces, "north": north}}),
+        )
+
+    async with place.deps.sessions() as rename:
+        assert await rename_policy_keys(
+            rename, tenant_id=place.tenant_id, old="helper", new="assistant"
+        ) == ["spaces"]
+        pressed = asyncio.create_task(_stop_or_share(place, share=True))
+        # Asked on the rename's own session: this pool has two connections, both in use.
+        waiting = text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks"
+            " WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        async with hang_limit("the share to wait for the rename"):
+            while not await rename.scalar(waiting):
+                assert not pressed.done(), pressed.result()
+                await asyncio.sleep(0)
+        await rename.commit()
+
+    assert await pressed == Refused(
+        "The access settings changed at the same moment. Nothing changed. Try again."
+    )
+    async with place.deps.sessions() as session:
+        policy = await load_access_policy(session, tenant_id=place.tenant_id)
+    assert policy.spaces["north"]["agent"] == "assistant"
+    assert await place.entries() == {"north": (), "south": ()}
+
+
+@contextmanager
+def _policy_deleted_after_the_check(place: Place) -> Iterator[None]:
+    """The press made in this block reads the policy, and its write checks it once more. Right
+    after that check the row is deleted in the database itself, and that is committed."""
+    sessions, reads = place.deps.sessions, 0
+
+    async def delete() -> None:
+        async with sessions.begin() as direct:
+            await direct.execute(
+                text("DELETE FROM tenant_access_policies WHERE tenant_id = :t"),
+                {"t": place.tenant_id},
+            )
+
+    def read(_connection: object, _cursor: object, statement: str, *_rest: object) -> None:
+        nonlocal reads
+        if statement.startswith("SELECT") and "tenant_access_policies.xmin" in statement:
+            reads += 1
+            if reads == 2:
+                await_only(delete())
+
+    engine = sessions.kw["bind"].sync_engine
+    event.listen(engine, "after_cursor_execute", read)
+    try:
+        yield
+    finally:
+        event.remove(engine, "after_cursor_execute", read)
+    assert reads == 2, "the press read the policy, then its write checked it"
+
+
+@pytest.mark.parametrize("press", ["share", "stop", "share, and its caller goes on"])
+async def test_a_refused_share_or_stop_leaves_the_room_facts_as_they_were(
+    place: Place, press: str
+) -> None:
+    """The caller commits after a refusal. The write finds the marked team room gone with the
+    policy and makes the room facts unknown before it is refused, so that has to be undone."""
+    sessions = place.deps.sessions
+    await declared.refresh(sessions, place.deps.identity)
+    async with sessions.begin() as session:
+        policy = await load_access_policy(session, tenant_id=place.tenant_id)
+        marked = policy.model_copy(update={"team_room_ids": ("1001",)})
+        await set_access_policy(session, tenant_id=place.tenant_id, policy=marked)
+    if press == "stop":
+        assert isinstance(await _stop_or_share(place, share=True), Done)
+    conn = (await place.rows())["ledger"]
+    async with sessions.begin() as session:
+        await session.execute(
+            update(DiscordAudienceState)
+            .where(DiscordAudienceState.tenant_id == place.tenant_id)
+            .values(complete=True, generation=4, fresh_until=NOW + timedelta(minutes=3))
+        )
+
+    with _policy_deleted_after_the_check(place):
+        if press == "share, and its caller goes on":
+            async with sessions.begin() as session:
+                said = await manage.share_in(
+                    session, place.admin, conn.id, audience="space", space_id=place.north()
+                )
+                await store.note_tools(
+                    session,
+                    tenant_id=conn.tenant_id,
+                    connection_id=conn.id,
+                    listed=tool_notes(TOOLS),
+                )
+        else:
+            said = await _stop_or_share(place, share=press == "share")
+
+    assert said == Refused(
+        "The access settings changed at the same moment. Nothing changed. Try again."
+    )
+    async with sessions() as session:
+        state = await session.get_one(DiscordAudienceState, place.tenant_id)
+        noted = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    assert (state.complete, state.generation) == (True, 4)
+    assert state.fresh_until == NOW + timedelta(minutes=3)
+    went_on = ["book", "summary"] if press == "share, and its caller goes on" else []
+    assert sorted(tool.name for tool in noted) == went_on
 
 
 async def test_a_share_rewrites_only_its_own_entry(place: Place) -> None:

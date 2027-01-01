@@ -1,0 +1,1 @@
+- **An old Decline leaves a decided GitHub request unchanged.** If the request has been approved, finished, cancelled or declined, or is past its deadline, an admin pressing an earlier Decline sees "This request is unavailable."

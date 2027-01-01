@@ -7,20 +7,22 @@ publishes. The code under test reads them the way it does in production.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.spaces import put_named_spaces
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import Connection, event, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 TEAM_ROLE = "710000000000000001"
 
@@ -82,3 +84,95 @@ async def put_room_in_space(
         generation=generation,
         now=now,
     )
+
+
+async def save_space_agents(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agents: Mapping[str, str | None]
+) -> None:
+    """Save one Space per entry, answered by the agent named (None: no agent of its own)."""
+    policy = await load_access_policy(session, tenant_id=tenant_id)
+    spaces = {
+        space: {"member_roles": [TEAM_ROLE], **({"agent": agent} if agent else {})}
+        for space, agent in agents.items()
+    }
+    await set_access_policy(
+        session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy.model_validate({**policy.model_dump(), "spaces": spaces}),
+    )
+
+
+async def save_unreadable_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+    """Store access settings that no release can read."""
+    await session.execute(
+        text(
+            "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, 'null'::jsonb) "
+            "ON CONFLICT (tenant_id) DO UPDATE SET policy = EXCLUDED.policy"
+        ),
+        {"t": tenant_id},
+    )
+
+
+_STEPS = (
+    ("AS pg_advisory_xact_lock_1", "record store lock"),
+    ("pg_advisory_xact_lock(", "name lock"),
+    ("pg_try_advisory_xact_lock(", "policy fence"),
+    ("FOR NO KEY UPDATE", "tenant row lock"),
+    ("FROM tenant_access_policies", "policy read"),
+    ("FROM tenant_config", "tenant defaults read"),
+    ("FROM channel_config", "channel defaults read"),
+    ("FROM selfhosted_agents", "record read"),
+    ("UPDATE selfhosted_agents", "record archived"),
+)
+
+
+def _listened(sessions: async_sessionmaker[AsyncSession]) -> object:
+    bind = sessions.kw["bind"]
+    return bind.sync_connection if isinstance(bind, AsyncConnection) else bind.sync_engine
+
+
+@contextmanager
+def record_steps(
+    sessions: async_sessionmaker[AsyncSession], steps: list[str], *, other: str | None = None
+) -> Iterator[None]:
+    """Append to `steps` each lock `sessions` takes and each read of the access settings, the
+    defaults and Daimon's own agent records, so a test can order them against the provider
+    requests it appends itself. `other` names every other statement, else they are left out."""
+    target = _listened(sessions)
+
+    def on_statement(_conn: Connection, _cursor: object, statement: str, *_: object) -> None:
+        step = next((step for marker, step in _STEPS if marker in statement), other)
+        if step is not None:
+            steps.append(step)
+
+    event.listen(target, "before_cursor_execute", on_statement)
+    try:
+        yield
+    finally:
+        event.remove(target, "before_cursor_execute", on_statement)
+
+
+@contextmanager
+def unreadable_after(
+    sessions: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, reads: int
+) -> Iterator[None]:
+    """Make the saved access settings unreadable once they were read `reads` times, as another
+    writer would. `sessions` must share one connection (`db_session_factory`)."""
+    seen = 0
+
+    def on_statement(conn: Connection, _cursor: object, statement: str, *_: object) -> None:
+        nonlocal seen
+        if "FROM tenant_access_policies" in statement:
+            seen += 1
+            if seen == reads + 1:
+                conn.exec_driver_sql(
+                    "UPDATE tenant_access_policies SET policy = 'null'::jsonb "
+                    f"WHERE tenant_id = '{tenant_id}'"
+                )
+
+    target = _listened(sessions)
+    event.listen(target, "before_cursor_execute", on_statement)
+    try:
+        yield
+    finally:
+        event.remove(target, "before_cursor_execute", on_statement)

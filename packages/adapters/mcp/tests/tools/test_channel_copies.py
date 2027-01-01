@@ -6,6 +6,7 @@ import asyncio
 import re
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
@@ -43,6 +44,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.room_spaces import record_steps, save_space_agents, save_unreadable_policy
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
@@ -298,6 +300,137 @@ async def test_a_copy_still_answering_elsewhere_is_refused(
     with pytest.raises(ToolError, match="still a channel's default"):
         await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
     assert not world.archived(COPY)
+
+
+async def test_a_copy_a_space_names_is_refused(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world, runtime = await _own_copy(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        await save_space_agents(session, tenant_id=world.tenant_id, agents={"Acme": COPY})
+    with pytest.raises(ToolError) as refused:
+        await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+    assert str(refused.value) == (
+        "This agent can't be archived yet. It answers for the Space 'Acme'. "
+        "Change the Space's agent first. Whoever runs Daimon can do that. Nothing was changed."
+    )
+    assert not world.archived(COPY)
+    async with committing_sessionmaker() as session:
+        policy = await load_access_policy(session, tenant_id=world.tenant_id)
+    assert COPY in policy.agent_rules, "its rule stays"
+
+
+@pytest.mark.parametrize("newer", ["gone", "just made"])
+async def test_a_copy_is_decided_on_the_lookup_after_the_last_read(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], newer: str
+) -> None:
+    """A newer namesake that is gone by the lookup leaves the copy answering, so it stays;
+    one made by then answers instead, so the copy may go."""
+    world, runtime = await _own_copy(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        await save_space_agents(session, tenant_id=world.tenant_id, agents={"Acme": COPY})
+    namesake = ma_agent(
+        id="agent_newer",
+        name=COPY,
+        tenant_id=world.tenant_id,
+        created_at=datetime(2100, 1, 1, tzinfo=UTC),
+    ).model_dump(mode="json")
+    steps: list[str] = []
+    provider = _archiving(world.state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            steps.append("archive")
+            return provider(request)
+        assert request.url.path == "/v1/agents"
+        # The first list finds the copy, the second is the archive's own, the third the lookup.
+        lists = steps.count("list")
+        there = lists == 1 if newer == "gone" else lists == 2
+        world.state.agents.pop("agent_newer", None)
+        if there:
+            world.state.agents["agent_newer"] = namesake
+        steps.append("list")
+        return provider(request)
+
+    runtime = replace(runtime, client=build_fake_anthropic(respond))
+    with record_steps(committing_sessionmaker, steps):
+        archive = _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+        if newer == "gone":
+            with pytest.raises(ToolError, match="It answers for the Space 'Acme'"):
+                await archive
+        else:
+            await archive
+
+    decided = [
+        "list",
+        "record read",
+        "name lock",
+        "list",
+        "record read",
+        "policy fence",
+        "tenant row lock",
+        "policy read",
+        "tenant defaults read",
+        "channel defaults read",
+        "record read",
+        "list",
+    ]
+    assert steps[: len(decided)] == decided
+    assert steps[len(decided) :][:1] == ([] if newer == "gone" else ["archive"])
+    assert bool(world.archived(COPY)) == (newer == "just made")
+    if newer == "just made":
+        assert world.state.agents["agent_newer"]["archived_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("spaces", "lists"),
+    [({}, 2), ({"Acme": None}, 2), ({"Acme": "shared"}, 3)],
+    ids=["no Space", "a Space without an agent", "a Space with another agent"],
+)
+async def test_archiving_a_copy_asks_the_provider_only_for_the_names_spaces_hold(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    spaces: dict[str, str | None],
+    lists: int,
+) -> None:
+    world, runtime = await _own_copy(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        await save_space_agents(session, tenant_id=world.tenant_id, agents=spaces)
+    copy_id = next(id_ for id_, agent in world.state.agents.items() if agent["name"] == COPY)
+    calls: list[tuple[str, str]] = []
+    provider = _archiving(world.state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return provider(request)
+
+    runtime = replace(runtime, client=build_fake_anthropic(respond))
+    await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+
+    assert calls == [("GET", "/v1/agents")] * lists + [("POST", f"/v1/agents/{copy_id}/archive")]
+
+
+async def test_a_copy_stays_while_the_access_settings_cannot_be_read(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world, runtime = await _own_copy(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        await save_unreadable_policy(session, tenant_id=world.tenant_id)
+    calls: list[tuple[str, str]] = []
+    provider = _archiving(world.state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return provider(request)
+
+    runtime = replace(runtime, client=build_fake_anthropic(respond))
+    with pytest.raises(ToolError) as refused:
+        await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+
+    assert str(refused.value) == (
+        "The access settings here could not be read, so nothing was changed. "
+        "Ask an admin to check them."
+    )
+    assert calls == [("GET", "/v1/agents")] * 2, "both lists come before the settings are read"
 
 
 async def test_a_copy_made_the_workspace_default_is_refused(

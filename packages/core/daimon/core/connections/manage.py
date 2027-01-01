@@ -303,9 +303,10 @@ async def share_in(
 async def _space_entry(
     session: AsyncSession, conn: ConnectionRow, space_id: uuid.UUID, *, listed: bool, by: uuid.UUID
 ) -> tuple[ShareRow, bool] | Refused:
-    """`set_space_entry`, with its refusals in words. Each comes before anything is written."""
+    """`set_space_entry`, with its refusals in words. A refusal leaves nothing written."""
     try:
-        row, lost = await set_space_entry(session, conn, space_id, listed=listed, by=by)
+        async with session.begin_nested():
+            row, lost = await set_space_entry(session, conn, space_id, listed=listed, by=by)
     except (PolicyMovedOn, PolicyBusyError):
         return Refused(_BUSY)
     except AccessPolicyUnreadable as unreadable:
