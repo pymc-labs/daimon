@@ -9,7 +9,8 @@ import json
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final
+from types import MappingProxyType
+from typing import Final, Literal
 from xml.sax.saxutils import quoteattr
 
 from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
@@ -17,7 +18,15 @@ from daimon.core.untrusted import render_untrusted
 from daimon.core.workflows.expressions import render
 from daimon.core.workflows.graph import edges_of
 from daimon.core.workflows.place import StepPlace
-from daimon.core.workflows.spec import AgentNode, SchemaField, Spec, as_declared, legacy_step
+from daimon.core.workflows.signed_step import signed_tools
+from daimon.core.workflows.spec import (
+    AgentNode,
+    SchemaField,
+    Spec,
+    as_declared,
+    held_tools,
+    legacy_step,
+)
 from daimon.core.workflows.tool_declarations import PROFILE_BUILTINS
 from pydantic import JsonValue
 
@@ -110,16 +119,31 @@ def _posting(place: StepPlace | None) -> str:
     )
 
 
-def _rules(node: AgentNode, attempt_id: uuid.UUID, place: StepPlace | None) -> str:
+#: A contained step's tools of its company server, each with its kind (`company_tools`).
+type CompanyTools = Mapping[str, Literal["read", "write"]]
+
+
+def _rules(
+    node: AgentNode, attempt_id: uuid.UUID, place: StepPlace | None, company: CompanyTools
+) -> str:
     if (old := legacy_step(node)) is not None:
         return "\n".join(line.format(attempt=attempt_id) for line in old.brief)
     if (step := as_declared(node)).contained is not None:
         listed = step.tools if isinstance(step.tools, list) else []
-        own = ", ".join(key.split("/", 1)[1] for key in listed)
+        held = held_tools(step, company)
+        own = ", ".join(key.split("/", 1)[1] for key in listed if key in held)
+        if signed_tools(step):
+            # Each tool's declared arguments say what it takes, and only a change ends the step.
+            ends = ", ".join(t.split("/", 1)[1] for t in listed if company.get(t) == "write")
+            return (
+                f"Nobody is watching. You have only these tools: {own}. This step"
+                f" ends only when one of these finishes it: {ends}.\n"
+                "Do not post anything yourself."
+            )
         web = sorted(PROFILE_BUILTINS[step.contained.profile])
-        held = own + (f", plus {' and '.join(web)} if they are available" if web else "")
+        have = own + (f", plus {' and '.join(web)} if they are available" if web else "")
         rules = [
-            f"Nobody is watching. You have only these tools: {held}. This step"
+            f"Nobody is watching. You have only these tools: {have}. This step"
             f" ends only when one of these finishes it: {own}.",
             f'Pass step="{attempt_id}" and the item to {own}'
             + (f", never to {' or '.join(web)}." if web else "."),
@@ -162,12 +186,14 @@ def render_brief(
     untrusted_source: str | None,
     place: StepPlace | None = None,
     skills: Sequence[tuple[str, str]] = (),
+    company: CompanyTools = MappingProxyType({}),
 ) -> str:
     """The XML brief; inputs go inside the untrusted envelope when any came from outside.
 
     `place` is where admission let the step work and whether its agent may post there.
     `skills` are (name, text) of the skills it loads but cannot open (`brief_skills`),
-    written out after its instructions."""
+    written out after its instructions. `company` are a contained step's tools of its company
+    server (`unattended.company_tools`)."""
     data = json.dumps(inputs, ensure_ascii=False, default=str)
     attrs = " ".join(
         f"{k}={quoteattr(v)}"
@@ -181,7 +207,7 @@ def render_brief(
     parts = [f"<workflow_step {attrs}>"]
     if spec.goal:
         parts.append(f"<goal>{_text(spec.goal)}</goal>")
-    rules = _rules(node, attempt_id, place)
+    rules = _rules(node, attempt_id, place, company)
     if skills:
         rules += "\n" + _skills_rule([name for name, _ in skills])
     parts += [

@@ -263,16 +263,25 @@ def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write",
 
 def step_tools(catalog: Catalog | None, agent: str | None) -> StepTools:
     """The same of the tools kept for contained steps by the company data servers of this agent,
-    the default one for None. Of an agent from a saved version, those of the workspace's own signed
-    connections by their names: the call itself finds the connection."""
+    the default one for None, less what the agent's own rules keep from a step that nobody
+    watches. Of an agent from a saved version, those of the workspace's own signed connections by
+    the names they have there: the call itself finds the connection."""
     if catalog is None:
         return {}
-    servers = catalog.company.get(agent or catalog.default_agent or "")
+    key = agent or catalog.default_agent or ""
+    servers = catalog.company.get(key)
     if servers is None:
         policy = catalog.policy
         known = policy.company.values() if isinstance(policy, DeclaredPolicy) else ()
-        servers = {name: server.steps for server in known for name in server.names}
-    return {f"{name}/{tool}": use for name, steps in servers.items() for tool, use in steps.items()}
+        servers = {n: each.steps for each in known for n in each.called.get(key, each.names)}
+    found: StepTools = {
+        f"{name}/{tool}": use for name, steps in servers.items() for tool, use in steps.items()
+    }
+    for tool, rule in catalog.rules.get(key, {}).items():
+        # One that asks leaves a change to publishing, and a read to nobody.
+        if tool in found and (rule == "deny" or found[tool] == "read"):
+            found[tool] = "unusable"
+    return found
 
 
 def reads_company_data(node: AnyNode, catalog: Catalog | None) -> bool:

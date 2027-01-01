@@ -7,27 +7,32 @@ import uuid
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.config import DoorServer, DoorSettings, McpIdentitySettings
+from daimon.core.connections import declared
 from daimon.core.connections.declared import declared_policy, step_listing
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_selection import CallWhere, tool_fit
 from daimon.core.door_write_face import ThreadApproval, render_stored_approval
+from daimon.core.execution_grant import lane_grant
 from daimon.core.stores import connection_moves, connections
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.workflow_run_events import list_events
-from daimon.core.tool_safety import OPEN_TOOL_SAFETY, DeclaredPolicy, ToolCall
-from daimon.core.workflows import engine, runs, service
-from daimon.core.workflows.agent_step import AgentStepExecutor, step_decider
-from daimon.core.workflows.catalog import agent_tool_ids
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY, DeclaredPolicy, ToolCall, ToolSafetyPolicy
+from daimon.core.turn.unattended_capabilities import ServerTool
+from daimon.core.workflows import runs, service
+from daimon.core.workflows.agent_step import AgentStepExecutor, running_step_limits, step_decider
+from daimon.core.workflows.catalog import agent_tool_ids, company_servers
 from daimon.core.workflows.connected import turn_of_run
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.signed_step import item_id, tools_problem
-from daimon.core.workflows.spec import AgentNode, held_tools, node_hash, parse_spec
+from daimon.core.workflows.spec import AgentNode, ForEachNode, held_tools, node_hash, parse_spec
 from daimon.core.workflows.step_session_terms import for_step
-from daimon.core.workflows.taint import Catalog, StepTools, catalog_of, tainted_steps
+from daimon.core.workflows.taint import Catalog, StepTools, catalog_of, step_tools, tainted_steps
+from daimon.core.workflows.unattended import company_tools
 from daimon.core.workflows.validate import contained_step_problems, validate_spec
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import World, make_world
@@ -82,6 +87,11 @@ def _door(**door: Any) -> DoorServer:
         {"read_item": STEP_TOOLS["read_item"]
          | {"input_schema": {"type": "object", "description": "x" * 8192}}},
         {"": STEP_TOOLS["read_item"]},
+        {"*": STEP_TOOLS["record_result"]},
+        {"record/*": STEP_TOOLS["record_result"]},
+        {"record/": STEP_TOOLS["record_result"]},
+        {"record result": STEP_TOOLS["record_result"]},
+        {"x" * 65: STEP_TOOLS["read_item"]},
         {"google_mail_read": STEP_TOOLS["read_item"]},
         {"google_calendar_create": STEP_TOOLS["record_result"]},
         {"unlisted_tool": STEP_TOOLS["read_item"]},
@@ -89,7 +99,8 @@ def _door(**door: Any) -> DoorServer:
         {"Server instructions": STEP_TOOLS["record_result"]},
     ],
     ids=["an ordinary tool too", "no kind", "a person's yes", "no words", "long words",
-         "no object", "long schema", "no name", "a person's own read", "a person's own write",
+         "no object", "long schema", "no name", "every tool", "every tool of a part", "a part", "a space", "a long name",
+         "a person's own read", "a person's own write",
          "a record's own word", "Daimon's own tool", "a server's instructions"],
 )  # fmt: skip
 def test_a_step_tool_that_could_not_hold_is_refused(steps: dict[str, Any]) -> None:
@@ -121,18 +132,23 @@ def test_no_server_declares_a_name_with_another_meaning_here(name: str) -> None:
         DoorSettings.model_validate({"tools": [[name, "read"]]})
 
 
+def test_an_operator_reads_which_names_a_step_tool_may_have() -> None:
+    with pytest.raises(ValidationError, match="1 to 64 letters, digits, `_`, `.` or `-`"):
+        _door(step_tools={"x" * 65: STEP_TOOLS["read_item"]})
+
+
 def test_the_list_is_the_declarations_own_words() -> None:
     """Nothing the server says of its tools reaches the step."""
     identity = McpIdentitySettings.model_validate(
         {"servers": [_door(step_tools=STEP_TOOLS).model_dump()]}
     )
-    conn: Any = SimpleNamespace(signed_server="records")
-    assert step_listing(identity, conn, {"read_item", "get_item"}) == (
+    conn: Any = SimpleNamespace(signed_server="records", withdrawn=False)
+    assert step_listing(identity, conn, "discord:400", {"read_item", "get_item"}) == (
         {"name": "read_item", "description": "Reviewed words.", "inputSchema": {"type": "object"},
          "annotations": {"readOnlyHint": True}},
     )  # fmt: skip
     conn.signed_server = "another"
-    assert step_listing(identity, conn, {"read_item"}) == ()
+    assert step_listing(identity, conn, "discord:400", {"read_item"}) == ()
 
 
 def test_a_step_tool_changes_no_registration() -> None:
@@ -282,7 +298,7 @@ def test_no_unchanged_step_keeps_a_step_tool(node: dict[str, Any], offered: str)
 
 
 async def _named(
-    db: AsyncSession, monkeypatch: pytest.MonkeyPatch, whose: str
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch, whose: str, **more: Any
 ) -> tuple[World, Env, str]:
     """A workspace where an agent's server of that name lists the step tools, each at full access
     from before, and the name."""
@@ -290,9 +306,10 @@ async def _named(
     monkeypatch.setattr(data, "_TOOLS", [["read_item", "read"], ["record_result", "write"]])
     world, env = await data._world(db, {"kind": "agent", "agent": "reader", "instructions": "x"})  # pyright: ignore[reportPrivateUsage]
     await data._connect(env, record_result="full")  # pyright: ignore[reportPrivateUsage]
-    door = _door(**(nothing if whose == "nothing declared" else {"step_tools": STEP_TOOLS}))
-    if whose == "another workspace's name":
+    door = _door(**(nothing if whose == "nothing declared" else {"step_tools": STEP_TOOLS | more}))
+    if whose in ("another workspace's name", "moved to another workspace"):
         door = door.model_copy(update={"workspaces": ["discord:999"]})
+    if whose == "another workspace's name":
         async with world.sm.begin() as session:
             await session.execute(text(
                 "UPDATE connections SET signed_server = NULL, sign_in = 'none', kept_to_spaces ="
@@ -342,6 +359,8 @@ async def _named(
         ("the agent's own server", [], ["contained_tool"], ["read_item", "record_result"], False, []),
         ("nothing declared", ["unknown_tool"], ["contained_tool", "unknown_tool", "unknown_tool"],
          [], False, ["contained_tool"]),
+        ("moved to another workspace", ["unknown_tool"],
+         ["contained_tool", "unknown_tool", "unknown_tool"], [], False, ["contained_tool"]),
         ("withdrawn", ["unknown_tool"], ["contained_tool", "unknown_tool", "unknown_tool"],
          [], False, ["contained_tool"]),
     ],
@@ -376,10 +395,99 @@ async def test_a_company_server_is_a_signed_connection_and_no_name(
 
     identity = env.settings.mcp_identity
     conn = next((each.connection for each in servers if each.name == name), None)
-    listing = () if conn is None else step_listing(identity, conn, set(STEP_TOOLS))
+    listing = () if conn is None else step_listing(identity, conn, "discord:400", set(STEP_TOOLS))
     assert [each["name"] for each in listing] == (list(STEP_TOOLS) if kept else [])
     version = catalog_of(policy, {"reader": []})
     assert contained_step_problems(parse_spec(spec), "a", version) == saved
+
+
+@pytest.mark.parametrize("other", ["alpha", "zulu"])
+@pytest.mark.parametrize("second", ["signed", "withdrawn", "moved away", "ordinary"])
+async def test_a_name_that_two_connections_share_means_one_of_them(
+    db_session: AsyncSession, other: str, second: str
+) -> None:
+    """The reader knew one server as `records`, which is another connection's key. Its steps then
+    mean the first by that name and never the second, as the editor and a saved version read them,
+    whichever is listed first. The writer never had another name for either."""
+    start = {"kind": "agent", "agent": "reader", "instructions": "x"}
+    world, env = await data._world(db_session, start)  # pyright: ignore[reportPrivateUsage]
+    own = _door(step_tools={"read_item": STEP_TOOLS["read_item"]}).model_dump()
+    theirs = _door(step_tools={"read_other": STEP_TOOLS["read_item"]}).model_dump() | {
+        "name": other, "audience": other, "url": f"https://{other}.example/mcp",
+    }  # fmt: skip
+    await declared.refresh(world.sm, McpIdentitySettings.model_validate({"servers": [own, theirs]}))
+    if second == "moved away":
+        own["workspaces"] = ["discord:999"]
+    identity = McpIdentitySettings.model_validate({"servers": [own, theirs]})
+    settings = env.settings.model_copy(update={"mcp_identity": identity})
+    async with world.sm.begin() as session:
+        rows = await connections.list_connections(session, tenant_id=world.tenant_id)
+        conn = next(row for row in rows if row.signed_server == other)
+        await connection_moves.save(session, connection_moves.MoveRow(
+            tenant_id=world.tenant_id, agent_id="agent_reader", name="records",
+            agent_name="Reader", url=conn.url, entry=None, safety={},
+            connection_id=conn.id, own_connection_id=None, moved_at=data.NOW,
+        ))  # fmt: skip
+        mine = {"me": env.who.account_id}
+        await session.execute(text("UPDATE connections SET added_by = :me"), mine)
+        if change := {
+            "withdrawn": "withdrawn = true",
+            "ordinary": "signed_server = NULL, sign_in = 'none', kept_to_spaces = false,"
+            " answers_per_person = false, url = 'https://own.example/mcp'",
+        }.get(second):
+            await session.execute(text(f"UPDATE connections SET {change} WHERE key = 'records'"))
+        policy = await declared_policy(session, settings, world.tenant_id)
+
+    reached = await reached_by(world.sm, tenant_id=world.tenant_id, account_id=env.who.account_id)
+    company = {
+        name: {
+            called: server.steps
+            for called, server in company_servers(policy, usable_by(
+                ma_agent(id=f"agent_{name}", name=name, tenant_id=world.tenant_id), reached
+            )).items()
+        }
+        for name in ("reader", "writer")
+    }  # fmt: skip
+    now = catalog_of(policy, {}, company=company)
+    saved = catalog_of(policy, {"reader": [], "writer": []})
+    first, key = {"records/read_other": "read"}, {f"{other}/read_other": "read"}
+    both = second == "signed"
+    numbered: dict[str, str] = {"records-2/read_item": "read"} if both else {}
+    its_own: dict[str, str] = {"records/read_item": "read"} if both else {}
+    assert step_tools(now, "reader") == first | numbered
+    assert step_tools(now, "writer") == its_own | key
+    # A saved version also takes a server's key, and a name that no other connection here has.
+    assert step_tools(saved, "reader") == first | numbered | key
+    alone = first if second in ("withdrawn", "moved away") else {}
+    assert step_tools(saved, "writer") == its_own | alone | key
+
+
+async def test_what_an_operator_takes_back_is_approved_no_more(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Published with every change allowed, and then the operator pinned the read as a change."""
+    world, env, _ = await _named(db_session, monkeypatch, "the workspace's own")
+    draft = await service.get_draft(env, world.workflow_id)
+    each: dict[str, Any] = {
+        "kind": "for_each", "items": "${{ ['item_1'] }}", "do": STEP | {"writes": "allow"},
+        "next": "f",
+    }  # fmt: skip
+    spec = draft.spec | {"nodes": draft.spec["nodes"] | {"a": each}}
+    await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=spec)
+    await service.publish(env, world.workflow_id, "")
+    run = uuid.UUID((await service.start(env, world.workflow_id, {})).id)
+    await world.claim(run, "a[0]", data.NOW)
+    grant = lane_grant(run, (await world.items(run))["a[0]"].lane or "")
+    pinned = ToolSafetyPolicy(effects={READ: "write"})
+    after = env.settings.model_copy(update={"tool_safety": pinned})
+    approved: list[frozenset[str]] = []
+    for settings in (env.settings, after):
+        limits = await running_step_limits(
+            world.sm, settings, tenant_id=world.tenant_id, run_id=run, execution_id=grant
+        )
+        assert limits is not None
+        approved.append(limits.approved)
+    assert approved == [{"records/read_item", "records/record_result"}, {"records/record_result"}]
 
 
 async def test_a_test_run_of_a_signed_step_opens_no_session(
@@ -404,22 +512,49 @@ async def test_a_test_run_of_a_signed_step_opens_no_session(
     assert lane.sessions == [] and lane.messages == []
 
 
-async def test_a_tool_its_writes_refuse_is_not_offered_to_the_step(
-    db_session: AsyncSession,
+async def test_a_step_is_given_what_it_may_use_everywhere_alike(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    do = STEP | {"writes": {RECORD: "refuse"}}
-    each = {"kind": "for_each", "items": "${{ ['item_1'] }}", "do": do, "next": "f"}
-    world = await make_world(db_session, {"a": each, "f": {"kind": "finish"}}, "a")
-    offered: list[frozenset[str]] = []
+    """Of the tools it lists, its connection turn, its session's terms and tools, and its brief have
+    the read and the ending its `writes` allow, not the one they refuse."""
+    skip = {"skip": STEP_TOOLS["record_result"]}
+    world, env, _ = await _named(db_session, monkeypatch, "the workspace's own", **skip)
+    do = STEP | {
+        "tools": [READ, RECORD, "records/skip"],
+        "writes": {RECORD: "allow", "records/skip": "refuse"},
+    }
+    each: dict[str, Any] = {
+        "kind": "for_each", "items": "${{ ['item_1'] }}", "do": do, "next": "f",
+    }  # fmt: skip
+    draft = await service.get_draft(env, world.workflow_id)
+    spec = draft.spec | {"nodes": draft.spec["nodes"] | {"a": each}}
+    await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=spec)
+    await service.publish(env, world.workflow_id, "")
+    run = uuid.UUID((await service.start(env, world.workflow_id, {})).id)
+    turns: list[frozenset[str]] = []
 
-    async def act(work: runs.StepWork) -> engine.Outcome:
+    async def play(lane: Lane, work: runs.StepWork, message: str) -> None:
         async with world.sm() as session:
-            offered.append((await turn_of_run(session, work, "agent_reader")).step_tools)
-        return engine.Failed("agent", "x")
+            turns.append((await turn_of_run(session, work, "agent_reader")).step_tools)
 
-    claimed = await world.claim((await world.run()).id, "a[0]")
-    await runs.execute(world.sm, world.settings, {"agent": act}, claimed, clock=lambda: data.NOW)
-    assert offered == [{READ}]
+    lane = Lane(world, [play, play])
+    targets = AsyncMock(return_value=("agent_reader", None))  # as the scheduler gives them
+    agent = AgentStepExecutor(world.sm, env.settings, lane, targets=targets, clock=lambda: data.NOW)
+    claimed = await world.claim(run, "a[0]", data.NOW)
+    await runs.execute(world.sm, env.settings, {"agent": agent}, claimed, clock=lambda: data.NOW)
+    turn = lane.steps[0]
+    assert turns[0] == {"records/read_item", "records/record_result"}
+    assert turn.session_terms is not None
+    assert turn.session_terms.tools == {"records/read_item", "records/record_result"}
+    assert turn.tools.tool_allowlist == {
+        ServerTool("records", "read_item"), ServerTool("records", "record_result"),
+    }  # fmt: skip
+    assert lane.messages[0].startswith("<workflow_step "), "no line about connections before it"
+    assert lane.messages[0].endswith(
+        "<rules>Nobody is watching. You have only these tools: read_item, record_result. This step"
+        " ends only when one of these finishes it: record_result.\n"
+        "Do not post anything yourself.</rules>\n</workflow_step>"
+    )
 
 
 async def test_a_signed_step_uses_company_data_wherever_it_runs(
@@ -448,16 +583,66 @@ def test_a_signed_step_reads_outside_content_whatever_its_tools_are_called() -> 
     assert "a" in tainted_steps(spec, _catalog())
 
 
-def test_an_agents_rule_about_a_step_tool_is_said_once() -> None:
+_BOTH: dict[str, str] = {"records/read_item": "read", "records/record_result": "write"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "rule", "held", "contained", "said"),
+    [
+        (READ, "deny", {"records/record_result": "write"}, ["contained_tool"],
+         ["contained_tool", "data_tool"]),
+        (READ, "ask", {"records/record_result": "write"}, ["contained_tool"],
+         ["contained_tool", "data_tool"]),
+        (RECORD, "deny", {"records/read_item": "read"}, ["contained_tool"],
+         ["contained_tool", "data_tool"]),
+        (RECORD, "ask", _BOTH, [], []),
+    ],
+)  # fmt: skip
+def test_an_agents_rule_about_a_step_tool_holds_everywhere(
+    tool: str, rule: str, held: dict[str, str], contained: list[str], said: list[str]
+) -> None:
+    """What the step may use, whether it fits its profile, and what publishing says: a rule that
+    asks leaves a change to publishing, which approved it, and a read to nobody."""
     each: dict[str, Any] = {
         "kind": "for_each", "items": "${{ ['item_1'] }}", "do": STEP, "next": "f",
     }  # fmt: skip
     nodes: dict[str, Any] = {"a": each, "f": {"kind": "finish"}}
     spec = parse_spec({"schema": "daimon.workflow/v1", "name": "W", "start": "a", "nodes": nodes})
-    catalog = _catalog("records/*").model_copy(update={"rules": {"reader": {READ: "deny"}}})
+    catalog = _catalog("records/*").model_copy(update={"rules": {"reader": {tool: rule}}})
     found = validate_spec(spec, catalog)
-    assert [each.code for each in found.errors] == ["data_tool"]
+    assert sorted(each.code for each in found.errors) == said
+    a = spec.nodes["a"]
+    assert isinstance(a, ForEachNode)
+    assert company_tools(spec, a.do, catalog) == held
+    assert contained_step_problems(spec, "a", catalog) == contained
     assert "agent_rule" not in [each.code for each in found.warnings]
+
+
+@pytest.mark.parametrize(
+    ("writes", "held"),
+    [
+        ({RECORD: "allow"}, {"records/read_item": "read", "records/record_result": "write"}),
+        ({RECORD: "allow", READ: "refuse"}, {"records/record_result": "write"}),
+        ({RECORD: "allow", "*": "refuse"},
+         {"records/read_item": "read", "records/record_result": "write"}),
+        ({RECORD: "refuse", "*": "allow"}, {"records/read_item": "read"}),
+        ({RECORD: "ask"}, {"records/read_item": "read"}),
+        (None, {"records/read_item": "read"}),
+    ],
+)  # fmt: skip
+def test_a_read_runs_unless_refused_and_a_change_only_when_allowed(
+    writes: Any, held: dict[str, str]
+) -> None:
+    nodes: dict[str, Any] = {
+        "a": {"kind": "for_each", "items": "${{ ['item_1'] }}", "do": STEP | {"writes": writes},
+              "next": "f"},
+        "f": {"kind": "finish"},
+    }  # fmt: skip
+    spec = parse_spec({"schema": "daimon.workflow/v1", "name": "W", "start": "a", "nodes": nodes})
+    (a, finish) = (spec.nodes["a"], spec.nodes["f"])
+    assert isinstance(a, ForEachNode)
+    assert company_tools(spec, a.do, _catalog()) == held
+    assert company_tools(spec, a.do, None) == company_tools(spec, finish, _catalog()) == {}
 
 
 def test_an_unread_catalogue_says_so() -> None:
@@ -526,18 +711,20 @@ def test_a_closed_step_holds_one_servers_tools_or_daimons_own() -> None:
     """Terms are issued for what it holds, and for a list of both there are none."""
     ids: Any = dict.fromkeys(("run_id", "step_id", "execution_id"), uuid.uuid4())
     node = AgentNode.model_validate(STEP)
-    terms = for_step(node, **ids)
-    assert terms is not None and terms.tools == {READ, RECORD}
+    terms = for_step(node, {RECORD, "records/other"}, **ids)
+    assert terms is not None and terms.tools == {RECORD}
+    with pytest.raises(ValueError, match="tools its profile allows"):
+        for_step(node, **ids)
     for tools in (
         [READ, "daimon-mcp/lead_intake_decide"], [READ, "other/record_result"], ["x"], ["/"],
         ["records/"], ["/read_item"],
     ):  # fmt: skip
         mixed = AgentNode.model_validate(STEP | {"tools": tools, "writes": None})
-        assert held_tools(mixed) == frozenset()
+        assert held_tools(mixed, tools) == frozenset()
         with pytest.raises(ValueError, match="tools its profile allows"):
-            for_step(mixed, **ids)
+            for_step(mixed, tools, **ids)
     lookup = AgentNode.model_validate(STEP | {"contained": {"profile": "lookup"}})
-    assert held_tools(lookup) == frozenset()
+    assert held_tools(lookup, lookup.tools or ()) == frozenset()
 
 
 async def test_its_session_calls_no_tool_by_the_servers_own_name() -> None:

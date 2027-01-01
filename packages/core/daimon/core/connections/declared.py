@@ -21,7 +21,7 @@ from typing import Final, Literal
 import structlog
 from daimon.core.config import DoorServer, McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.connections.model import Level, free_key, lists_per_person
-from daimon.core.connections.moved import taken_keys
+from daimon.core.connections.moved import handles, taken_keys
 from daimon.core.connections.review import INSTRUCTIONS, Listed, level_of, strictest
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.door_selection import (
@@ -38,14 +38,16 @@ from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
+from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
-from daimon.core.stores.tenants import tenant_by_workspace
+from daimon.core.stores.tenants import get_tenant, tenant_by_workspace
 from daimon.core.tool_safety import (
     CompanyServer,
     DeclaredPolicy,
     ToolSafetyPolicy,
     operator_denied_key,
 )
+from daimon.core.workflows.spec import slug
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -72,6 +74,16 @@ def servers(identity: McpIdentitySettings) -> list[SignedIdentityServer]:
 def server_of(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdentityServer | None:
     """The declaration behind a signed connection; None where the settings have none."""
     return next((s for s in servers(identity) if s.name == conn.signed_server), None)
+
+
+def serving(
+    identity: McpIdentitySettings, conn: ConnectionRow, workspace: str
+) -> SignedIdentityServer | None:
+    """The declaration behind a signed connection while it names this `platform:id` workspace; a row
+    outlives that until the next `refresh`."""
+    server = server_of(identity, conn)
+    here = server is not None and not conn.withdrawn and workspace in (server.workspaces or ())
+    return server if here else None
 
 
 def _door_of(identity: McpIdentitySettings, conn: ConnectionRow) -> DoorServer | None:
@@ -185,12 +197,12 @@ def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: st
 
 
 def step_listing(
-    identity: McpIdentitySettings, conn: ConnectionRow, names: Collection[str]
+    identity: McpIdentitySettings, conn: ConnectionRow, workspace: str, names: Collection[str]
 ) -> tuple[Listed, ...]:
     """A contained step's tools `names` of this connection, as its declaration has them: the
     reviewed words and arguments, never the server's own listing. None for any other tool."""
-    server = _door_of(identity, conn)
-    if server is None:
+    server = serving(identity, conn, workspace)
+    if not isinstance(server, DoorServer):
         return ()
     return tuple(
         {
@@ -225,21 +237,36 @@ async def declared_policy(
     names = {door.name: {door.name} for door in doors}
     if doors:
         conns = await store.list_connections(session, tenant_id=tenant_id)
+        tenant = await get_tenant(session, tenant_id)
+        workspace = "" if tenant is None else f"{tenant.platform}:{tenant.external_id}"
         signed = {conn.id: names.get(conn.signed_server or "") for conn in conns}
         called = {conn.id: {conn.key} for conn in conns}
-        for move in await connection_moves.list_moves(session, tenant_id=tenant_id):
+        moves = await connection_moves.list_moves(session, tenant_id=tenant_id)
+        for move in moves:
             conn_id = move.connection_id
             if conn_id is None or conn_id not in called or move.undone_at is not None:
                 continue
             called[conn_id].add(move.name)
             if (known := signed[conn_id]) is not None:
                 known.add(move.name)
+        here = {c.id for c in conns if serving(settings.mcp_identity, c, workspace) is not None}
+        everyone, by_agent = _meant(conns, moves, here)
         for conn in conns:
-            own = None if conn.withdrawn else _door_of(settings.mcp_identity, conn)
-            if own is not None:
-                rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-                levels: dict[str, Level | None] = {row.name: row.level for row in rows}
-                company[own.name] = _company(policy, own, called[conn.id], levels)
+            if (own := _door_of(settings.mcp_identity, conn)) is None:
+                continue
+            if conn.id not in here:
+                # Still a company server: it offers nothing here, and takes no name from one that
+                # does.
+                company[own.name] = CompanyServer(names=frozenset(), tools=frozenset(), steps={})
+                continue
+            rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+            levels: dict[str, Level | None] = {row.name: row.level for row in rows}
+            company[own.name] = _company(policy, own, called[conn.id], levels).model_copy(
+                update={
+                    "names": _names_of(everyone, conn.id),
+                    "called": {key: _names_of(names, conn.id) for key, names in by_agent.items()},
+                }
+            )
     for server in doors:
         for (tool, kind), name in product(server.door.tools, sorted(names[server.name])):
             both, key = (server.name, name), f"{name}/{tool}"
@@ -264,6 +291,42 @@ async def declared_policy(
     return DeclaredPolicy.model_validate(
         {**policy.model_dump(), "effects": effects, "data_tools": usable, "company": company}
     )
+
+
+type _Meant = Mapping[str, uuid.UUID]
+"""The connection that each name means."""
+
+
+def _meant(
+    conns: Sequence[ConnectionRow], moves: Sequence[MoveRow], here: Collection[uuid.UUID]
+) -> tuple[_Meant, Mapping[str, _Meant]]:
+    """The connection of `here` that a name in a saved version means: for everyone, and by the key
+    of each agent that had servers of its own, as its calls read names (`moved.handles`). A key
+    wins over a name that another agent had."""
+    keys = {conn.id: conn.key for conn in conns if not conn.withdrawn}
+    everyone = {
+        move.name: conn_id
+        for move in moves
+        if move.undone_at is None
+        and (conn_id := move.connection_id) is not None
+        and conn_id in here
+    }
+    # An ordinary connection's key is its own too. Another workspace's server takes none.
+    everyone |= {c.key: c.id for c in conns if c.id in here or c.id in keys and not c.signed_server}
+    by_agent: dict[str, _Meant] = {}
+    for agent_id in dict.fromkeys(move.agent_id for move in moves):
+        theirs = [move for move in moves if move.agent_id == agent_id]
+        words = handles(theirs, keys, ())
+        agent = slug(theirs[-1].agent_name)
+        by_agent[agent] = {
+            **by_agent.get(agent, everyone),
+            **{word: conn_id for conn_id, word in words.items() if conn_id in here},
+        }
+    return everyone, by_agent
+
+
+def _names_of(meant: _Meant, conn_id: uuid.UUID) -> frozenset[str]:
+    return frozenset(name for name, each in meant.items() if each == conn_id)
 
 
 def _company(

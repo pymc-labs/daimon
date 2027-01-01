@@ -60,8 +60,9 @@ _TITLES = (
     f"{TITLE_MAX_CHARS} Latin letters, digits and plain punctuation."
 )
 _STEP_TOOLS = (
-    "Invalid step_tools. Give each tool, none of them in tools, its kind (read or write), its "
-    "description and the JSON schema of its arguments."
+    "Invalid step_tools. Give each tool, none of them in tools, a name of at most 64 letters, "
+    "digits, _, . or -, its kind (read or write), its description and the JSON schema of its "
+    "arguments."
 )
 _STDIN = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (

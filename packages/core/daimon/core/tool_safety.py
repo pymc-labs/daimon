@@ -1125,8 +1125,11 @@ class CompanyServer(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    #: What the workspace's agents call it.
+    #: What the workspace's agents call it; none where it is not served here now.
     names: frozenset[str]
+    #: The same for one agent that had servers of its own, by its key: a name of this server may
+    #: be another's there.
+    called: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
     #: Its tools for everyone, maybe none.
     tools: frozenset[str]
     #: The tools only a contained step may use, and what one may do with each.

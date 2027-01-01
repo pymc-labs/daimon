@@ -36,11 +36,14 @@ from daimon.core.connections.calls import (
     Verdict,
     call,
     list_tools,
+    readable,
+    reads_let_through,
     recent,
     record,
     step_let_through,
 )
 from daimon.core.connections.decide import Rule
+from daimon.core.connections.declared import declared_policy
 from daimon.core.connections.model import GONE, Actor, Deps, Offered, Person, Reach, Refused
 from daimon.core.connections.sign_in import (
     NO_OWN_SIGN_IN,
@@ -66,6 +69,10 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import append_event, list_events
+from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.taint import catalog_of
+from daimon.core.workflows.unattended import company_tools
 from daimon.testing.connection_server import run_asks
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
@@ -205,7 +212,7 @@ class Scene:
 
     async def build(self, *, sign_in: store.SignIn = "none") -> None:
         async with self.sessions.begin() as session:
-            tenant = await make_tenant(session)
+            tenant = await make_tenant(session, workspace_id="g-1")
             adder = await make_account(session, tenant=tenant)
             colleague = await make_account(session, tenant=tenant)
             self.conn = await store.create_connection(
@@ -656,7 +663,11 @@ class Records:
 
     async def list_tools(self) -> list[dict[str, JsonValue]]:
         self.asked.append("its tools")
-        return [{"name": "finish"}, {"name": "pay"}]
+        return [
+            {"name": "read_item", "annotations": {"readOnlyHint": True}},
+            {"name": "finish"},
+            {"name": "pay"},
+        ]
 
     async def call_tool_result(
         self, name: str, arguments: Mapping[str, JsonValue]
@@ -712,6 +723,62 @@ async def test_only_a_running_steps_own_tool_may_end_it(scene: Scene) -> None:
     ):
         assert isinstance(await use(who, tool), Refused), (who, tool)
     assert records.asked.count("finish") == 1 and "pay" not in records.asked
+
+
+@pytest.mark.parametrize("by", ["target", "name"])
+@pytest.mark.parametrize("why", ["unlisted", "refused", "pinned", "denied", "an unlisted end"])
+async def test_a_closed_step_has_no_tool_but_those_it_holds(
+    scene: Scene, why: str, by: str
+) -> None:
+    """Its server lists and declares them all. Whyever the step does not hold one, no call runs it,
+    nothing says that it would run, and the server is not asked for its list, nor is that kept."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact = await records.reach()
+    read, end = "docs/read_item", "docs/finish"
+    tool = "finish" if why == "an unlisted end" else "read_item"
+    step: dict[str, object] = {
+        "kind": "agent", "agent": "reader", "instructions": "x",
+        "contained": {"profile": "closed"}, "tools": [read, end], "writes": {end: "allow"},
+    }  # fmt: skip
+    step |= {
+        "unlisted": {"tools": [end]},
+        "refused": {"writes": {end: "allow", read: "refuse"}},
+        "pinned": {"writes": "allow"},
+        "an unlisted end": {"tools": [read], "writes": "allow"},
+    }.get(why, {})
+    spec = parse_spec(
+        {"schema": "daimon.workflow/v1", "name": "W", "start": "a", "nodes": {"a": step}}
+    )
+    settings = records.deps.settings
+    if why == "pinned":
+        pinned = ToolSafetyPolicy(effects={read: "write"})
+        settings = settings.model_copy(update={"tool_safety": pinned})
+    async with scene.sessions() as session:
+        policy = await declared_policy(session, settings, scene.conn.tenant_id)
+    catalog = catalog_of(policy, {"reader": []}).model_copy(
+        update={"rules": {"reader": {read: "deny"}} if why == "denied" else {}}
+    )
+    held = company_tools(spec, spec.nodes["a"], catalog)
+    assert held == ({read: "read"} if why == "an unlisted end" else {end: "write"})
+
+    where = exact if by == "target" else "docs"
+    for rule in ("allow", "alone"):
+        caller = records.closed(*held, rule=rule)
+        for via in ("use_tool", "make_change"):
+            refused = await call(records.deps, caller, where, tool, {}, via=via)
+            assert refused == Refused("Docs has no tool with that name.")
+        for ask in (True, False):
+            let = await reads_let_through(records.deps, caller, exact, [tool], ask=ask)
+            assert let == frozenset()
+        assert isinstance(await readable(records.deps, caller, "docs", tool), Refused)
+    assert records.asked == []
+    async with scene.sessions() as session:
+        kept = await store.list_tools(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id
+        )
+    assert "read_item" not in [row.name for row in kept]
 
 
 @pytest.mark.parametrize(

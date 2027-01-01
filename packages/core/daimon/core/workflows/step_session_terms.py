@@ -7,6 +7,7 @@ value before it can create a mail-deciding conversation.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from typing import Final
 from weakref import WeakSet
 
@@ -77,14 +78,20 @@ _ISSUED: Final[WeakSet[StepSessionTerms]] = WeakSet()
 
 
 def for_step(
-    node: object, *, run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
+    node: object,
+    company: Collection[str] = (),
+    *,
+    run_id: uuid.UUID,
+    step_id: uuid.UUID,
+    execution_id: uuid.UUID,
 ) -> StepSessionTerms | None:
     """Terms for a `closed` step alone: every other step, a `lookup` one included, keeps each
     path's current session assembly unchanged. Raises for a `closed` step whose tools do not
-    fit the profile: None would give it an ordinary session."""
+    fit the profile: None would give it an ordinary session. `company` are the tools it may use
+    of its company server (`unattended.company_tools`)."""
     if not isinstance(node, AgentNode) or not is_content_free(node):
         return None
-    if not (tools := held_tools(node)):
+    if not (tools := held_tools(node, company)):
         raise ValueError(TOOLS_REFUSED)
     terms = StepSessionTerms._issue(tools, run_id, step_id, execution_id)  # pyright: ignore[reportPrivateUsage]
     _ISSUED.add(terms)

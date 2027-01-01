@@ -38,7 +38,7 @@ from daimon.core.config import (
     SignedIdentityServer,
 )
 from daimon.core.connections.agent_use import AgentTurn
-from daimon.core.connections.declared import agrees, server_of
+from daimon.core.connections.declared import agrees, server_of, serving
 from daimon.core.connections.model import KEYS_OFF, Person, Refused
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
@@ -402,9 +402,8 @@ def _operator_server(
     """The declaration a signed connection is dialled by, where it names the person's workspace
     now, whether or not the row was withdrawn yet. Where this process's settings and the
     row differ (a deploy is on), nothing is sent: the row says the rules others apply."""
-    server = server_of(identity, conn)
-    workspace = f"{person.platform}:{person.workspace_id}"
-    if server is None or conn.withdrawn or workspace not in (server.workspaces or ()):
+    server = serving(identity, conn, f"{person.platform}:{person.workspace_id}")
+    if server is None:
         return Refused(NO_DIRECT_CALLS)
     if not agrees(server, conn):
         return Refused(f"{conn.name} is being set up. Try again in a moment.", again=True)

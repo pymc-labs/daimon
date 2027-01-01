@@ -11,10 +11,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Collection
 from datetime import date, timedelta
 from typing import Annotated, Final, Literal
 
-from daimon.core.workflows.tool_declarations import LEGACY_STEPS, LegacyStep, Profile, tools_fit
+from daimon.core.workflows.tool_declarations import (
+    LEGACY_STEPS,
+    LegacyStep,
+    Profile,
+    own_tool,
+    tools_fit,
+)
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -258,16 +265,19 @@ def is_two_legacy_steps(node: AgentNode) -> bool:
     return node.contained is None and sum(old.marker in listed for old in LEGACY_STEPS) > 1
 
 
-def held_tools(node: AgentNode) -> frozenset[str]:
-    """The tools a contained step holds: all it lists when the list fits its profile, else
-    none, never the part that fits. Whatever allows, lists or issues a contained step's tools
-    reads them here, as not every reader of a running step comes after the executor's own
-    refusal. Empty for a step that is not contained."""
+def held_tools(node: AgentNode, company: Collection[str] = ()) -> frozenset[str]:
+    """The tools a contained step holds: all of Daimon's own that it lists when the list fits its
+    profile, else none, never the part that fits. Of a company server's tools it holds those in
+    `company`, which `unattended.company_tools` gives: its list alone does not say. Whatever
+    allows, lists or issues a contained step's tools reads them here, as not every reader of a
+    running step comes after the executor's own refusal. Empty for a step that is not
+    contained."""
     step = as_declared(node)
     if step.contained is None or not isinstance(step.tools, list):
         return frozenset()
     fits = tools_fit(step.contained.profile, step.tools)
-    return frozenset(step.tools) if fits else frozenset()
+    held = {tool for tool in step.tools if own_tool(tool) or tool in company}
+    return frozenset(held) if fits else frozenset()
 
 
 def is_content_free(node: object) -> bool:

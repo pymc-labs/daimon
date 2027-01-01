@@ -3049,6 +3049,11 @@ def card_refusal(error: ValidationError) -> str | None:
     return f"{subject} refused{place}: {issue['msg'].removeprefix('Value error, ')}."
 
 
+#: No `*` or `/`, as a workflow reads `server/*` as every tool, and no space, as Daimon keeps a
+#: server's own instructions as the tool "Server instructions".
+_STEP_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
 class StepTool(BaseModel):
     """A tool only a workflow's contained step may use. A `write` ends the step: one that ended
     nothing could happen again in the next attempt, unseen. A `read` ends nothing."""
@@ -3125,17 +3130,19 @@ class DoorSettings(BaseModel):
     def _apart_from_tools(
         cls, steps: dict[str, StepTool], info: ValidationInfo
     ) -> dict[str, StepTool]:
-        # They read these settings.
-        from daimon.core.connections.review import INSTRUCTIONS
-        from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+        from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS  # it reads these settings
 
         kinds: tuple[tuple[str, ToolKind], ...] = tuple((n, s.kind) for n, s in steps.items())
         try:
             names = validate_tools(kinds).keys()
         except ValueError:
             raise ValueError("invalid door step_tools") from None
-        # A person's own data is never a step's, and Daimon keeps a server's instructions by name.
-        taken = {UNLISTED_TOOL, PROXY_TOOL_NAME, INSTRUCTIONS, *PERSONAL_GOOGLE_TOOLS}
+        if not all(_STEP_TOOL_NAME.fullmatch(name) for name in names):
+            raise ValueError(
+                "invalid door step_tools: a name has 1 to 64 letters, digits, `_`, `.` or `-`"
+            )
+        # A person's own data is never a step's.
+        taken = {UNLISTED_TOOL, PROXY_TOOL_NAME, *PERSONAL_GOOGLE_TOOLS}
         if names & (taken | dict(info.data.get("tools", ())).keys()):
             raise ValueError("invalid door step_tools")
         return steps

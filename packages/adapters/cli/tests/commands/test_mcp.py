@@ -1049,7 +1049,10 @@ def test_reviewed_cards_survive_entry_and_comparison(
     reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
     bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
     assert bad.exit_code == 2
-    assert bad.stderr.startswith("Invalid step_tools. Give each tool, none of them in tools,")
+    assert bad.stderr.startswith(
+        "Invalid step_tools. Give each tool, none of them in tools, a name of at most 64 letters, "
+        "digits, _, . or -, its kind"
+    )
     del reviewed["step_tools"]
     reviewed["titles"] = {"change_record": "Change\na record"}
     reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
