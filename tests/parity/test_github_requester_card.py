@@ -46,6 +46,7 @@ from .test_github_review_offer import _buttons as buttons_of
 from .test_github_review_offer import _cancel as cancel_button
 from .test_github_review_offer import _saved as saved_request
 from .test_github_review_offer import _second_admin as second_admin
+from .test_github_review_offer import _slack_screen as slack_screen
 
 discord_only = pytest.mark.parametrize("world", ["discord"], indirect=True)
 WAITING = "Waiting for GitHub confirmation."
@@ -445,6 +446,16 @@ class _Meanwhile:
             yield session
 
 
+class _AfterCommit(_Meanwhile):
+    """`happens` comes right after the first transaction is saved."""
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[AsyncSession]:
+        async with self.real.begin() as session:
+            yield session
+        await self.change()
+
+
 def _edits(w: World) -> list[Screen]:
     """What the pressed card of a Discord thread was changed into."""
     calls = [
@@ -485,6 +496,22 @@ async def test_an_own_press_without_an_outcome_gets_one_answer_and_the_card_stay
     answers = [world.pressed.response.send_message, world.pressed.followup.send]
     assert sum(answer.await_count for answer in answers) == 1
     assert _edits(world) == [], "the card keeps its words and buttons"
+
+
+@pytest.mark.parametrize("world", ["slack"], indirect=True)
+@pytest.mark.parametrize("decision", ["cancel", "approve", "decline", "connect"])
+async def test_an_own_press_on_slack_whose_request_is_erased_once_it_is_saved_gets_one_answer(
+    world: World, decision: str
+) -> None:
+    repo = "acme/new" if decision == "connect" else "acme/site"
+    request, button = await _own_request(world, decision, repo)
+    real = world.sessions
+    sessions: Any = _AfterCommit(real, "DELETE FROM github_access_requests")
+    world.sessions = sessions
+    said = await press(world, request, button, own=True)
+    world.sessions = real
+    assert sessions.happens == "" and said == Screen(["This request is unavailable."])
+    assert len(world.sent) == 1
 
 
 @discord_only
@@ -573,9 +600,47 @@ async def test_an_own_press_on_slack_holds_no_connection_and_waits_for_no_other_
     assert held == [0, 0], "the card, and the link after it"
 
 
+@pytest.mark.parametrize("world", ["slack"], indirect=True)
+async def test_a_request_cancelled_before_the_link_is_sent_gets_no_link(world: World) -> None:
+    request, connect = await _own_request(world, "connect", "acme/new")
+    posts: list[str] = []
+
+    async def cancelled(card: str) -> None:
+        posts.append(card)
+        async with world.sessions.begin() as session:
+            await session.execute(text("UPDATE github_access_requests SET status = 'cancelled'"))
+
+    world.while_written = cancelled
+    await press(world, request, connect, own=True)
+    assert [_slack_words(card) for card in world.sent] == [[WAITING], [CANCELLED]]
+    assert len(posts) == 2 and "/oauth/github/connect/" not in "".join(posts)
+
+
+@pytest.mark.parametrize("world", ["slack"], indirect=True)
+async def test_a_cancel_while_the_new_card_is_posted_has_the_last_word(world: World) -> None:
+    """Ada's Add repo needs a connection first. She cancels before the card with that button shows."""
+    request, add = await _own_request(world, "approve", "acme/new")
+
+    async def cancelled(card: str) -> None:
+        if "Connect and add" in card:
+            async with world.sessions.begin() as session:
+                await session.execute(
+                    text("UPDATE github_access_requests SET status = 'cancelled'")
+                )
+
+    world.while_written = cancelled
+    await press(world, request, add, own=True)
+    shown = [post.get("blocks") or post["attachments"][0]["blocks"] for post in world.sent]
+    assert [slack_screen(blocks).lines[0] for blocks in shown] == [
+        "Connect the repo first.",
+        "Let Researcher use a repo that isn't connected yet?",
+        CANCELLED,
+    ]
+
+
 async def _own_request(w: World, decision: str, repo: str) -> tuple[AccessRequest, Button]:
     request = await w.ask(room=True, by=ADMIN, repo=repo)
     if w.platform == "discord":
         return request, Button(decision, f"github_request:{request.id}:{decision}")
-    w.bad = {"ok": True, "message_ts": "9.1"}
+    w.bad = {"ok": True, "message_ts": "9.1", "view": {"id": "V1"}}
     return request, Button(decision, "github_request__decision", f"{request.id}:{decision}")

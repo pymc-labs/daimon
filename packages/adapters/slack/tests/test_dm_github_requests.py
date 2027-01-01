@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -78,6 +79,7 @@ from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import HttpUrl, SecretStr
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .conftest import shown_text
 from .credential_helpers import _EPHEMERAL_URL
@@ -711,6 +713,30 @@ async def test_an_expired_request_and_a_connected_repo_are_told_in_the_direct_me
     assert any(f"Connected {SITE}. Ready." in said for said in reached(scene, "D_MEMBER"))
 
 
+async def test_an_admins_own_card_offers_to_connect_a_repo_that_lost_its_connection(
+    scene: Scene,
+) -> None:
+    chat = await _Private.of(scene)
+    _can_connect(chat)
+    request = await ask(chat, "admin")
+    async with scene.runtime.sessionmaker.begin() as session:
+        await session.execute(text("UPDATE github_app_installations SET suspended_at = now()"))
+    scene.slack.answer("auth.test", {"ok": True, "team": "Acme", "user_id": "UBOT"})
+    action = {"action_id": "github_request__decision", "value": f"{request.id}:approve"}
+    await handle_action(scene.runtime, scene.click(ADMIN, action, channel="D_ADMIN"))
+    [card] = private_posts(scene)
+    assert shown_text(card).strip() == (
+        f"Let helper use {SITE}?\nServer: Acme\n\nConnect the repo first. GitHub will ask someone "
+        "who manages it to confirm.\nThe agent can read and change the repo."
+    )
+    [row] = [block for block in card["blocks"] if block["type"] == "actions"]
+    assert [(each["text"]["text"], each["value"]) for each in row["elements"]] == [
+        ("Connect and add", f"{request.id}:connect"),
+        ("Cancel request", f"{request.id}:cancel"),
+    ]
+    assert await grants(chat) == 0
+
+
 def _can_connect(chat: _Private) -> None:
     """A GitHub app and a page for its links."""
     scene = chat.scene
@@ -796,6 +822,49 @@ async def test_a_card_that_is_written_twice_asks_for_the_workspaces_name_once(sc
     assert [shown_text(post).strip() for post in private_posts(scene)[:2]] == [
         f"Waiting for GitHub confirmation.\n{facts}",
         f"Request cancelled.\n{facts}",
+    ]
+    assert _name_lookups(scene) == looked + 1
+
+
+class _ReopensOnceApproved:
+    """Database sessions in which GitHub confirms another repo right after the approval is saved."""
+
+    def __init__(self, real: Any) -> None:
+        self.real = real
+
+    def __call__(self) -> Any:
+        return self.real()
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[AsyncSession]:
+        async with self.real.begin() as session:
+            yield session
+        async with self.real.begin() as session:
+            await session.execute(
+                text(
+                    "UPDATE github_access_requests SET status = 'open', "
+                    "approved_by_account_id = NULL WHERE status = 'waiting_github'"
+                )
+            )
+
+
+async def test_a_link_without_a_waiting_card_before_it_names_the_workspace(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+    _can_connect(chat)
+    request = await ask(chat, "admin")
+    scene.slack.answer("auth.test", {"ok": True, "team": "Acme", "user_id": "UBOT"})
+    looked = _name_lookups(scene)
+    sessions: Any = _ReopensOnceApproved(scene.runtime.sessionmaker)
+    action = {"action_id": "github_request__decision", "value": f"{request.id}:connect"}
+    await handle_action(
+        replace(scene.runtime, sessionmaker=sessions),
+        scene.click(ADMIN, action, channel="D_ADMIN"),
+    )
+    [link] = private_posts(scene)
+    [attachment] = link["attachments"]
+    assert [b["text"]["text"] for b in attachment["blocks"] if b["type"] == "section"] == [
+        f"Nothing is connected yet.\nServer: Acme\nRepo: {SITE}\n\n"
+        "Tap the button and tick the repos to connect."
     ]
     assert _name_lookups(scene) == looked + 1
 

@@ -6,14 +6,20 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from functools import partial
+from typing import Any, Final, cast
 
 import structlog
 from daimon.adapters.slack.admin import resolve_is_platform_admin
 from daimon.adapters.slack.agent_setup.github_card_ui import github_card_blocks
 from daimon.adapters.slack.agent_setup.github_link import send_link
 from daimon.adapters.slack.blockkit import notice_fields
-from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS
+from daimon.adapters.slack.click_replies import (
+    CLICK_REPLY_ERRORS,
+    notice_modal,
+    open_modal,
+    update_modal,
+)
 from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -25,20 +31,29 @@ from daimon.core.github_connect_cards import (
     connect_button_blocks,
     resolve_connect_card,
 )
-from daimon.core.github_panel import safe_github_error, sync_connect_admin
-from daimon.core.github_request_cards import slack_dm_card_text, slack_mrkdwn_escape
+from daimon.core.github_panel import sync_connect_admin
+from daimon.core.github_request_cards import (
+    requester_card,
+    slack_dm_card_text,
+    slack_mrkdwn_escape,
+)
 from daimon.core.github_request_decisions import (
     WAITING,
     ConnectOrigin,
     RequesterUpdate,
     added_text,
+    agent_state,
     approve_connected,
     approve_with_connect,
+    choices_now,
     decline,
+    refusal_text,
+    requester_update,
+    review,
     write_requester_card,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.github_access import list_authorized_repos
+from daimon.core.stores.domain import PlatformPrincipalRow
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
     AccessRequest,
@@ -50,12 +65,33 @@ from daimon.core.stores.github_access_requests import (
     lookup_request,
     record_reposted_requester_card,
 )
-from daimon.core.stores.github_app_installations import get as get_app_installation
-from daimon.core.stores.github_installation_coverage import installation_covers_repo
+from daimon.core.stores.github_request_choices import (
+    CONNECT_FIRST_TEXT,
+    DECISION_LABELS,
+    AdminChoices,
+    AgentState,
+    ConnectFirst,
+)
 from daimon.core.stores.identity import find_platform_principal
 from slack_sdk.web.async_client import AsyncWebClient
 
 log = structlog.get_logger(__name__)
+
+_TITLE: Final = "GitHub access"
+#: The review until it is there. It stays when the review can't be read or Slack refuses it.
+_CHECKING: Final = (
+    "Checking\N{HORIZONTAL ELLIPSIS}\nIf nothing appears, close this window and press Review again."
+)
+
+
+def _decision_button(request_id: uuid.UUID, label: str, decision: str) -> dict[str, Any]:
+    # Slack wants each action id once in a row of buttons; the value says what it does.
+    return {
+        "type": "button",
+        "action_id": f"github_request__decision_{decision}",
+        "value": f"{request_id}:{decision}",
+        "text": {"type": "plain_text", "text": label},
+    }
 
 
 async def _workspace_name(client: AsyncWebClient) -> str | None:
@@ -75,14 +111,18 @@ async def request_card_text(
     text: str,
     *,
     name: Callable[[], Awaitable[str | None]] | None = None,
+    names_repos: bool = False,
 ) -> str:
-    """`text` as a card of `request` says it: in a direct message with its workspace and repo.
+    """`text` as a card of `request` says it: in a direct message with its workspace and, unless
+    `text` names it (`names_repos`), its repo.
 
     `name` answers the workspace's name from what the app knows; without it Slack is asked."""
     if not request.thread_id.startswith(DM_SCOPE_PREFIX):
         return text
     server = await (name() if name is not None else _workspace_name(client))
-    return slack_dm_card_text(text, server=server, repo_names=request.repo_names)
+    return slack_dm_card_text(
+        text, server=server, repo_names=[] if names_repos else request.repo_names
+    )
 
 
 async def _replace_card(
@@ -102,64 +142,17 @@ async def _replace_card(
     )
 
 
-def _review_modal(
-    request_id: uuid.UUID,
-    *,
-    channel_id: str,
-    message_id: str,
-    agent_name: str,
-    repo_names: list[str],
-    other_repo_count: int,
-    ability: str,
-) -> dict[str, Any]:
-    metadata = json.dumps(
-        {"request_id": str(request_id), "channel_id": channel_id, "message_id": message_id}
-    )
-    repo_lines = [f"Repo: {slack_mrkdwn_escape(name)}" for name in repo_names]
-    if other_repo_count:
-        repo_lines.append(f"{other_repo_count} other repo(s) not connected yet")
-    repo_detail = "\n".join(repo_lines)
-    return {
-        "type": "modal",
-        "callback_id": "github_request_review",
-        "title": {"type": "plain_text", "text": "GitHub access"},
-        "close": {"type": "plain_text", "text": "Close"},
-        "private_metadata": metadata,
-        "blocks": [
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        f"*{slack_mrkdwn_escape(agent_name)} needs GitHub access*\n{repo_detail}"
-                    ),
-                },
-            },
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "action_id": "github_request__decision",
-                        "value": f"{request_id}:approve",
-                        "text": {"type": "plain_text", "text": "Approve"},
-                    },
-                    {
-                        "type": "button",
-                        "action_id": "github_request__decision",
-                        "value": f"{request_id}:decline",
-                        "text": {"type": "plain_text", "text": "Decline"},
-                    },
-                    {
-                        "type": "button",
-                        "action_id": "github_request__decision",
-                        "value": f"{request_id}:connect",
-                        "text": {"type": "plain_text", "text": "Connect and add"},
-                    },
-                ],
-            },
-        ],
-    }
+def _review_modal(choices: AdminChoices, *, channel_id: str, message_id: str) -> dict[str, Any]:
+    request = choices.request
+    metadata = {"request_id": str(request.id), "channel_id": channel_id, "message_id": message_id}
+    title = slack_mrkdwn_escape(f"{request.agent_name} needs GitHub access")
+    lines = slack_mrkdwn_escape("\n".join(choices.lines()))
+    view = notice_modal(title=_TITLE, text=f"*{title}*\n{lines}")
+    view |= {"callback_id": "github_request_review", "private_metadata": json.dumps(metadata)}
+    if choices.offered:
+        buttons = [_decision_button(request.id, DECISION_LABELS[d], d) for d in choices.offered]
+        view["blocks"].append({"type": "actions", "elements": buttons})
+    return view
 
 
 async def _replace_modal(
@@ -184,7 +177,7 @@ async def _replace_modal(
         view={
             "type": "modal",
             "callback_id": "github_request_review",
-            "title": {"type": "plain_text", "text": "GitHub access"},
+            "title": {"type": "plain_text", "text": _TITLE},
             "close": {"type": "plain_text", "text": "Close"},
             "private_metadata": str(view.get("private_metadata") or ""),
             "blocks": blocks,
@@ -203,6 +196,8 @@ async def update_requester_card(
     can_cancel: bool,
     link_url: str | None = None,
     link_label: str = "Get a new link",
+    connect_label: str | None = None,
+    names_repos: bool = False,
 ) -> bool:
     """Post an updated ephemeral requester card at the original conversation. A handled failure
     to post does not stop the decision or queued work.
@@ -221,27 +216,21 @@ async def update_requester_card(
         )
     if delivery is None:
         return False
-    text = await request_card_text(client, request, text, name=name)
+    text = await request_card_text(client, request, text, name=name, names_repos=names_repos)
     buttons: list[dict[str, Any]] = []
-    if can_cancel or link_url:
-        if link_url:
-            buttons.append(
-                {
-                    "type": "button",
-                    "action_id": "github_personal__open",
-                    "url": link_url,
-                    "text": {"type": "plain_text", "text": link_label},
-                }
-            )
-        if can_cancel:
-            buttons.append(
-                {
-                    "type": "button",
-                    "action_id": "github_request__decision",
-                    "value": f"{request_id}:cancel",
-                    "text": {"type": "plain_text", "text": "Cancel request"},
-                }
-            )
+    if link_url:
+        buttons.append(
+            {
+                "type": "button",
+                "action_id": "github_personal__open",
+                "url": link_url,
+                "text": {"type": "plain_text", "text": link_label},
+            }
+        )
+    if connect_label:
+        buttons.append(_decision_button(request_id, connect_label, "connect"))
+    if can_cancel:
+        buttons.append(_decision_button(request_id, "Cancel request", "cancel"))
     blocks = github_card_blocks(text, buttons=buttons)
     thread_ts = real_thread_id(request.thread_id)
     async with runtime.sessionmaker.begin() as session:
@@ -292,6 +281,41 @@ async def show_requester_card(
         )
 
     await write_requester_card(runtime.sessionmaker, request_id, write)
+
+
+async def _ask_to_connect(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    request: AccessRequest,
+    account_id: uuid.UUID,
+    agent: AgentState,
+    update: RequesterUpdate,
+) -> bool:
+    """The question of an admin's own card, once its repo has to be connected first. It is a new
+    card, which takes the place of the pressed one: Slack can't change that."""
+    choices = await choices_now(
+        runtime.sessionmaker, request_id=request.id, account_id=account_id, agent=agent
+    )
+    if choices is None or requester_update(choices.request, now=datetime.now(UTC)) != update:
+        return True  # It changed since: look again.
+    if choices.adds != "connect":
+        return False
+    in_dm = request.thread_id.startswith(DM_SCOPE_PREFIX)
+    own = requester_card(choices.request, choices=choices, in_dm=in_dm)
+    text = own.text
+    if in_dm:
+        title, _, detail = text.partition("\n")
+        text = f"{title}\n{CONNECT_FIRST_TEXT} {detail}"
+    return await update_requester_card(
+        runtime,
+        client,
+        tenant_id=request.tenant_id,
+        request_id=request.id,
+        text=text,
+        can_cancel=True,
+        connect_label=own.primary,
+        names_repos=own.names_repos,
+    )
 
 
 async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
@@ -376,16 +400,22 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 error=True,
             )
         return
-    if decision == "review":
-        if request.status not in ("open", "waiting_github"):
-            await post_ephemeral(
-                client,
-                channel_id=channel_id,
-                user_id=user_id,
-                text="This request is unavailable.",
-                error=True,
+
+    async def admin_principal() -> PlatformPrincipalRow | None:
+        """The presser, whom Slack has just confirmed as an admin, as Daimon knows them."""
+        async with runtime.sessionmaker.begin() as session:
+            await sync_connect_admin(
+                session,
+                tenant_id=tenant_id,
+                platform="slack",
+                platform_user_id=user_id,
+                is_platform_admin=True,
             )
-            return
+            return await find_platform_principal(
+                session, tenant_id=tenant_id, platform="slack", external_id=user_id
+            )
+
+    if decision == "review":
         if not await resolve_is_platform_admin(client, user_id=user_id, host_team_id=team_id):
             await post_ephemeral(
                 client,
@@ -395,33 +425,27 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 error=True,
             )
             return
-        async with runtime.sessionmaker() as session:
-            connected: dict[str, str] = {}
-            for repo in await list_authorized_repos(session, tenant_id=tenant_id):
-                if repo.status != "active":
-                    continue
-                installation = await get_app_installation(
-                    session, installation_id=repo.installation_id
-                )
-                if installation_covers_repo(installation, repo.repo_full_name):
-                    connected[repo.repo_full_name.casefold()] = repo.repo_full_name
-        connected_names = [
-            connected[name.casefold()]
-            for name in request.repo_names
-            if name.casefold() in connected
-        ]
-        await client.views_open(  # pyright: ignore[reportUnknownMemberType]
+        # Slack opens a window only within three seconds, and the agent's provider may take longer.
+        view_id = await open_modal(
+            client,
             trigger_id=str(payload.get("trigger_id") or ""),
-            view=_review_modal(
-                request_id,
-                channel_id=channel_id,
-                message_id=message_id,
-                agent_name=request.agent_name,
-                repo_names=connected_names,
-                other_repo_count=len(request.repo_names) - len(connected_names),
-                ability="write",
-            ),
+            view=notice_modal(title=_TITLE, text=_CHECKING),
         )
+        if view_id is None:
+            return
+        principal = await admin_principal()
+        choices = await review(
+            runtime.sessionmaker,
+            runtime.anthropic,
+            request=request,
+            account_id=principal.account_id if principal else None,
+        )
+        if choices is None or choices.closed is not None:
+            said = (choices and choices.closed) or "This request is unavailable."
+            view = notice_modal(title=_TITLE, text=slack_mrkdwn_escape(said))
+        else:
+            view = _review_modal(choices, channel_id=channel_id, message_id=message_id)
+        await update_modal(client, view_id=view_id, view=view)
         return
 
     async def respond(
@@ -462,29 +486,44 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
 
     own_card = not modal and own_request()
 
-    async def show_own_card(name: Callable[[], Awaitable[str | None]] | None = None) -> None:
+    async def show_own_card(
+        name: Callable[[], Awaitable[str | None]] | None = None,
+        *,
+        ask: Callable[[RequesterUpdate], Awaitable[bool]] | None = None,
+    ) -> bool:
         """After the requester's own press: a notice without a button, which takes no lock. The card
-        they pressed stays, and its Cancel button goes on working."""
+        they pressed stays, and its Cancel button goes on working. `ask` writes the card while the
+        request is still open. Answers whether anything was shown."""
 
         async def write(update: RequesterUpdate) -> bool:
+            if update.is_open and ask is not None:
+                return await ask(update)
             await respond(update.text, name=name)
             return True
 
-        await write_requester_card(runtime.sessionmaker, request_id, write)
+        return await write_requester_card(
+            runtime.sessionmaker, request_id, write, asks=ask is not None
+        )
 
     async def show_requesters_card() -> None:
         # Who decides on their own request has the answer where they pressed.
         if not own_request():
             await show_requester_card(runtime, client, tenant_id=tenant_id, request_id=request_id)
 
+    async def unavailable() -> None:
+        await respond("This request is unavailable.", error=True)
+
     async def show_result(text: str) -> None:
         """After a decision: the presser reads what they pressed, and the requester's card says
         how the request stands."""
-        await (show_own_card() if own_card else respond(text))
+        if not own_card:
+            await respond(text)
+        elif not await show_own_card():
+            await unavailable()
         await show_requesters_card()
 
     async def refusal(error: ValueError) -> None:
-        await respond(safe_github_error(error), error=True)
+        await respond(refusal_text(error, reviewed=modal), error=True)
 
     if principal is None and shared:
         if not await resolve_is_platform_admin(client, user_id=user_id, host_team_id=team_id):
@@ -493,17 +532,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         if decision in {"approve", "connect", "decline"} and is_person_wait(request):
             await refusal(ValueError(PERSON_WAIT_ERROR))
             return
-        async with runtime.sessionmaker.begin() as session:
-            await sync_connect_admin(
-                session,
-                tenant_id=tenant_id,
-                platform="slack",
-                platform_user_id=user_id,
-                is_platform_admin=True,
-            )
-            principal = await find_platform_principal(
-                session, tenant_id=tenant_id, platform="slack", external_id=user_id
-            )
+        principal = await admin_principal()
     if principal is None:
         return
 
@@ -561,6 +590,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             return
         await show_result("Declined.")
         return
+    agent = await agent_state(runtime.anthropic, runtime.sessionmaker, request)
     if decision == "approve":
         try:
             changed = await approve_connected(
@@ -568,9 +598,19 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 tenant_id=tenant_id,
                 request_id=request_id,
                 account_id=principal.account_id,
-                agent="unknown",
+                agent=agent,
             )
         except ValueError as error:
+            if own_card and isinstance(error, ConnectFirst):
+                # It has no review to open again, so they get the button that works.
+                ask = partial(
+                    _ask_to_connect, runtime, client, request, principal.account_id, agent
+                )
+                in_dm = request.thread_id.startswith(DM_SCOPE_PREFIX)  # There the card says it too.
+                if not in_dm:
+                    await refusal(error)  # First, so that the card has the last word.
+                if await show_own_card(ask=ask) or not in_dm:
+                    return
             await refusal(error)
             return
         if not changed:
@@ -600,7 +640,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                     else None
                 ),
             ),
-            agent="unknown",
+            agent=agent,
         )
     except ValueError as error:
         await refusal(error)
@@ -618,12 +658,12 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         async def workspace_name() -> str | None:
             nonlocal server, asked
             if not asked:
-                server = await _workspace_name(client)
                 asked = True
+                server = await _workspace_name(client)
             return server
 
         # The link the presser waits for comes after this card, with the name it found.
-        await as_notice(
+        shown = await as_notice(
             lambda: (
                 show_own_card(workspace_name)
                 if own_card
@@ -631,13 +671,21 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             ),
             call="slack.waiting_card",
         )
+        async with runtime.sessionmaker() as session:
+            saved = await lookup_request(session, request_id=request_id)
+        now = None if saved is None else requester_update(saved, now=datetime.now(UTC))
+        if own_card and (now is None or not (now.is_open or now == WAITING)):
+            # It ended meanwhile, and the card says so: the link is of no use.
+            if shown is not True:
+                await unavailable()
+            return
         await send_link(
             client,
             channel_id=channel_id,
             thread_id=real_thread_id(request.thread_id),
             user_id=user_id,
             url=url,
-            dm=(server, ", ".join(request.repo_names))
+            dm=(await workspace_name(), ", ".join(request.repo_names))
             if request.thread_id.startswith(DM_SCOPE_PREFIX)
             else None,
             app_root_url=str(runtime.settings.mcp.app_root_url)
