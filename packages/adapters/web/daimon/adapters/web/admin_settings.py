@@ -7,6 +7,7 @@ features; the feature list is their one place."""
 from __future__ import annotations
 
 import uuid
+from dataclasses import asdict
 from typing import Any, Literal
 
 from daimon.adapters.web.admin_common import WorkspaceAdmin, admin_of, listed_agents, refused
@@ -25,10 +26,15 @@ from daimon.core.channel_backend import (
     make_backend_service,
 )
 from daimon.core.stores import web_workspace_settings as workspace_settings
-from daimon.core.stores.access_policy import PolicyBusyError
+from daimon.core.stores.access_policy import (
+    PolicyBase,
+    PolicyBusyError,
+    PolicyMovedOn,
+    policy_base,
+)
 from daimon.core.web_admin import WebAdminError
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 _BUSY = "Settings are being changed. Try again."
 
@@ -41,14 +47,23 @@ class InvokersChange(BaseModel):
 
 
 class SettingsChange(BaseModel):
-    """Only these fields; a removed one (modules, dm_enabled, ...) is a 422, not a silent no-op."""
+    """One setting, and the `revision` of the settings it was chosen from. Only these fields;
+    a removed one (modules, dm_enabled, ...) is a 422, not a silent no-op."""
 
     model_config = ConfigDict(extra="forbid")
 
+    revision: PolicyBase | None = None
     default_agent: str | None = None
     invokers: InvokersChange | None = None
     # Model ids the self-hosted harness offers here; "all" offers every one.
     selfhosted_models: list[str] | Literal["all"] | None = None
+
+    @model_validator(mode="after")
+    def _one_setting(self) -> SettingsChange:
+        # The self-hosted models are saved after the rest: a refusal there would leave half.
+        if len(self.model_fields_set - {"revision"}) > 1:
+            raise ValueError("Change one setting at a time.")
+        return self
 
 
 def settings_router(runtime: WebRuntime) -> APIRouter:
@@ -78,6 +93,8 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
     async def settings_json(caller: WebCaller) -> dict[str, Any]:
         tenant_id = caller.person.tenant_id
         async with runtime.sessionmaker() as db:
+            # First: a change between these reads then refuses the next save, and is not lost.
+            revision = await policy_base(db, tenant_id=tenant_id)
             chosen = await workspace_settings.get_settings(db, tenant_id=tenant_id)
             invokers = await access_settings.load_invoker_people(db, tenant_id=tenant_id)
         default = chosen.default_agent
@@ -87,6 +104,7 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
                 (a.id for a in await listed_agents(runtime, tenant_id) if a.name == name), None
             )
         return {
+            "revision": asdict(revision),
             "default_agent": default or "",
             "access": {
                 "people": (
@@ -106,6 +124,10 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
     @router.patch("/settings")
     async def change_settings(body: SettingsChange, caller: WorkspaceAdmin) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         tenant_id = caller.person.tenant_id
+        async with runtime.sessionmaker() as db:
+            now = await policy_base(db, tenant_id=tenant_id)
+        if body.revision is None or body.revision != now:  # None: a page from before revisions
+            raise HTTPException(status_code=409, detail=_BUSY)
         subject = caller.subject(str(caller.person.account_id))
         agents = {a.id: a.name for a in await listed_agents(runtime, tenant_id)}
         invokers = body.invokers
@@ -115,6 +137,7 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
                 admin_of(caller),
                 runtime.now(),
                 agents=agents,
+                base=body.revision,
                 default_agent=body.default_agent,
                 everyone_invokes=None if invokers is None else invokers.everyone,
                 invoker_people=[] if invokers is None else invokers.people,
@@ -122,11 +145,11 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
         except WebAdminError as error:
             raise refused(error) from error
         if body.selfhosted_models is not None:
-            await set_models(caller, subject, body.selfhosted_models)
+            await set_models(caller, subject, body.selfhosted_models, body.revision)
         return await settings_json(caller)
 
     async def set_models(
-        caller: WebCaller, subject: Subject, models: list[str] | Literal["all"]
+        caller: WebCaller, subject: Subject, models: list[str] | Literal["all"], base: PolicyBase
     ) -> None:
         """The self-hosted model list, through the service that audits it as a security event.
 
@@ -142,8 +165,10 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
             return
         actor = BackendActor(tenant_id=tenant_id, account_id=account_id, subject=subject)
         try:
-            await service.set_selfhosted_models(tenant_id, patterns, current.revision, actor)
-        except PolicyBusyError as exc:
+            await service.set_selfhosted_models(
+                tenant_id, patterns, current.revision, actor, base=base
+            )
+        except (PolicyBusyError, PolicyMovedOn) as exc:
             raise HTTPException(status_code=409, detail=_BUSY) from exc
         except AgentBackendRefused as exc:
             raise HTTPException(status_code=422, detail=configuration_refusal(exc.reason)) from exc

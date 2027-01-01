@@ -64,6 +64,8 @@ export type Access = {
 export type SelfHostedModels = { models: { id: string; label: string; group: string }[]; allowed: string[] | null }
 
 export type WorkspaceSettings = {
+  /** The access policy these were read at; a save sends it back. A server from before it, after a rollback, sends none. */
+  revision?: { rev: number; digest: string }
   default_agent: string
   access: Access
   /** Null where the workspace has no self-hosted models. */

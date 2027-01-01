@@ -53,7 +53,7 @@ from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.specs import SkillRef as SeededSkill
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import scoped_config_write, selfhosted_catalog
-from daimon.core.stores.access_policy import set_selfhosted_models
+from daimon.core.stores.access_policy import policy_base, set_selfhosted_models
 from daimon.core.stores.context_providers import set_provider
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -349,7 +349,12 @@ async def test_a_file_goes_in_and_an_output_file_comes_back(e2e: E2E) -> None:
 async def test_a_model_outside_the_allowlist_is_refused_before_any_request(e2e: E2E) -> None:
     e2e.pi.script(replying("Never"))
     async with e2e.sessionmaker.begin() as db:
-        await set_selfhosted_models(db, tenant_id=e2e.tenant_id, patterns=("openrouter/other",))
+        await set_selfhosted_models(
+            db,
+            tenant_id=e2e.tenant_id,
+            patterns=("openrouter/other",),
+            base=await policy_base(db, tenant_id=e2e.tenant_id),
+        )
 
     with pytest.raises(AdmissionDenied) as refused:
         await e2e.reply("Work")

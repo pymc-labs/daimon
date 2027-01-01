@@ -69,7 +69,9 @@ from daimon.core.permissions import (
 from daimon.core.platform_words import inside_meaning
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import (
+    PolicyMovedOn,
     load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     lock_policy_writes_exclusive,
     lock_policy_writes_exclusive_retrying,
@@ -161,7 +163,7 @@ def _join_agents(agents: tuple[str, ...]) -> str:
 
 def rule_failure_message(exc: DaimonError, *, unchanged: str = "Nothing was changed.") -> str:
     """A surviving copy is a change, even when the channel rule could not be saved."""
-    if isinstance(exc, AgentDiscardFailedError):
+    if isinstance(exc, (AgentDiscardFailedError, PolicyMovedOn)):  # each says what stands
         return str(exc)
     return f"{exc} {unchanged}"
 
@@ -553,7 +555,7 @@ async def _write_rule(
     """Under the policy lock: write the rule, or say why the channel's agent can't be its own."""
     await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
     await lock_access_policy(session, tenant_id=tenant_id)
-    policy = await load_access_policy(session, tenant_id=tenant_id)
+    policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
     decision = authorize(
         policy,
         subject=ask.subject,
@@ -595,7 +597,7 @@ async def _write_rule(
         if ask.release_agents:
             updated, released = release_agents_of(updated, ask.channel_id)
     if updated != policy:
-        await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+        await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
         await _record_rule_change(
             session,
             ask,
@@ -1001,7 +1003,7 @@ async def set_category_rule(
     """Set a Discord category's writers (``none`` or ``any``); True when it changed."""
     async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
         await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
+        policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
         if not authorize(policy, subject=subject, action=Action.SET_CHANNEL_RULE):
             raise ChannelRuleRefused("admin_required")
         try:
@@ -1011,7 +1013,7 @@ async def set_category_rule(
         except RuleRefused as exc:
             raise ChannelRuleRefused("invalid", message=f"{exc}.") from None
         if updated != policy:
-            await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+            await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
     return updated != policy
 
 
@@ -1106,7 +1108,7 @@ async def set_agent_rule(
         # All provider lookups finish before taking the policy lock.
         await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
+        policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
         decision = authorize(
             policy, subject=subject, action=Action.SET_AGENT_RULE, agent=AgentRef.of(*names)
         )
@@ -1162,7 +1164,7 @@ async def set_agent_rule(
             updated.agent_rules.get(agent_name, AgentRule()).model_copy(update={"runs_in": target}),
         )
         if updated != policy:
-            await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+            await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
             touched = {
                 c
                 for p in (policy, updated)
@@ -1236,7 +1238,7 @@ async def set_agent_invoker_roles(
     async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
         await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
+        policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
         for name in names:
             if name:
                 policy = with_agent_rule(
@@ -1246,7 +1248,7 @@ async def set_agent_invoker_roles(
                         update={"invoker_role_ids": roles if name == agent_name else ()}
                     ),
                 )
-        await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+        await set_access_policy(session, tenant_id=tenant_id, policy=policy, base=base)
     return policy
 
 

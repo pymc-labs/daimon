@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import uuid
-from collections.abc import Callable, Collection, Iterable, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,7 +45,6 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import connection_consents, connections
 from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
     PolicyBusyError,
     load_access_policy,
 )
@@ -64,8 +64,20 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.room_spaces import record_steps, save_space_agents, save_unreadable_policy
+from daimon.testing.policy_races import (
+    ASSISTANT,
+    change_during_rename,
+    rename_during_change,
+    stored_policy,
+)
+from daimon.testing.room_spaces import (
+    record_steps,
+    save_space_agents,
+    save_unreadable_policy,
+    unreadable_after,
+)
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec as RecordSpec
 from mux.testing.drivers.anthropic.ma import (
@@ -234,30 +246,31 @@ async def _busy(*_args: object, **_kwargs: object) -> None:
 @pytest.mark.parametrize("failure", ["unreadable", "busy"])
 async def test_archive_still_clears_scope_rows_when_the_policy_is_out_of_reach(
     db_session: AsyncSession,
-    db_committing_engine: AsyncEngine,
+    db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
     """The agent is archived already; a policy that can't be read or locked
     must not leave channels resolving to it. The rule is left for an operator."""
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    sessions = db_session_factory
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
 
-    async def unreadable(_session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
-        raise AccessPolicyUnreadable(tenant_id=tenant_id)
-
-    if failure == "unreadable":
-        monkeypatch.setattr(agent_lifecycle, "load_access_policy", unreadable)
+    out_of_reach = contextlib.nullcontext()
+    if failure == "unreadable":  # the first read decides whether it may be archived
+        out_of_reach = unreadable_after(sessions, tenant_id=tenant.id, reads=1)
     else:
         monkeypatch.setattr(agent_lifecycle, "lock_policy_writes_exclusive_retrying", _busy)
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
-    await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
+    with capture_logs() as logs, out_of_reach:
+        await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
 
+    assert "agent_lifecycle.agent_rule_kept" in [line["event"] for line in logs]
     async with sessions() as s:
         assert await get_scope(s, scope=scope) is None
-        assert "doomed" in (await load_access_policy(s, tenant_id=tenant.id)).agent_rules
+        if failure == "busy":
+            assert "doomed" in (await load_access_policy(s, tenant_id=tenant.id)).agent_rules
 
 
 async def test_archive_drops_rows_keyed_by_its_id(
@@ -454,6 +467,64 @@ async def test_agent_rule_refuses_when_its_agent_is_archived_while_waiting(
 
     policy = await load_access_policy(db_session, tenant_id=tenant.id)
     assert policy.agent_rules == {}
+
+
+async def test_an_archive_without_a_rule_to_remove_does_not_wait_for_the_policy_row(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id = (await make_tenant(db_session)).id
+    scope = await _seed_archived(db_session, tenant_id, ASSISTANT)
+    doomed = ma_agent(id="agent_doomed", name="doomed", tenant_id=tenant_id)
+
+    async with sessions() as holder, hang_limit("the archive to end while the row is held"):
+        row = text("SELECT 1 FROM tenant_access_policies WHERE tenant_id = :t FOR UPDATE")
+        assert await holder.scalar(row, {"t": tenant_id}) == 1
+        await _archive_with_fake_provider(
+            sessions, tenant_id=tenant_id, name="doomed", agent=doomed
+        )
+
+    async with sessions() as session:
+        bound = await get_scope(session, scope=scope)
+    assert bound is None or bound.agent_name is None, "the archive cleared the channel's default"
+    assert await stored_policy(sessions, tenant_id) == (
+        TenantAccessPolicy(agent_rules=ASSISTANT),
+        1,
+    )
+
+
+@pytest.mark.parametrize("meets", [change_during_rename, rename_during_change])
+@pytest.mark.parametrize("roles", [(), ("222", "333")], ids=["runs in", "runs in and roles"])
+async def test_an_archive_that_meets_a_rename_drops_its_own_rule_and_keeps_the_rename(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    meets: Callable[..., Awaitable[object]],
+    roles: tuple[str, ...],
+) -> None:
+    """Either one first. The agent is gone at the provider by then, so nothing may be left undone."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id = (await make_tenant(db_session)).id
+    rule = AgentRule(runs_in=("c1",), invoker_role_ids=roles)
+    scope = await _seed_archived(db_session, tenant_id, {"doomed": rule})
+    doomed = ma_agent(id="agent_doomed", name="doomed", tenant_id=tenant_id)
+
+    with capture_logs() as logs:
+        ended = await meets(
+            sessions,
+            tenant_id,
+            lambda: _archive_with_fake_provider(
+                sessions, tenant_id=tenant_id, name="doomed", agent=doomed
+            ),
+        )
+
+    assert ended is None, ended
+    async with sessions() as session:
+        bound = await get_scope(session, scope=scope)
+    kept = TenantAccessPolicy(agent_rules=ASSISTANT)
+    written = "the first policy, helper's rule, the rename, the archive"
+    assert await stored_policy(sessions, tenant_id) == (kept, 4), written
+    assert bound is None or bound.agent_name is None
+    assert "agent_lifecycle.agent_rule_kept" not in [line["event"] for line in logs]
 
 
 @pytest.mark.parametrize(

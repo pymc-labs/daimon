@@ -6,6 +6,7 @@ Rooms below are fictional: OPEN reads like any room, NARROW has a computed `insi
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -612,7 +613,12 @@ async def test_editing_a_policy_in_each_setup_screen_saves_no_automatic_rule_and
     # Invokers (workspace settings), which rebuilds from a dump.
     async with db_session_factory() as session:
         await workspace_settings.set_invokers(
-            session, tenant_id=tenant.id, subject=ADMIN, platform="discord", user_ids=["6" * 17]
+            session,
+            tenant_id=tenant.id,
+            subject=ADMIN,
+            platform="discord",
+            user_ids=["6" * 17],
+            base=await store.policy_base(session, tenant_id=tenant.id),
         )
         await session.commit()
     await check("invokers")
@@ -620,29 +626,45 @@ async def test_editing_a_policy_in_each_setup_screen_saves_no_automatic_rule_and
     assert original != await _stored(db_session, tenant.id)
 
 
-async def test_saving_the_loaded_policy_unchanged_stores_exactly_what_was_stored(
+async def test_saving_the_loaded_policy_stores_only_what_the_editor_changed(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Discord permissions screen copies the loaded policy (`model_copy`) and saves it."""
+    """The Discord permissions screen copies the loaded policy (`model_copy`) and saves it; the
+    operator's command builds a new one from its dump. Both start from the same saved state."""
     _mode(monkeypatch, "on")
-    tenant = await make_tenant(db_session, platform="discord", workspace_id="4108")
-    await seed_access_policy(
-        db_session,
-        tenant_id=tenant.id,
-        policy=TenantAccessPolicy(channel_rules={OTHER_OPEN: HAND}),
-    )
-    await _publish(db_session, tenant.id)
-    before = await _stored(db_session, tenant.id)
-    loaded = await store.load_access_policy(db_session, tenant_id=tenant.id)
-    assert loaded.automatic_channel_rules
 
-    screen = loaded.model_copy(update={"internal_role_ids": ("6" * 17,)})
-    cli = TenantAccessPolicy.model_validate(loaded.model_dump() | {"invoker_role_ids": ()})
-    await seed_access_policy(db_session, tenant_id=tenant.id, policy=screen)
-    assert await _stored(db_session, tenant.id) == {**before, "internal_role_ids": ["6" * 17]}
-    _mode(monkeypatch, "shadow")  # in `on`, clearing the internal roles is refused
-    await seed_access_policy(db_session, tenant_id=tenant.id, policy=cli)
-    assert await _stored(db_session, tenant.id) == before
+    async def saved(
+        workspace: str, edit: Callable[[TenantAccessPolicy], TenantAccessPolicy]
+    ) -> tuple[uuid.UUID, store.PolicyBase, dict[str, object], dict[str, object]]:
+        tenant = await make_tenant(db_session, platform="discord", workspace_id=workspace)
+        rules = TenantAccessPolicy(channel_rules={OTHER_OPEN: HAND})
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=rules)
+        await _publish(db_session, tenant.id)
+        before = await _stored(db_session, tenant.id)
+        loaded, base = await store.load_access_policy_to_change(db_session, tenant_id=tenant.id)
+        assert loaded.automatic_channel_rules
+        await store.set_access_policy(
+            db_session, tenant_id=tenant.id, policy=edit(loaded), base=base
+        )
+        return tenant.id, base, before, await _stored(db_session, tenant.id)
+
+    _, _, before, after = await saved(
+        "4108",
+        lambda p: TenantAccessPolicy.model_validate(p.model_dump() | {"invoker_role_ids": ()}),
+    )
+    assert after == before, "saved unchanged"
+    tenant_id, base, before, after = await saved(
+        "4109", lambda p: p.model_copy(update={"internal_role_ids": ("6" * 17,)})
+    )
+    assert after == {**before, "internal_role_ids": ["6" * 17]}
+    with pytest.raises(store.PolicyMovedOn):  # a second editor, from the state the first one read
+        await store.set_access_policy(
+            db_session,
+            tenant_id=tenant_id,
+            policy=TenantAccessPolicy(channel_rules={OTHER_OPEN: HAND}),
+            base=base,
+        )
+    assert await _stored(db_session, tenant_id) == after
 
 
 # --- review fixes -------------------------------------------------------------------------

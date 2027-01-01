@@ -91,7 +91,7 @@ export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = 
                 {listed.map((i) => {
                   const picked = value.includes(i.id)
                   return (
-                    <CommandItem key={i.id} value={`${i.label} ${i.id}`} onSelect={() => (picked ? onRemove(i.id) : onAdd(i.id))}>
+                    <CommandItem key={i.id} value={`${i.label} ${i.id}`} disabled={disabled} onSelect={() => (picked ? onRemove(i.id) : onAdd(i.id))}>
                       {i.icon}
                       <span className="truncate">{i.label}</span>
                       <Check className={cn("ml-auto", !picked && "invisible")} />

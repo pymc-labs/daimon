@@ -2254,10 +2254,12 @@ class AgentBackendService:
         expected_revision: str,
         actor: BackendActor,
         *,
+        base: policy_store.PolicyBase | None = None,
         dry_run: bool = False,
     ) -> TenantBackendPolicy:
         """Save the admin's self-hosted model list; None offers every model, and an empty
-        list is refused."""
+        list is refused. `base` is the access policy the admin's choice was made from, when
+        the caller showed one; else `expected_revision` alone says so."""
         from daimon.core.selfhosted_models import allowlist_patterns
 
         self._check_actor(tenant_id, actor)
@@ -2266,12 +2268,15 @@ class AgentBackendService:
             self._sessions, tenant_id=tenant_id
         ) as session:
             await self._actor(session, tenant_id, actor)
+            base = base or await policy_store.policy_base(session, tenant_id=tenant_id)
             current = await self._policy(session, tenant_id)
             if current.revision != expected_revision:
                 raise AgentBackendRefused("stale_revision")
             if dry_run:
                 return current.model_copy(update={"selfhosted_models": listed})
-            await policy_store.set_selfhosted_models(session, tenant_id=tenant_id, patterns=listed)
+            await policy_store.set_selfhosted_models(
+                session, tenant_id=tenant_id, patterns=listed, base=base
+            )
             await security_audit.append_event(
                 session,
                 tenant_id=tenant_id,

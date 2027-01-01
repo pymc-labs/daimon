@@ -108,7 +108,8 @@ const GATEWAY = [
   { id: "local/qwen-coder", label: "Qwen Coder", group: "local" },
 ]
 
-const settings: WorkspaceSettings = {
+const settings: Required<WorkspaceSettings> = {
+  revision: { rev: 0, digest: "none" },
   default_agent: "ag_default",
   access: { people: null, others: 0 },
   selfhosted_models: { models: GATEWAY, allowed: null },
@@ -311,17 +312,20 @@ export const adminHandlers: HttpHandler[] = [
   }),
   http.get("/api/admin/settings", () => HttpResponse.json(settings)),
   http.patch("/api/admin/settings", async ({ request }) => {
-    const b = (await request.json()) as SettingsPatch
+    const b = (await request.json()) as SettingsPatch & Partial<WorkspaceSettings>
+    if (b.revision?.rev !== settings.revision.rev) return HttpResponse.json({ detail: "Settings are being changed. Try again." }, { status: 409 })
     if (b.default_agent) { settings.default_agent = b.default_agent; log("Changed setting", "Web chat agent") }
     if (b.invokers) {
       if (b.invokers.everyone) settings.access.people = null
       else if (!b.invokers.people.length && !settings.access.others) return HttpResponse.json({ detail: "Pick at least one person, or let everyone. Nothing changed." }, { status: 422 })
       else settings.access.people = b.invokers.people.map((id) => ({ id, name: people.find((p) => p.id === id)?.name ?? "Unknown person" }))
+      settings.revision = { ...settings.revision, rev: settings.revision.rev + 1 }
       log("Changed setting", "Who can use the agents")
     }
     if (b.selfhosted_models && settings.selfhosted_models) {
       if (!b.selfhosted_models.length) return HttpResponse.json({ detail: "Choose at least one model." }, { status: 422 })
       settings.selfhosted_models.allowed = b.selfhosted_models === "all" ? null : b.selfhosted_models
+      settings.revision = { ...settings.revision, rev: settings.revision.rev + 1 }
       log("Changed setting", "Self-hosted models")
     }
     return HttpResponse.json(settings)

@@ -171,6 +171,7 @@ _STEPS = (
     ("pg_try_advisory_xact_lock(", "policy fence"),
     ("FOR NO KEY UPDATE", "tenant row lock"),
     ("FROM tenant_access_policies", "policy read"),
+    ("JOIN tenant_access_policies", "policy read"),  # with its revision, to change it
     ("FROM tenant_config", "tenant defaults read"),
     ("FROM channel_config", "channel defaults read"),
     ("FROM selfhosted_agents", "record read"),
@@ -214,7 +215,7 @@ def unreadable_after(
 
     def on_statement(conn: Connection, _cursor: object, statement: str, *_: object) -> None:
         nonlocal seen
-        if "FROM tenant_access_policies" in statement:
+        if "FROM tenant_access_policies" in statement or "JOIN tenant_access_policies" in statement:
             seen += 1
             if seen == reads + 1:
                 conn.exec_driver_sql(

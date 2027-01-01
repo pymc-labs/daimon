@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
@@ -17,12 +17,13 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.adapters.mcp.tools.channel_copies import (
+    ArchiveChannelCopyResult,
     _archive_channel_copy_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.channel_rules import (
     _set_channel_rule_impl,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.access_policy import AgentRule, ChannelRule
+from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
 from daimon.core.channel_copies import ChannelCopyArchiveRefused
@@ -46,13 +47,19 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.policy_races import (
+    ASSISTANT,
+    change_during_rename,
+    rename_during_change,
+    stored_policy,
+)
 from daimon.testing.room_spaces import record_steps, save_space_agents, save_unreadable_policy
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 ROOM = "111111111111111111"
@@ -671,3 +678,32 @@ async def test_archiving_a_copy_waits_out_a_held_policy_fence(
     async with committing_sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=world.tenant_id)
     assert world.archived(COPY) and COPY not in policy.agent_rules, "archived, rule dropped"
+
+
+@pytest.mark.parametrize("meets", [change_during_rename, rename_during_change])
+async def test_a_copy_archived_while_an_agent_is_renamed_goes_with_its_rule(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    meets: Callable[..., Awaitable[object]],
+) -> None:
+    """Either one first: the copy's own rule goes, the renamed agent's stays under its new name."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    world, runtime = await _own_copy(sessions)
+
+    done = await meets(
+        sessions,
+        world.tenant_id,
+        lambda: _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM),
+    )
+
+    assert isinstance(done, ArchiveChannelCopyResult), done
+    assert world.archived(COPY)
+    async with sessions() as session:
+        _, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
+    kept = TenantAccessPolicy(channel_rules={ROOM: OWN}, agent_rules=ASSISTANT)
+    written = "the copy's rule, helper's rule, the rename, the archive"
+    assert await stored_policy(sessions, world.tenant_id) == (kept, 4), written
+    assert {row.channel_id: row.agent_name for row in channels} == {
+        OTHER: "shared",
+        "C-far": "assistant",
+    }

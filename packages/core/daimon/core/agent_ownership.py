@@ -26,7 +26,14 @@ from daimon.core.defaults.metadata import (
     is_renamed_seeded_record,
 )
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.permissions import without_agent_rules
 from daimon.core.stores import agent_owners, security_audit
+from daimon.core.stores.access_policy import (
+    hold_access_policy,
+    load_access_policy,
+    load_access_policy_to_change,
+    set_access_policy,
+)
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_owners import ForeignOwnerError as ForeignOwnerError
 from daimon.core.stores.agent_owners import InactiveOwnerError as InactiveOwnerError
@@ -116,6 +123,25 @@ async def names_used_after_archive(
         )
         active = before
     return {n for agent in active if agent.id != archived_id for n in own_agent_names("", agent)}
+
+
+async def remove_archived_agent_rules(
+    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
+) -> None:
+    """Take the rules of an archived agent's `names` out of the access policy as it stands now.
+
+    Under the policy write locks, and after the last provider call. With a rule to remove, the
+    row is held from a second read to the write, so nothing that changes the policy meanwhile can
+    keep the rule behind. Without one the row is not locked: a rename adds no rule, and every
+    other writer waits for the policy write locks."""
+    policy = await load_access_policy(session, tenant_id=tenant_id)
+    if without_agent_rules(policy, names) == policy:
+        return
+    await hold_access_policy(session, tenant_id=tenant_id)
+    policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
+    updated = without_agent_rules(policy, names)
+    if updated != policy:
+        await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
 
 
 async def agent_records_in_transaction(
