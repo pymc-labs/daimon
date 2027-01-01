@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -1202,30 +1203,108 @@ def _asks_right_before(function: ast.AST, archive: int) -> bool:
     return bool(waits) and max(waits)[1].startswith(f"{_SPACE_CHECK}(")
 
 
-def test_every_agent_archive_asks_the_spaces_first_or_says_why_not() -> None:
-    """Reads the source order only, not whether a line is reached or what a callee waits
-    for; the tests above prove that each archive is guarded."""
-    root = Path(agent_lifecycle.__file__).parent
-    adapters = root.parents[2] / "adapters"
-    unchecked: set[tuple[str, str]] = set()
+def _renamed_archives(path: str, tree: ast.Module) -> list[str]:
+    """Where a file gives the archive call another name, which the scan would not find."""
+    lines = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and any(a.name == "archive_agent" != (a.asname or a.name) for a in node.names)
+    ]
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            lines += _agent_archive_lines(node)
+    return [f"{path}:{line}: import and call archive_agent under its own name" for line in lines]
+
+
+def _scan_archives(
+    sources: Iterable[tuple[str, str]],
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], list[str]]:
+    """The functions in `sources` (path, text) that archive an agent right after the check,
+    those that do not, and the places that rename the archive call.
+
+    Reads the source order only, not whether a line is reached or what a callee waits for."""
     checked: set[tuple[str, str]] = set()
-    for path in (*root.rglob("*.py"), *adapters.glob("*/daimon/**/*.py")):
-        source = path.read_text()
+    unchecked: set[tuple[str, str]] = set()
+    renamed: list[str] = []
+    for path, source in sources:
         if not any(each in source for each in ("archive_agent", ".archive", ".delete")):
             continue
-        base = root if path.is_relative_to(root) else adapters
-        for node in ast.parse(source).body:
+        tree = ast.parse(source)
+        if "archive_agent" in source:
+            renamed += _renamed_archives(path, tree)
+        for node in tree.body:
             functions = node.body if isinstance(node, ast.ClassDef) else [node]
             for function in functions:
                 if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or not (
                     archives := _agent_archive_lines(function)
                 ):
                     continue
-                key = (path.relative_to(base).as_posix(), function.name)
                 asks = all(_asks_right_before(function, line) for line in archives)
-                (checked if asks else unchecked).add(key)
+                (checked if asks else unchecked).add((path, function.name))
+    return checked, unchecked, renamed
+
+
+def test_every_agent_archive_asks_the_spaces_first_or_says_why_not() -> None:
+    """The tests above prove that each archive is guarded; this one finds a new archive."""
+    root = Path(agent_lifecycle.__file__).parent
+    adapters = root.parents[2] / "adapters"
+    checked, unchecked, renamed = _scan_archives(
+        (path.relative_to(base).as_posix(), path.read_text())
+        for base, files in ((root, "**/*.py"), (adapters, "*/daimon/**/*.py"))
+        for path in base.glob(files)
+    )
+    assert renamed == []
     assert checked == {
         ("agent_lifecycle.py", "archive_agent_and_cleanup"),
         ("channel_copies.py", "archive_channel_copy"),
     }
     assert unchecked == set(_ARCHIVE_WITHOUT_THE_SPACE_CHECK)
+
+
+@pytest.mark.parametrize(
+    ("source", "unlisted", "renamed"),
+    [
+        (
+            "from daimon.core.mux_compat import archive_agent as retire\n"
+            "async def clear(client):\n"
+            "    await retire(client)\n",
+            set[tuple[str, str]](),
+            ["new.py:1: import and call archive_agent under its own name"],
+        ),
+        (
+            "from daimon.core.mux_compat import archive_agent\n"
+            "retire = archive_agent\n"
+            "async def clear(client):\n"
+            "    await retire(client)\n",
+            set[tuple[str, str]](),
+            ["new.py:2: import and call archive_agent under its own name"],
+        ),
+        (
+            "from daimon.core.mux_compat import archive_agent\n"
+            "async def retire(client):\n"
+            "    await archive_agent(client)\n"
+            "async def clear(client):\n"
+            "    await retire(client)\n",
+            {("new.py", "retire")},
+            list[str](),
+        ),
+        (
+            "from daimon.core.mux_compat import archive_agent\n"
+            "async def clear(client, session):\n"
+            "    await refuse_archive_of_a_spaces_agent(client)\n"
+            "    await session.flush()\n"
+            "    await archive_agent(client)\n",
+            {("new.py", "clear")},
+            list[str](),
+        ),
+    ],
+    ids=["an import alias", "a module alias", "an unlisted helper", "a wait after the check"],
+)
+def test_the_archive_scan_finds_an_archive_that_escapes_the_check(
+    source: str, unlisted: set[tuple[str, str]], renamed: list[str]
+) -> None:
+    checked, unchecked, found = _scan_archives([("new.py", source)])
+    assert checked == set()
+    assert unchecked - set(_ARCHIVE_WITHOUT_THE_SPACE_CHECK) == unlisted
+    assert found == renamed
