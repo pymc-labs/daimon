@@ -428,7 +428,7 @@ class _Desk:
         from daimon.core.turn.admission import admit_helper, backend_facts, running_on
         from daimon.core.turn.prepare import bind_session
         from daimon.core.turn.run import run_prepared_turn
-        from daimon.core.turn_origin import render_turn_origin, turn_origin
+        from daimon.core.turn_origin import origin_stamp, render_turn_origin, turn_origin
 
         deps, request, asking = self.deps, self.request, self.origin
         call = HelperCall(
@@ -461,16 +461,13 @@ class _Desk:
         )
         async with turn_origin(
             deps.sessionmaker,
+            **origin_stamp(prepared, asker=asking),
             tenant_id=request.tenant_id,
-            account_id=admission.account_id,
             platform=asking.platform,
             parent_channel_id=asking.parent_channel_id,
             thread_id=asking.thread_id,
             responder_ma_agent_id=admission.agent.id,
             responder_name=admission.config.agent_name or admission.agent.name,
-            role=asking.role,
-            sender_foreign=admission.hold is not None and admission.hold.client,
-            shared_channel=admission.shared_channel,
             platform_channel_id=asking.platform_channel_id,
             helper_of=asking.id,
             helper_key=lane,
@@ -478,9 +475,9 @@ class _Desk:
             continued = prepared.continuity.state == "continued"
             controls = render_turn_origin(
                 origin,
-                **backend_facts(admission),
+                **backend_facts(prepared.admission),
                 session_state=None if continued else prepared.continuity.session_state(),
-                effective_is_admin=admission.is_admin,
+                effective_is_admin=prepared.admission.is_admin,
             )
             asks = helper_message(
                 self.asker_name, ask, deps.mcp.app_root_url, copy=lane is not None

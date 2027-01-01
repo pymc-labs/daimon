@@ -221,10 +221,10 @@ class SlackTurnLifecycle(OutputGate):
         self._cancel = cancel
         self._author_id = author_id
         # Only an admin sees the request ref on a stop or failure notice.
-        self._requester_is_admin = requester_is_admin
+        self.requester_is_admin = requester_is_admin
         # A member of another workspace: their notices never name `/billing`, `/agent-setup`
         # or an admin, and they are not offered Ask a human.
-        self._requester_foreign = requester_foreign
+        self.requester_foreign = requester_foreign
         self._model_id = model_id
         self._provider_draft: ProviderDraft | None = None
         self._markup = markup
@@ -749,7 +749,7 @@ class SlackTurnLifecycle(OutputGate):
         """👍/👎 while `message_feedback` is on, plus Ask a human when offered; None for neither."""
         block = build_feedback_actions_block(requested_by=self._author_id)
         elements: list[dict[str, Any]] = block["elements"] if self._vote_buttons else []
-        if self._ask_human and not self._requester_foreign:
+        if self._ask_human and not self.requester_foreign:
             elements.append(build_ask_human_button())
         block["elements"] = elements
         return block if elements else None
@@ -1062,14 +1062,14 @@ class SlackTurnLifecycle(OutputGate):
                 reason = state.termination or termination_reason(err)
                 request_id = self._request_id()
                 in_dm = self._channel.startswith("D")
-                foreign = self._requester_foreign
+                foreign = self.requester_foreign
                 nouns = RefusalNouns.for_platform(
                     "slack", place="dm" if in_dm else "channel", foreign=foreign
                 )
                 notice = render_termination_notice(
                     reason,
                     state=state,
-                    request_id=request_id if self._requester_is_admin else None,
+                    request_id=request_id if self.requester_is_admin else None,
                     error=err,
                     in_dm=in_dm,
                     setup_command="the setup panel" if foreign else nouns.setup,

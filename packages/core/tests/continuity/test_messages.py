@@ -17,6 +17,7 @@ from daimon.core.continuity.messages import (
     ChangeKind,
     ConfigurationChange,
     access_changed,
+    render_access_changed_try_again,
     render_change_confirmation,
     render_current_work_must_finish,
     render_env_import_applied,
@@ -25,6 +26,7 @@ from daimon.core.continuity.messages import (
     render_handoff_acknowledged,
     render_preparation_failed,
     render_responder_changed_without_handoff,
+    render_turn_busy,
     render_unsaved_work_question,
 )
 from daimon.core.continuity.tool_messages import (
@@ -54,6 +56,39 @@ def test_access_changed_names_the_refusals_that_ask_to_send_again(
     reasons: tuple[str, ...], changed: bool
 ) -> None:
     assert access_changed(reasons) is changed
+
+
+_TAKES_OVER = (
+    "Ada takes over from your next message here.\nThe message I'm working on now finishes with me."
+)
+_STILL_WORKING = "Daimon is still working in this conversation."
+_WAIT = f"{_STILL_WORKING}\nWait for it to finish, then @mention Daimon."
+
+
+@pytest.mark.parametrize(
+    ("reasons", "said"),
+    [
+        (("agent_identity",), _TAKES_OVER),
+        (("agent_identity", "session_active"), _TAKES_OVER),
+        (("session_active",), _WAIT),
+        (("model", "session_active"), _WAIT),
+        (("seal",), render_access_changed_try_again()),
+    ],
+)
+def test_a_busy_turn_says_an_agent_takes_over_only_when_one_does(
+    reasons: tuple[str, ...], said: str
+) -> None:
+    assert render_turn_busy("Ada", reasons) == said
+
+
+def test_a_busy_turn_says_what_a_direct_chat_and_queued_work_need() -> None:
+    busy = ("session_active",)
+    assert render_turn_busy("Ada", busy, in_dm=True) == (
+        f"{_STILL_WORKING}\nWait for it to finish, then send a message."
+    )
+    for reasons in (busy, ("seal",)):
+        said = render_turn_busy("Ada", reasons, tried_again=True)
+        assert said == _STILL_WORKING, "its dispatcher starts it again: nothing to send"
 
 
 # --- A. key / keys_bulk / key_removed ---------------------------------------

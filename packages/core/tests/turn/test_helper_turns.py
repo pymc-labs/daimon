@@ -136,6 +136,7 @@ async def run_asking_turn(
     public_url: str | None = None,
     on_helper_stream: Callable[[Scene], Awaitable[None]] | None = None,
     helper_owned: bool = True,
+    asked_by_guest: bool = False,
 ) -> Run:
     """Run one chat turn of agent `daimon` whose stream calls `on_stream` before it answers.
 
@@ -257,7 +258,7 @@ async def run_asking_turn(
         responder_ma_agent_id=admission.agent.id,
         responder_name="daimon",
         role=Role.USER,
-        sender_foreign=False,
+        sender_foreign=asked_by_guest,
         shared_channel=False,
         platform_channel_id="channel",
     ) as origin:
@@ -383,6 +384,35 @@ async def test_helper_answers_an_ask_in_its_own_conversation_and_draws_nothing(
     )
     assert len(run.lifecycle.terminal_success) == 1, "only the asker's turn ended on its lifecycle"
     assert not run.lifecycle.terminal_failures, "and nothing failed there"
+
+
+async def test_a_helper_asked_in_a_guests_turn_is_stamped_as_the_guests_too(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission is not told of a Teams guest: only the asking turn's origin knows."""
+    stamped: list[bool] = []
+
+    async def ask_and_wait(scene: Scene) -> None:
+        await scene.ask()
+        await scene.wait_finished()
+
+    async def see_helper_origin(scene: Scene) -> None:
+        row = await read_running_origin(scene.sessionmaker, scene.tenant.id, "slack")
+        assert row.helper_of == scene.origin_id
+        stamped.append(row.sender_foreign)
+
+    await run_asking_turn(
+        db_session_factory,
+        tmp_path,
+        monkeypatch,
+        ask_and_wait,
+        on_helper_stream=see_helper_origin,
+        asked_by_guest=True,
+    )
+    assert stamped == [True]
 
 
 async def test_ask_left_open_when_the_asking_turn_ends_is_stopped(

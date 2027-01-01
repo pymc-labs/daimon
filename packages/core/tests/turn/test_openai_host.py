@@ -9,6 +9,7 @@ import sys
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -17,11 +18,14 @@ import pytest
 from daimon.core import channel_backend, usage_recording
 from daimon.core.turn import openai_host
 from daimon.core.turn.continuity_decision import ContinuityDecision
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai, runtime_for
 from daimon.core.turn.openai_late_usage import LateUsage
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
 from daimon.core.turn.persistence import TurnPersistence, UncertainSend
 from daimon.core.turn.prepare import ProviderPreparationRequest
+from daimon.core.turn.replace_binding import hold_slot
+from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -32,8 +36,14 @@ from mux.drivers.openai import OpenAIDriver
 from mux.drivers.openai.artifacts import artifact_identity
 from mux.drivers.openai.session_controls import SessionControls
 from mux.drivers.openai.transport import SDKTransport
-from mux.errors import ContinuityLost, OperationConflict, ScopeViolation, UnsupportedCapability
-from mux.state.lease import Lease, Slot
+from mux.errors import (
+    ContinuityLost,
+    MuxError,
+    OperationConflict,
+    ScopeViolation,
+    UnsupportedCapability,
+)
+from mux.state.lease import Lease, Slot, StaleFence
 from mux.state.memory import MemoryStateStore
 from mux.state.operations import request_digest
 from openai import AsyncOpenAI
@@ -124,6 +134,7 @@ class Wire:
         self.expected_spend_limit = 4
         # Uploaded files (`/files`) by id, holding the size each upload reports.
         self.files: dict[str, int] = {}
+        self.uploaded = 0
         self.upload_size = 0
         # What the agent saved in the session's workspace, by artifact id.
         self.artifacts: dict[str, bytes] = {}
@@ -149,7 +160,10 @@ class Wire:
 
     def file(self, req: httpx.Request, path: str) -> httpx.Response:
         if req.method == "POST":
-            file_id = f"file-{len(self.files) + 1}"
+            # Observed: each upload makes a file of its own, also under a key used before
+            # (probes/manual/openai_upload_key.py).
+            self.uploaded += 1
+            file_id = f"file-{self.uploaded}"
             self.files[file_id] = self.upload_size
         else:
             file_id = path.removeprefix("/files/")
@@ -710,15 +724,18 @@ async def test_openai_successor_inherits_space_when_room_facts_are_unknown(compo
     assert successor.space_binding == "north"
 
 
-async def test_creation_unknown_is_never_resent(composed):
-    request, wire, _, _, _ = composed
+@pytest.mark.parametrize("plan", ["same", "changed"])
+async def test_creation_unknown_is_never_resent(composed, plan):
+    request, wire, _, _, runtime = composed
     wire.fail_create = True
     from mux.errors import ProviderError
 
     with pytest.raises(ProviderError):
         await prepare_openai(request)
     wire.fail_create = False
-    with pytest.raises(UncertainSend):
+    if plan == "changed":
+        request = _without_cap(request, runtime)
+    with pytest.raises(UncertainSend if plan == "same" else OperationConflict):
         await prepare_openai(request)
     assert len([r for r in wire.requests if r.method == "POST"]) == 1
 
@@ -755,6 +772,164 @@ async def test_a_rejected_creation_then_a_changed_config_creates(composed):
     assert prepared.session_ref is not None and prepared.session_ref.id == SESSION_ID
     posts = [r for r in wire.requests if r.method == "POST"]
     assert len(posts) == 2 and "spend_control" not in json.loads(posts[1].content)
+
+
+def _without_cap(request, runtime):
+    """The same message on another plan: no native spend cap."""
+    controls = runtime.controls.model_copy(update={"spend_limit_usd_cents": None})
+    changed = replace(runtime, controls=controls)
+    return replace(request, deps=replace(request.deps, turn_runtimes={PROFILE: changed}))
+
+
+async def test_a_keys_file_deleted_with_its_stopped_create_is_uploaded_again(composed, monkeypatch):
+    """A stopped attempt deletes its file. The create goes on, with a new one mounted."""
+    from daimon.core.turn.provider_env import PATH, EnvFile
+
+    request, wire, store, _, _ = composed
+    env = EnvFile(body=b"API_KEY=one\n", sha256="h1")
+    wire.upload_size = len(env.body)
+
+    async def keys(_request):
+        return env
+
+    async def cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(openai_host, "turn_env_file", keys)
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "claim_send", cancelled)
+        with pytest.raises(asyncio.CancelledError):
+            await prepare_openai(request)
+    assert (wire.uploaded, wire.files) == (1, {})
+    await prepare_openai(request)
+    assert list(wire.files) == ["file-2"]
+    (create,) = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
+    mount = {"type": "file_id", "file_id": "file-2", "path": PATH}
+    assert mount in json.loads(create.content)["environment"]["files"]
+    create_key = create.headers["Idempotency-Key"]
+    assert ":rejected-" not in create_key, "the same create goes on under its key"
+
+
+@pytest.mark.parametrize("stops", ["lease held", "slot bound", "cancelled", "cancelled recording"])
+async def test_a_creation_stopped_before_its_claim_then_a_changed_config_creates(
+    composed, monkeypatch, stops
+):
+    """Nothing was sent, so the next message may plan differently: no record refuses it."""
+    request, wire, store, _, runtime = composed
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    acquire, read, begin = store.acquire_lease, store.get_binding, store.begin_operation
+    held = (
+        await acquire(
+            slot, holder="other", turn_id="other", now=request.now(), ttl=timedelta(minutes=5)
+        )
+        if stops == "lease held"
+        else None
+    )
+    leased = False
+
+    async def leases(*args, **kwargs):
+        nonlocal leased
+        lease = await acquire(*args, **kwargs)
+        leased = True
+        return lease
+
+    async def rereads(*args, **kwargs):
+        if leased and stops == "slot bound":
+            return SimpleNamespace(id="another", generation=1)
+        if leased and stops == "cancelled":
+            raise asyncio.CancelledError
+        return await read(*args, **kwargs)
+
+    async def records(*args, **kwargs):
+        await begin(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "acquire_lease", leases)
+        patched.setattr(store, "get_binding", rereads)
+        if stops == "cancelled recording":
+            patched.setattr(store, "begin_operation", records)
+        with pytest.raises((SessionBusyError, MuxError, asyncio.CancelledError)) as stopped:
+            await prepare_openai(request)
+    assert not [r for r in wire.requests if r.method == "POST"]
+    if held is not None:
+        with pytest.raises(SessionBusyError) as replacing:
+            async with hold_slot(store, slot, request.now()):
+                pass
+        assert isinstance(stopped.value, SessionBusyError), "the error a busy change gives"
+        assert stopped.value.pending_reasons == replacing.value.pending_reasons
+        assert termination_reason(stopped.value) is TerminationReason.SESSION_BUSY
+        await store.release_lease(held)
+    wire.expected_spend_limit = None
+    prepared = await prepare_openai(_without_cap(request, runtime))
+    assert prepared.session_ref is not None and prepared.session_ref.id == SESSION_ID
+    assert len([r for r in wire.requests if r.method == "POST"]) == 1
+
+
+@pytest.mark.parametrize("plan", ["same", "changed"])
+async def test_a_worker_that_lost_its_lease_cannot_claim_a_record_another_freed(
+    composed, monkeypatch, plan
+):
+    """It recorded its creation and stalls past its lease. The next message takes the lease and
+    creates; the first one wakes, and its claim is refused before anything is sent."""
+    request, wire, store, _, runtime = composed
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    later = request if plan == "same" else _without_cap(request, runtime)
+    claim, acquire = store.claim_send, store.acquire_lease
+    leases = []
+    made = []
+
+    async def acquires(*args, **kwargs):
+        leases.append(await acquire(*args, **kwargs))
+        return leases[-1]
+
+    async def stalls(*args, **kwargs):
+        if len(leases) == 1:
+            # What the slot does when the lease runs out: the next holder gets a new fence.
+            await store.release_lease(leases[0])
+            if plan == "changed":
+                wire.expected_spend_limit = None
+            made.append(await prepare_openai(later))
+        return await claim(*args, **kwargs)
+
+    monkeypatch.setattr(store, "acquire_lease", acquires)
+    monkeypatch.setattr(store, "claim_send", stalls)
+    with pytest.raises(StaleFence):
+        await prepare_openai(request)
+    (second,) = made
+    assert len([r for r in wire.requests if r.method == "POST"]) == 1, "one session, not two"
+    bound = await store.get_binding(slot)
+    assert bound is not None and second.session_ref is not None
+    assert bound.native_refs["session"] == second.session_ref.id == SESSION_ID
+
+
+async def test_a_processed_creation_is_returned_while_another_lease_is_held(composed, monkeypatch):
+    """A worker that died after creating may have left its lease for five minutes."""
+    request, wire, store, _, _ = composed
+
+    async def dies(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "put_binding", dies)
+        with pytest.raises(asyncio.CancelledError):
+            await prepare_openai(request)
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    await store.acquire_lease(
+        slot, holder="died", turn_id="died", now=request.now(), ttl=timedelta(minutes=5)
+    )
+    prepared = await prepare_openai(request)
+    assert prepared.session_ref is not None and prepared.session_ref.id == SESSION_ID
+    assert len([r for r in wire.requests if r.method == "POST"]) == 1
 
 
 @pytest.mark.parametrize("status", [409, 429])

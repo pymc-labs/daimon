@@ -121,11 +121,9 @@ from daimon.core.continuity.continuation import (
 )
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.messages import (
-    access_changed,
-    render_access_changed_try_again,
-    render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
+    render_turn_busy,
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_turn import pause_for_lost_access
@@ -220,7 +218,9 @@ from daimon.core.turn_keys import (
 from daimon.core.turn_origin import (
     HandoffNotice,
     build_handoff_notice,
+    origin_stamp,
     render_turn_origin,
+    sender_foreign,
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue, TurnTicket
@@ -1992,7 +1992,7 @@ class TeamsApp:
                 vote_buttons=admission.shown("message_feedback", "teams"),
                 card_timer=admission.shown("card_timer", "teams"),
                 direct_chat=inbound.kind == "dm",
-                foreign=inbound.is_foreign,
+                foreign=sender_foreign(admission, foreign=inbound.is_foreign),
                 agent_name=admission.display_name(admission.agent.name),
                 model_id=shown_model(admission).id,
                 markup=self.runtime.turn_deps.markup,
@@ -2145,9 +2145,12 @@ class TeamsApp:
         if isinstance(error, SessionPreparationFailed):
             return render_preparation_failed(name), ()
         if isinstance(error, SessionBusyError):
-            if access_changed(error.pending_reasons) and not queued:
-                return render_access_changed_try_again(), ()
-            return render_current_work_must_finish(name, handoff=True), ()
+            return (
+                render_turn_busy(
+                    name, error.pending_reasons, in_dm=direct_chat, tried_again=queued
+                ),
+                (),
+            )
         owner = "the previous agent"
         with contextlib.suppress(
             anthropic.APIStatusError, ScopeViolation, ProviderError, DaimonError
@@ -2219,6 +2222,9 @@ class TeamsApp:
             if reraise:
                 raise
             return
+        # From here the turn is what preparation decided, which may have held it since.
+        admission = prepared.admission
+        lifecycle.foreign = sender_foreign(admission, foreign=inbound.is_foreign)
 
         # The messages this turn answers and its status card are not history.
         skip = frozenset(filter(None, (*inbound.message_ids, lifecycle.message_id)))
@@ -2246,6 +2252,7 @@ class TeamsApp:
             previous = holder[-1]
             adopted = new_lifecycle(fresh_cancel, lifecycle.message_id)
             adopted.inherit_stop(previous)
+            adopted.foreign = lifecycle.foreign
             return adopted
 
         attachments = await self._attachments(inbound, history.image_urls if history else ())
@@ -2254,20 +2261,17 @@ class TeamsApp:
         message_ref = None if inbound.from_form or continuation is not None else inbound.activity_id
         async with turn_origin(
             self.runtime.sessionmaker,
+            **origin_stamp(prepared, foreign=inbound.is_foreign),
             attended=attended,
             tenant_id=tenant_id,
-            account_id=admission.account_id,
             platform="teams",
             parent_channel_id=inbound.channel_id,
             thread_id=inbound.thread_id,
             responder_ma_agent_id=str(admission.agent.id),
             responder_name=config.agent_name or admission.agent.name,
-            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
             configuration_target_ma_agent_id=config.configuration_target_ma_agent_id,
             configuration_target_name=config.configuration_target_name,
             is_setup=config.thread_binding_kind == "setup",
-            sender_foreign=inbound.is_foreign,
-            shared_channel=admission.shared_channel,
             platform_channel_id=inbound.conversation_id,
             platform_message_id=message_ref,
         ) as origin:
@@ -2275,17 +2279,17 @@ class TeamsApp:
             quiet = notice is not None or prepared.continuity.state == "continued"
             controls = render_turn_origin(
                 origin,
-                **backend_facts(admission),
+                **backend_facts(prepared.admission),
                 responder_handle=f"@{inbound.bot_name}" if inbound.bot_name else None,
                 session_state=None if quiet else prepared.continuity.session_state(),
                 handoff=notice,
-                effective_is_admin=admission.is_admin,
+                effective_is_admin=prepared.admission.is_admin,
             )
             render = functools.partial(
                 render_user_message,
                 controls,
                 inbound,
-                is_admin=admission.is_admin,
+                is_admin=prepared.admission.is_admin,
                 keys=render_keys_element(
                     await self._key_names(tenant_id, inbound, admission, prepared)
                 ),

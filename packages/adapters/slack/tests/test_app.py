@@ -1564,6 +1564,7 @@ async def test_terminal_render_followed_by_raise_still_retires_card_intent(
         reused=False,
         continuity=ContinuityOutcome(),
         session_ref=None,
+        admission=admission,
     )
 
     @asynccontextmanager
@@ -1665,6 +1666,7 @@ async def test_a_card_repaired_after_a_failure_retires_its_intent_when_the_turn_
         reused=False,
         continuity=ContinuityOutcome(),
         session_ref=None,
+        admission=admission,
     )
 
     @asynccontextmanager

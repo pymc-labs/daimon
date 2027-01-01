@@ -1861,7 +1861,7 @@ async def test_an_ordinary_openai_preparation_reads_and_writes_what_it_did(templ
 
     request, *_ = template
     counts = await statement_counts(request, lambda: _bound(request, request.admission))
-    assert counts == {"fresh": (129, 27), "reused": (68, 4), "released": (132, 19)}
+    assert counts == {"fresh": (130, 27), "reused": (68, 4), "released": (133, 19)}
 
 
 @pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)

@@ -8,12 +8,12 @@ the lease, send claims and journal. Unknown container cost remains durable pendi
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 from decimal import Decimal
 from typing import cast
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
@@ -62,6 +62,7 @@ from daimon.core.turn.replace_binding import (
     OldSession,
     adopt_space_binding,
     binding_decision,
+    hold_slot,
     recorded_facts,
     replace_binding,
     retire_session,
@@ -105,7 +106,7 @@ from mux.errors import (
 from mux.profiles import get_profile
 from mux.profiles.openai import NATIVE_MODELS, PERSISTENT_WORKSPACE
 from mux.state.lease import Lease, Slot
-from mux.state.operations import request_digest
+from mux.state.operations import OperationRecord, request_digest
 from mux.state.store import ERA_REF, StateStore, adopted_identity
 
 PROFILE = OPENAI.profile
@@ -307,22 +308,18 @@ async def _create(
     env: EnvFile | None = None,
     uploaded: list[tuple[OpenAIDriver, ResourceRef]] | None = None,
 ) -> Session:
-    # Stable per empty slot, including after a crash. Changed config/plan gets a
-    # digest conflict, not a fresh operation which might create a second session.
+    # Stable per empty slot, including after a crash. A changed config/plan ends a record
+    # whose creation was never claimed and takes a fresh key; a claimed one stays a digest
+    # conflict, as a fresh key could then create a second session.
     # A released slot's era suffix keeps an earlier era's creation from replaying,
     # as a replacement's does (`replace_binding`, which already holds the lease).
     if replacing is None:
         _, era = adopted_identity(await store.get_binding(slot, include_released=True), "")
     else:
         _, era, held = replacing
-        # Carrying the conversation may have outlasted the lease. Nothing is recorded without
-        # one: a create recorded and then refused could not be ended (`_free_create_key`).
+        # Carrying the conversation may have outlasted the lease.
         await store.renew_lease(held, now=request.now(), ttl=REPLACEMENT_LEASE_TTL)
-    key = await _create_key(
-        store,
-        request.scope,
-        "openai:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json())) + era,
-    )
+    base = "openai:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json())) + era
     digest = request_digest(
         {
             "spec": digest_body(spec),
@@ -330,48 +327,73 @@ async def _create(
             **({"env": env.sha256} if env is not None else {}),
         }
     )
-    begun = await store.begin_operation(
-        request.scope,
-        key=key,
-        request_digest=digest,
-        operation_id=key,
-        slot=slot,
-        now=request.now(),
-    )
-    record = begun.record
-    if record.operation.status == "processed":
-        return Session.model_validate(dict(record.result))
-    if record.operation.status != "pending":
-        raise UncertainSend("OpenAI session creation was claimed; reconcile before provisioning")
-    lease = (
-        await store.acquire_lease(
-            slot, holder=str(uuid4()), turn_id=key, now=request.now(), ttl=timedelta(minutes=5)
+
+    async def begin(key: str) -> Session | None:
+        """Record the create; the session it already made, or None while it is unclaimed."""
+        begun = await store.begin_operation(
+            request.scope,
+            key=key,
+            request_digest=digest,
+            operation_id=key,
+            slot=slot,
+            now=request.now(),
         )
+        status = begun.record.operation.status
+        if status == "processed":
+            return Session.model_validate(dict(begun.record.result))
+        if status != "pending":
+            raise UncertainSend(
+                "OpenAI session creation was claimed; reconcile before provisioning"
+            )
+        return None
+
+    key, recorded = await _create_key(store, request.scope, base)
+    claimed = recorded is not None and recorded.operation.status != "pending"
+    # Answered without a lease, which a worker that died may still hold.
+    if claimed and (made := await begin(key)) is not None:
+        return made
+    async with (
+        hold_slot(store, slot, request.now())
         if replacing is None
-        else replacing[2]
-    )
-    try:
+        else contextlib.nullcontext(replacing[2]) as lease
+    ):
         # The lease winner rechecks after acquisition before claiming or creating.
         bound = await store.get_binding(slot)
         if (None if bound is None else (bound.id, bound.generation)) != (
             None if replacing is None else (replacing[0].id, replacing[0].generation)
         ):
             raise ScopeViolation("preparation", "OpenAI slot was bound during preparation")
+        key, recorded = await _create_key(store, request.scope, base)
+        if (
+            recorded is not None
+            and recorded.operation.status == "pending"
+            and recorded.operation.request_digest != digest
+        ):
+            # Another plan's create that stopped before its claim. A claim needs this lease,
+            # so it was never sent and no longer can be: end it and take a fresh key.
+            await store.advance_operation(
+                request.scope,
+                key,
+                "failed",
+                now=request.now(),
+                fence=lease,
+                result={"rejected": True},
+                expected_status="pending",
+            )
+            key, _ = await _create_key(store, request.scope, base)
+        if (made := await begin(key)) is not None:
+            return made
+        final = await reauthorize(request.deps, request.admission)
+        require_prepared_settings(request.admission, final, attended=False)
+        if final != request.admission:
+            raise AdmissionDenied(reason="backend_unsupported")
         file: ResourceRef | None = None
-        try:
-            final = await reauthorize(request.deps, request.admission)
-            require_prepared_settings(request.admission, final, attended=False)
-            if final != request.admission:
-                raise AdmissionDenied(reason="backend_unsupported")
-            if env is not None:
-                # Uploaded before the claim: a failed upload leaves the create to retry.
-                spec, file = await _with_env(request.scope, backend, spec, env, key=f"{key}:env")
-                if uploaded is not None:
-                    uploaded.append((backend, file))
-            await store.claim_send(request.scope, key, now=request.now(), fence=lease)
-        except BaseException:
-            await _free_create_key(request, store, key, lease)
-            raise
+        if env is not None:
+            # Uploaded before the claim: a failed upload leaves the create to retry.
+            spec, file = await _with_env(request.scope, backend, spec, env, key=f"{key}:env")
+            if uploaded is not None:
+                uploaded.append((backend, file))
+        await store.claim_send(request.scope, key, now=request.now(), fence=lease)
         try:
             # Bound this create call within the lease and the turn deadline.
             async with asyncio.timeout(
@@ -417,9 +439,6 @@ async def _create(
         # Marked created as Gemini's driver does; a replay above returns it unmarked.
         kept = native.native if isinstance(native.native, dict) else {}
         return native.model_copy(update={"native": {**kept, SESSION_CREATED: True}})
-    finally:
-        if replacing is None:
-            await store.release_lease(lease)
 
 
 async def _with_env(
@@ -452,29 +471,11 @@ async def _delete_env(scope: Scope, uploaded: list[tuple[OpenAIDriver, ResourceR
     uploaded.clear()
 
 
-async def _free_create_key(
-    request: ProviderPreparationRequest, store: StateStore, key: str, lease: Lease
-) -> None:
-    """End a create refused before its claim: nothing was sent, so the slot's next try gets a
-    fresh key (`_create_key`) and may plan differently, as after a definite rejection."""
-    try:
-        await store.advance_operation(
-            request.scope,
-            key,
-            "failed",
-            now=request.now(),
-            fence=lease,
-            result={"rejected": True},
-            expected_status="pending",  # a claim that went through is not taken back
-        )
-    except Exception as error:
-        # The refusal is what the caller hears.
-        log.warning("openai_host.create_key_not_freed", error=type(error).__name__)
-
-
-async def _create_key(store: StateStore, scope: Scope, base: str) -> str:
-    """The slot's create key: past each create OpenAI rejected outright, or that was refused
-    here before its claim (`_free_create_key`), a fresh one.
+async def _create_key(
+    store: StateStore, scope: Scope, base: str
+) -> tuple[str, OperationRecord | None]:
+    """The slot's create key and what is recorded under it: past each create OpenAI rejected
+    outright, or that `_create` ended before it was sent, a fresh one.
 
     Such a create (`failed`, `rejected`) proves no session exists, so a new key may send
     again; any other recorded state keeps its key and its digest check.
@@ -485,7 +486,7 @@ async def _create_key(store: StateStore, scope: Scope, base: str) -> str:
     ):
         attempt += 1
         key = f"{base}:rejected-{attempt}"
-    return key
+    return key, record
 
 
 async def prepare_openai(request: ProviderPreparationRequest) -> PreparedTurn:

@@ -104,7 +104,7 @@ from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtimes import RuntimeFactory
 from daimon.core.turn_hold import RequesterOrg
-from daimon.core.turn_origin import render_turn_origin, turn_origin
+from daimon.core.turn_origin import origin_stamp, render_turn_origin, turn_origin
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, ToolSpec
@@ -611,15 +611,17 @@ class EvalTurns:
                 session_account_id=admission.account_id, reuse_existing=True,
             )  # fmt: skip
             async with turn_origin(
-                deps.sessionmaker, tenant_id=item.tenant_id, account_id=admission.account_id,
+                deps.sessionmaker, **origin_stamp(prepared), tenant_id=item.tenant_id,
                 platform=platform, parent_channel_id=item.name, thread_id=item.name,
                 responder_ma_agent_id=str(admission.agent.id),
-                responder_name=admission.config.agent_name or admission.agent.name, role=role,
-                sender_foreign=False, shared_channel=admission.shared_channel,
+                responder_name=admission.config.agent_name or admission.agent.name,
                 message_text=request.text, platform_channel_id=item.name,
             ) as origin:  # fmt: skip
-                controls = render_turn_origin(origin, **backend_facts(admission),
-                                              effective_is_admin=admission.is_admin)  # fmt: skip
+                controls = render_turn_origin(
+                    origin,
+                    **backend_facts(prepared.admission),
+                    effective_is_admin=prepared.admission.is_admin,
+                )
                 message = f"{controls}\n\n{request.text}"
 
                 async def reseed() -> str:

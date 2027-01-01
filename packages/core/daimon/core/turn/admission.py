@@ -642,7 +642,10 @@ class Admission:
 
     @property
     def is_admin(self) -> bool:
-        """The effective authority admitted for this turn; absent evidence denies."""
+        """The effective authority admitted for this turn: none while it is held, also where
+        preparation found the hold after admission; absent evidence denies."""
+        if self.hold is not None or (self.grant is not None and self.grant.hold is not None):
+            return False
         if self.effective_is_admin is not None:
             return self.effective_is_admin
         return self.grant is not None and self.grant.subject.is_admin
@@ -3006,9 +3009,9 @@ async def _tightened_hold(
     A requester marked foreign, or a channel recorded as shared, since the turn
     was admitted holds it to its channel now, drops its admin standing and makes
     the subject a client. So does a requester who lost their last internal role in a
-    team room, which is open for its internal people only. Whatever the admission
-    already held stays held. The audience is None for a DM and for a grant with no
-    platform or requester.
+    team room or a thread of it, which is open for its internal people only. Whatever the
+    admission already held stays held. The audience is None for a DM and for a grant with
+    no platform or requester.
     """
     shared = admission.shared_channel
     external_id = grant.subject.platform_user_id
@@ -3056,7 +3059,7 @@ async def _tightened_hold(
     platform = grant.platform
     if (
         not client
-        and audience.team_by_mark
+        and audience.marked
         and await requester_standing(
             session,
             tenant_id=grant.tenant_id,

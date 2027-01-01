@@ -41,6 +41,7 @@ __all__ = [
     "render_handoff_acknowledged",
     "render_preparation_failed",
     "render_responder_changed_without_handoff",
+    "render_turn_busy",
     "render_timer_seed",
     "render_timer_target_changed",
     "render_wake_target_changed",
@@ -494,6 +495,11 @@ def render_current_work_must_finish(target_name: str, *, handoff: bool) -> str:
     )
 
 
+#: A message that found another one still running; `turn/notices.py` shows the same words.
+STILL_WORKING: Final = "Daimon is still working in this conversation."
+WAIT_THEN_MENTION: Final = "Wait for it to finish, then @mention Daimon."
+WAIT_THEN_SEND: Final = "Wait for it to finish, then send a message."
+
 #: Why a refused turn's access changed (`SessionBusyError.pending_reasons`): a seal landed,
 #: the conversation runs under another credential hold of the room, or the room's hold or
 #: identity servers changed after the conversation was chosen for the turn (`audience`).
@@ -514,6 +520,25 @@ def render_access_changed_try_again() -> str:
             "Send your message again and I'll answer under the new settings.",
         ]
     )
+
+
+def render_turn_busy(
+    target_name: str,
+    pending_reasons: Collection[str],
+    *,
+    in_dm: bool = False,
+    tried_again: bool = False,
+) -> str:
+    """Tell the person why a turn did not start yet (`SessionBusyError`). Only a change of
+    agent says that one takes over. `tried_again` is work its dispatcher starts again, so the
+    person is never told to send it."""
+    if access_changed(pending_reasons) and not tried_again:
+        return render_access_changed_try_again()
+    if "agent_identity" in pending_reasons:
+        return render_current_work_must_finish(target_name, handoff=True)
+    if tried_again:
+        return STILL_WORKING
+    return "\n".join([STILL_WORKING, WAIT_THEN_SEND if in_dm else WAIT_THEN_MENTION])
 
 
 def render_responder_changed_without_handoff(

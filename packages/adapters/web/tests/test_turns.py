@@ -43,6 +43,7 @@ from daimon.core.stores import (
     tenants,
     turn_outcomes,
     usage_events,
+    workflows,
 )
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_chat as chat_store
@@ -66,9 +67,10 @@ from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
-from daimon.core.web_identity import place_of, principal_of, thread_key
+from daimon.core.web_identity import WebRoleName, place_of, principal_of, thread_key
 from daimon.core.workspace_transfer import TranscriptOnly
 from daimon.testing.factories import make_account, make_platform_principal
+from daimon.testing.turn_fakes import holds_an_admins_turn
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
@@ -112,10 +114,12 @@ async def _answer(
     ws: Workspace,
     thread: WebThreadRow,
     message: WebMessageRow,
+    *,
+    role: WebRoleName = "member",
 ) -> list[Event]:
     async with factory() as session:
         principal = await principal_of(
-            session, ws.person, "visitor" if ws.person.kind == "visitor" else "member"
+            session, ws.person, "visitor" if ws.person.kind == "visitor" else role
         )
     stream = turns.start(person=ws.person, principal=principal, thread=thread, message=message)
     events = [event async for _, event in stream.segment(0)]
@@ -174,6 +178,60 @@ async def test_a_turn_streams_its_answer_and_saves_it(
     assert (reply.role, reply.status, reply.content) == ("assistant", "done", AGENT_TEXT)
     assert str(reply.id) == done["message"]["id"], "the saved reply is the one streamed"
     assert turns.streams.running(thread.id) is None, "the stream closes with the turn"
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_an_admins_turn_found_held_after_admission_says_so(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    held: bool,
+) -> None:
+    """The chat is about another member's private workflow, which only an admin may see."""
+    ws = await funded_workspace(db_session_factory, platform="web")
+    async with db_session_factory.begin() as session:
+        tenant = await tenants.get_tenant(session, ws.tenant_id)
+        workflow = await workflows.create_workflow(
+            session,
+            tenant_id=tenant.id,
+            owner_account_id=(await make_account(session, tenant=tenant)).id,
+            name="Month end",
+            spec={},
+        )
+        thread = await chat_store.create_thread(
+            session,
+            tenant_id=ws.tenant_id,
+            person_id=ws.person.id,
+            agent_id=AGENT_ID,
+            agent_name=DEFAULT_AGENT_NAME,
+            title="New chat",
+            subject={"kind": "workflow", "id": str(workflow.id)},
+        )
+        message, _ = await chat_store.insert_user_message(
+            session,
+            tenant_id=ws.tenant_id,
+            thread_id=thread.id,
+            message_id=uuid.uuid4(),
+            content="hi",
+            blocks=WebMessageBlocks(),
+        )
+    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    sent: list[str] = []
+    run = turns_module.run_prepared_turn
+
+    async def reads(*args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs["user_message"])
+        return await run(*args, **kwargs)
+
+    if held:
+        bind = turns_module.bind_session
+        monkeypatch.setattr(turns_module, "bind_session", holds_an_admins_turn(bind))
+    monkeypatch.setattr(turns_module, "run_prepared_turn", reads)
+    with one_session():
+        await _answer(turns, db_session_factory, ws, thread, message, role="admin")
+    (words,) = sent
+    told = '"effective_role":"user"' in words.replace(" ", ""), "Month end" in words
+    assert told == ((True, False) if held else (False, True))
 
 
 @pytest.mark.parametrize(

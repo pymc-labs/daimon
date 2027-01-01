@@ -61,6 +61,7 @@ from daimon.testing.db_faults import MARK_TURN, connection_refused, database_ref
 from daimon.testing.factories import make_dm_conversation, make_tenant, make_thread_session
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.turn_fakes import binds
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import text
@@ -404,7 +405,7 @@ async def _run_continuation_and_capture_controls(
     ):
         resolve_agent.return_value = _AGENT_ID
         resolve_env.return_value = _ENV_ID
-        bind.return_value = _prepared_turn(account_id=requester.account_id)
+        bind.side_effect = binds(_prepared_turn(account_id=requester.account_id))
         run_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id="sess_continuation_entry",
@@ -930,9 +931,8 @@ async def _run_continuation_with_card_intent(
     ):
         resolve_agent.return_value = _AGENT_ID
         resolve_env.return_value = _ENV_ID
-        bind.return_value = replace(
-            _prepared_turn(account_id=requester.account_id), mapping_id=record and record.id
-        )
+        prepared = _prepared_turn(account_id=requester.account_id)
+        bind.side_effect = binds(replace(prepared, mapping_id=record and record.id))
         run_turn.side_effect = run_action
         try:
             await app._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
@@ -1503,7 +1503,7 @@ async def test_continuation_turn_admin_cards_read_no_agent_source(
     ):
         resolve_agent.return_value = _AGENT_ID
         resolve_env.return_value = _ENV_ID
-        bind.return_value = _prepared_turn(account_id=requester.account_id)
+        bind.side_effect = binds(_prepared_turn(account_id=requester.account_id))
         run_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id="sess_continuation_entry",

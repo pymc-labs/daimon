@@ -285,11 +285,10 @@ from daimon.core.continuity.continuation import (
     load_asking_agent_id,
 )
 from daimon.core.continuity.messages import (
-    access_changed,
-    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
+    render_turn_busy,
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.credential_requests import SLACK_ACTION_ID as SLACK_CREDENTIAL_ACTION_ID
@@ -380,7 +379,9 @@ from daimon.core.turn.thread_queue import (
 from daimon.core.turn_keys import answering_env_sha256, list_mounted_key_names
 from daimon.core.turn_origin import (
     build_handoff_notice,
+    origin_stamp,
     render_turn_origin,
+    sender_foreign,
     turn_origin,
 )
 from daimon.core.turn_queue import TurnQueue
@@ -2877,7 +2878,6 @@ class SlackApp:
                     ),
                 )
             return
-        is_admin = admission.is_admin
         if admission.config.agent_name is not None:
             self._processing.set_responder(
                 (team_id, channel, thread_id), admission.config.agent_name
@@ -2944,8 +2944,8 @@ class SlackApp:
             thread_ts=thread_id,
             cancel=cancel_event,
             author_id=str(event.get("user") or ""),
-            requester_is_admin=is_admin,
-            requester_foreign=standing.foreign,
+            requester_is_admin=admission.is_admin,
+            requester_foreign=sender_foreign(admission, foreign=standing.foreign),
             notify_on_completion=admission.shown("completion_pings", "slack"),
             card_timer=admission.shown("card_timer", "slack"),
             trigger_ts=str(event.get("_reaction_ts") or event.get("ts") or "") or None,
@@ -3109,13 +3109,9 @@ class SlackApp:
                 # the change around it would answer as one agent inside
                 # another agent's workspace, so no turn runs here -- the
                 # person is told the in-flight message finishes first and the
-                # switch takes effect at their next message. Changed access has
-                # no switch to announce: the person is asked to send again.
-                busy_text = (
-                    render_access_changed_try_again()
-                    if access_changed(busy.pending_reasons)
-                    else render_current_work_must_finish(admission.agent.name, handoff=True)
-                )
+                # switch takes effect at their next message. Without a switch
+                # `render_turn_busy` says what else it waits for.
+                busy_text = render_turn_busy(admission.agent.name, busy.pending_reasons)
                 if lifecycle.status_ts is not None:
                     await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
                         channel=channel,
@@ -3163,6 +3159,10 @@ class SlackApp:
                 else:
                     await lifecycle.post_notice(explanation, blocks=hand_over or None, neutral=True)
                 return
+            # From here the turn is what preparation decided, which may have held it since.
+            admission = prepared.admission
+            lifecycle.requester_is_admin = admission.is_admin
+            lifecycle.requester_foreign = sender_foreign(admission, foreign=standing.foreign)
             ma_session_id = prepared.ma_session_id
             watermark = prepared.watermark
             reused = prepared.reused
@@ -3246,7 +3246,7 @@ class SlackApp:
                             thread_ts=thread_id,
                         ),
                         author_id=author_id,
-                        is_admin=is_admin,
+                        is_admin=admission.is_admin,
                         author_name=author_name,
                         proxy=proxy_ctx,
                         key_names=key_names,
@@ -3258,7 +3258,7 @@ class SlackApp:
                     thread_ts=thread_id,
                     user_query=user_text,
                     author_id=author_id,
-                    is_admin=is_admin,
+                    is_admin=admission.is_admin,
                     author_name=author_name,
                     proxy=proxy_ctx,
                     key_names=key_names,
@@ -3277,7 +3277,7 @@ class SlackApp:
                     watermark_ts=watermark,
                     user_query=user_text,
                     author_id=author_id,
-                    is_admin=is_admin,
+                    is_admin=admission.is_admin,
                     author_name=author_name,
                     proxy=proxy_ctx,
                     key_names=key_names,
@@ -3329,11 +3329,11 @@ class SlackApp:
                 return (
                     render_turn_origin(
                         recovery_origin,
-                        **backend_facts(admission),
+                        **backend_facts(prepared.admission),
                         responder_handle=responder_handle(self.runtime.settings),
                         responder_account=account,
                         session_state=session_state,
-                        effective_is_admin=admission.is_admin,
+                        effective_is_admin=prepared.admission.is_admin,
                     )
                     + "\n"
                     + full_message
@@ -3354,8 +3354,8 @@ class SlackApp:
                     thread_ts=thread_id,
                     cancel=cancel,
                     author_id=str(event.get("user") or ""),
-                    requester_is_admin=is_admin,
-                    requester_foreign=standing.foreign,
+                    requester_is_admin=admission.is_admin,
+                    requester_foreign=sender_foreign(admission, foreign=standing.foreign),
                     notify_on_completion=admission.shown("completion_pings", "slack"),
                     card_timer=admission.shown("card_timer", "slack"),
                     trigger_ts=str(event.get("_reaction_ts") or event.get("ts") or "") or None,
@@ -3418,8 +3418,8 @@ class SlackApp:
             try:
                 async with turn_origin(
                     self.runtime.sessionmaker,
+                    **origin_stamp(prepared),
                     tenant_id=tenant_id,
-                    account_id=admission.account_id,
                     platform="slack",
                     parent_channel_id=channel,
                     thread_id=thread_id,
@@ -3428,9 +3428,6 @@ class SlackApp:
                     responder_name=admission.config.agent_name or agent.name,
                     configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
                     configuration_target_name=admission.config.configuration_target_name,
-                    role=Role.ADMIN if admission.is_platform_admin else Role.USER,
-                    sender_foreign=admission.hold is not None and admission.hold.client,
-                    shared_channel=admission.shared_channel,
                     platform_channel_id=channel,
                     platform_message_id=str(event.get("ts") or "") or None,
                 ) as origin:
@@ -3444,11 +3441,11 @@ class SlackApp:
                         user_message=(
                             render_turn_origin(
                                 origin,
-                                **backend_facts(admission),
+                                **backend_facts(prepared.admission),
                                 responder_handle=responder_handle(self.runtime.settings),
                                 responder_account=account,
                                 session_state=session_state,
-                                effective_is_admin=admission.is_admin,
+                                effective_is_admin=prepared.admission.is_admin,
                             )
                             + "\n"
                             + user_message
@@ -3832,6 +3829,8 @@ class SlackApp:
                     causes=backend_refusal_causes(exc),
                 )
             raise
+        # From here the turn is what preparation decided, which may have held it since.
+        follow_admission = follow_prepared.admission
         async with self.runtime.sessionmaker() as intent_session:
             card_intent = await create_turn_card_intent(
                 intent_session,
@@ -3885,7 +3884,7 @@ class SlackApp:
             cancel=follow_cancel,
             author_id=row.requester_external_user_id,
             requester_is_admin=follow_admission.is_admin,
-            requester_foreign=standing.foreign,
+            requester_foreign=sender_foreign(follow_admission, foreign=standing.foreign),
             notify_on_completion=follow_admission.shown("completion_pings", "slack"),
             card_timer=follow_admission.shown("card_timer", "slack"),
             agent_name=follow_admission.display_name(follow_admission.agent.name),
@@ -3948,11 +3947,11 @@ class SlackApp:
             return (
                 render_turn_origin(
                     recovery_origin,
-                    **backend_facts(follow_admission),
+                    **backend_facts(follow_prepared.admission),
                     responder_handle=responder_handle(self.runtime.settings),
                     responder_account=account,
                     handoff=handoff_notice,
-                    effective_is_admin=follow_admission.is_admin,
+                    effective_is_admin=follow_prepared.admission.is_admin,
                 )
                 + "\n"
                 + seed_user_message
@@ -3977,7 +3976,7 @@ class SlackApp:
                 cancel=cancel,
                 author_id=row.requester_external_user_id,
                 requester_is_admin=follow_admission.is_admin,
-                requester_foreign=standing.foreign,
+                requester_foreign=sender_foreign(follow_admission, foreign=standing.foreign),
                 notify_on_completion=follow_admission.shown("completion_pings", "slack"),
                 card_timer=follow_admission.shown("card_timer", "slack"),
                 agent_name=follow_admission.display_name(follow_admission.agent.name),
@@ -4029,9 +4028,9 @@ class SlackApp:
             async with (
                 turn_origin(
                     self.runtime.sessionmaker,
+                    **origin_stamp(follow_prepared),
                     attended=continuation_attended(row),
                     tenant_id=tenant_id,
-                    account_id=follow_admission.account_id,
                     platform="slack",
                     parent_channel_id=channel,
                     thread_id=thread_id,
@@ -4042,10 +4041,6 @@ class SlackApp:
                         follow_admission.config.configuration_target_ma_agent_id
                     ),
                     configuration_target_name=(follow_admission.config.configuration_target_name),
-                    role=Role.ADMIN if follow_admission.is_platform_admin else Role.USER,
-                    sender_foreign=follow_admission.hold is not None
-                    and follow_admission.hold.client,
-                    shared_channel=follow_admission.shared_channel,
                     is_setup=follow_admission.config.thread_binding_kind == "setup",
                     platform_channel_id=channel,
                 ) as follow_origin,
@@ -4076,11 +4071,11 @@ class SlackApp:
                     user_message=(
                         render_turn_origin(
                             follow_origin,
-                            **backend_facts(follow_admission),
+                            **backend_facts(follow_prepared.admission),
                             responder_handle=responder_handle(self.runtime.settings),
                             responder_account=account,
                             handoff=handoff_notice,
-                            effective_is_admin=follow_admission.is_admin,
+                            effective_is_admin=follow_prepared.admission.is_admin,
                         )
                         + "\n"
                         + seed_user_message

@@ -1,8 +1,13 @@
 """Execution origins remain distinct and are removed when execution ends."""
 
+import ast
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from daimon.core._models import PendingSkillAdd
@@ -11,6 +16,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_one
 from daimon.core.features.tool_gate import connections_open
+from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import github_grant_proposals
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.pending_skill_adds import (
@@ -20,18 +26,23 @@ from daimon.core.stores.pending_skill_adds import (
     record_pending_skill_add,
 )
 from daimon.core.stores.turn_origins import get_active_origin, update_origin_target
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.prepare import PreparedTurn
+from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import (
     MAX_REQUESTED_WORK_CHARS,
     HandoffNotice,
     PageOrigin,
     ResponderAccount,
     SessionState,
+    origin_stamp,
     render_turn_origin,
     turn_origin,
 )
 from daimon.core.web_links import TenantLinks, WebLinks
 from daimon.core.workflows.context import SelectedNode, WorkflowContext
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent, ma_environment
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -976,3 +987,106 @@ def test_render_turn_origin_when_a_workflow_is_open_names_it_and_the_selected_no
     assert "workflow" not in render_turn_origin(_origin(), effective_is_admin=False).replace(
         "workflow-authoring", ""
     ), "an ordinary turn says nothing about workflows"
+
+
+@pytest.mark.parametrize("client", [True, False], ids=["client", "shared room"])
+def test_an_admin_found_held_after_admission_is_stamped_and_told_as_held(client: bool) -> None:
+    """Deciding again adds the hold and keeps the admin flags of the first admission."""
+    first = Admission(
+        account_id=uuid.uuid4(),
+        agent=ma_agent(),
+        environment=ma_environment(),
+        config=ResolvedConfig(),
+        is_platform_admin=True,
+        effective_is_admin=True,
+    )
+
+    def prepared(admission: Admission) -> PreparedTurn:
+        return cast("PreparedTurn", SimpleNamespace(admission=admission))
+
+    guest = origin_stamp(prepared(first), foreign=True)
+    assert (guest["role"], guest["sender_foreign"]) == (Role.ADMIN, True), "a Teams guest's grant"
+    before = origin_stamp(prepared(first))
+    assert first.is_admin and (before["role"], before["sender_foreign"]) == (Role.ADMIN, False)
+    hold = TurnHold("slack", "C1", client=client)
+    held = replace(first, hold=hold, shared_channel=True)
+    after = origin_stamp(prepared(held))
+    assert after == {
+        "account_id": first.account_id,
+        "role": Role.USER if client else Role.ADMIN,
+        "sender_foreign": client,
+        "shared_channel": True,
+    }
+    assert not held.is_admin
+    told = render_turn_origin(_origin(**after), effective_is_admin=held.is_admin)
+    assert _controls(told)["effective_role"] == "user"
+
+
+@pytest.mark.parametrize(
+    ("asker", "client", "stamped"),
+    [
+        pytest.param({"role": Role.USER}, False, (Role.USER, False), id="a user asks"),
+        pytest.param(
+            {"role": Role.USER, "sender_foreign": True},
+            False,
+            (Role.USER, True),
+            id="a foreign person asks",
+        ),
+        pytest.param({"role": Role.ADMIN}, False, (Role.ADMIN, False), id="an admin asks"),
+        pytest.param({"role": Role.ADMIN}, True, (Role.USER, True), id="the helper is held"),
+    ],
+)
+def test_a_helpers_origin_never_says_more_than_its_askers(
+    asker: dict[str, object], client: bool, stamped: tuple[Role, bool]
+) -> None:
+    """The helper is admitted again, here as an admin's: its own answer alone is not enough."""
+    helper = Admission(
+        account_id=uuid.uuid4(),
+        agent=ma_agent(),
+        environment=ma_environment(),
+        config=ResolvedConfig(),
+        is_platform_admin=True,
+        effective_is_admin=True,
+        hold=TurnHold("slack", "C1", client=True) if client else None,
+    )
+    prepared = cast("PreparedTurn", SimpleNamespace(admission=helper))
+    stamp = origin_stamp(prepared, asker=_origin(**asker))
+    assert (stamp["role"], stamp["sender_foreign"]) == stamped
+
+
+def test_every_turn_stamps_its_origin_from_the_admission_it_was_prepared_with() -> None:
+    """Preparation decides a turn's admission again, and its credential is signed from that one.
+    Tools decide access from the origin, so no caller names these facts itself. The one that
+    does, `provider_origin`, runs inside the prepared turn and holds no `PreparedTurn`."""
+    packages = Path(__file__).resolve().parents[2]
+    facts = {"account_id", "role", "sender_foreign", "shared_channel"}
+    stamped: list[str] = []
+    by_hand: dict[str, set[str | None]] = {}
+    for path in (*packages.glob("*/daimon/**/*.py"), *packages.glob("adapters/*/daimon/**/*.py")):
+        source = path.read_text()
+        if "turn_origin(" not in source:
+            continue
+        for call in ast.walk(ast.parse(source)):
+            if not isinstance(call, ast.Call):
+                continue
+            if not (isinstance(call.func, ast.Name) and call.func.id == "turn_origin"):
+                continue
+            where = path.relative_to(packages).as_posix()
+            spread = [ast.unparse(k.value) for k in call.keywords if k.arg is None]
+            named = facts & {k.arg for k in call.keywords}
+            if named or not any(value.startswith("origin_stamp(") for value in spread):
+                by_hand[where] = named
+            else:
+                stamped.append(where)
+    assert by_hand == {"core/daimon/core/turn/unattended.py": facts}
+    assert sorted(stamped) == [
+        "adapters/discord/daimon/adapters/discord/bot.py",
+        "adapters/discord/daimon/adapters/discord/bot.py",
+        "adapters/slack/daimon/adapters/slack/app.py",
+        "adapters/slack/daimon/adapters/slack/app.py",
+        "adapters/teams/daimon/adapters/teams/app.py",
+        "adapters/web/daimon/adapters/web/turns.py",
+        "core/daimon/core/direct_messages.py",
+        "core/daimon/core/evals/runner/turns.py",
+        "core/daimon/core/helpers.py",
+    ]

@@ -66,6 +66,7 @@ from daimon.core.turn_origin import turn_origin as real_turn_origin
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import mock_settings
+from daimon.testing.turn_fakes import binds
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
@@ -200,9 +201,7 @@ def _prepared_turn(
     *, continuity: ContinuityOutcome, mapping_id: uuid.UUID | None = None
 ) -> PreparedTurn:
     """A `PreparedTurn` whose only load-bearing field for these tests is
-    `continuity` -- `admission` is never read by real code once
-    `run_prepared_turn` itself is mocked, so a bare placeholder is enough to
-    satisfy the frozen dataclass's constructor."""
+    `continuity`; `binds` puts the turn's own admission in."""
     return PreparedTurn(
         admission=MagicMock(spec=Admission),
         ma_session_id="sess_continuity_test",
@@ -455,7 +454,7 @@ async def test_is_setup_is_false_for_a_handoff_binding(
     ):
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id=prepared.ma_session_id,
@@ -519,7 +518,7 @@ async def test_replaced_leaves_the_reply_as_the_agents_text(
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.side_effect = _run_turn_revealing_answer(
             RunOutcome(
                 state=TurnState(),
@@ -589,7 +588,7 @@ async def test_replaced_with_no_answer_posts_no_summary_message(
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id=prepared.ma_session_id,
@@ -662,7 +661,7 @@ async def test_outcome_replaced_after_loss_leaves_the_reply_as_the_agents_text(
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.side_effect = _run_turn_revealing_answer(
             RunOutcome(
                 state=TurnState(),
@@ -731,7 +730,7 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id=prepared.ma_session_id,
@@ -762,6 +761,11 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
             "uat-agent takes over from your next message here.\n"
             "The message I'm working on now finishes with me.",
         ),
+        (
+            "session_active",
+            "Daimon is still working in this conversation.\n"
+            "Wait for it to finish, then @mention Daimon.",
+        ),
         *(
             (
                 reason,
@@ -771,7 +775,7 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
             for reason in sorted(ACCESS_CHANGED_REASONS)
         ),
     ],
-    ids=["agent_identity", *sorted(ACCESS_CHANGED_REASONS)],
+    ids=["agent_identity", "session_active", *sorted(ACCESS_CHANGED_REASONS)],
 )
 async def test_session_busy_renders_must_finish_copy_and_does_not_run_turn(
     db_session: AsyncSession,
@@ -938,7 +942,7 @@ async def test_the_turn_marker_is_cleared_before_continuations_are_dispatched(
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.side_effect = _recording_turn
 
         await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
@@ -1045,7 +1049,7 @@ async def test_the_dispatcher_is_told_a_turn_is_running_when_the_row_still_says_
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.side_effect = _run_turn_revealing_answer(
             RunOutcome(
                 state=TurnState(),
@@ -1119,7 +1123,7 @@ async def test_mention_turn_admin_cards_read_no_agent_source(
     ):
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
-        mock_bind_session.return_value = prepared
+        mock_bind_session.side_effect = binds(prepared)
         mock_run_prepared_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id=prepared.ma_session_id,

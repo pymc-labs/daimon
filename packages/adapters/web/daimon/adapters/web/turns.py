@@ -109,7 +109,7 @@ from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.slots import holding, release_turn_slot, wait_for_slot
 from daimon.core.turn.state import ToolUseBlock
-from daimon.core.turn_origin import PageOrigin, render_turn_origin, turn_origin
+from daimon.core.turn_origin import PageOrigin, origin_stamp, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.untrusted import render_untrusted
 from daimon.core.web_identity import WebPrincipal, place_of, thread_key, with_spend_person
@@ -604,6 +604,8 @@ class WebTurns:
                 ),
             )
             return
+        # From here the turn is what preparation decided, which may have held it since.
+        admission = prepared.admission
         if prepared.mapping_id is not None:
             await write_turn_marker(
                 self.sessionmaker,
@@ -626,19 +628,16 @@ class WebTurns:
         own_words = None if message.blocks.from_page or wake else message.content
         async with turn_origin(
             self.sessionmaker,
+            **origin_stamp(prepared),
             tenant_id=tenant_id,
-            account_id=admission.account_id,
             platform="web",
             parent_channel_id=place,
             thread_id=key,
             responder_ma_agent_id=str(admission.agent.id),
             responder_name=config.agent_name or admission.agent.name,
-            role=principal.role,
             configuration_target_ma_agent_id=config.configuration_target_ma_agent_id,
             configuration_target_name=config.configuration_target_name,
             is_setup=config.thread_binding_kind == "setup",
-            sender_foreign=admission.hold is not None and admission.hold.client,
-            shared_channel=admission.shared_channel,
             attended=_attended(wake, queued) is not False,
             message_text=own_words,
             platform_channel_id=key,
@@ -647,12 +646,12 @@ class WebTurns:
             continued = prepared.continuity.state == "continued"
             controls = render_turn_origin(
                 origin,
-                **backend_facts(admission),
-                effective_is_admin=admission.is_admin,
+                **backend_facts(prepared.admission),
+                effective_is_admin=prepared.admission.is_admin,
                 session_state=None if continued else prepared.continuity.session_state(),
                 page=await self._page_of(thread),
                 workflow=await self._workflow_context(
-                    thread, admission.account_id, principal.role is Role.ADMIN, selected_node
+                    thread, admission.account_id, prepared.admission.is_admin, selected_node
                 ),
             )
 

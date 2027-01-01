@@ -14,8 +14,10 @@ session-preparation/compat pipeline (covered at the core level).
 
 from __future__ import annotations
 
+import asyncio
 import types
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
@@ -36,6 +38,7 @@ from daimon.core.ma_resolver import ResolverCache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import tenant_ledger
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
+from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.errors import (
     SessionAgentMismatch,
@@ -51,6 +54,7 @@ from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import mock_settings
+from daimon.testing.turn_fakes import binds, holds_an_admins_turn
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -436,7 +440,7 @@ async def test_is_setup_false_for_a_handoff_binding(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",
@@ -451,6 +455,73 @@ async def test_is_setup_false_for_a_handoff_binding(
     assert spy.call_args.kwargs["is_setup"] is False, (
         "a handoff binding must not read as a setup conversation"
     )
+
+
+@patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
+@patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
+@patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
+@patch("daimon.adapters.discord.bot.build_context_xml", new_callable=AsyncMock)
+@patch("daimon.adapters.discord.bot.build_delta_xml", new_callable=AsyncMock)
+@pytest.mark.parametrize("reused", [True, False], ids=["continued", "new session"])
+async def test_an_admins_turn_found_held_after_admission_says_so(
+    mock_build_delta_xml: AsyncMock,
+    mock_build_context_xml: AsyncMock,
+    mock_resolve_config: AsyncMock,
+    mock_resolve_env: AsyncMock,
+    mock_resolve_agent: AsyncMock,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    reused: bool,
+) -> None:
+    """The message, its rebuild after a dead session and both cards go by what preparation
+    decided: `is_admin` on the message decides what the agent may tell in this channel."""
+    asked = [mock_build_delta_xml, mock_build_context_xml]
+    for build in asked:
+        build.return_value = ("<user_query>hello</user_query>", [])
+    guild_id = "700000031"
+    await _seed_tenant(db_session, guild_id=guild_id)
+    mock_resolve_config.return_value = _stub_resolved_config()
+    mock_resolve_agent.return_value = "ag_test"
+    mock_resolve_env.return_value = "env_test"
+    agent = ma_agent()
+
+    def _agents_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=agent.model_dump(mode="json"))
+
+    runtime = _make_runtime(db_session_factory, anthropic=build_stub_anthropic(_agents_handler))
+    bot = make_bot(runtime)
+    message = _make_thread_message(guild_id=int(guild_id))
+    message.author = MagicMock(spec=discord.Member)
+    message.author.bot, message.author.id, message.author.roles = False, 111, []
+    message.guild.owner_id, message.author.guild = 111, message.guild
+    cards: list[bool] = []
+    controls: list[str] = []
+
+    async def bind(_deps: Any, admission: Admission, **_kwargs: Any) -> PreparedTurn:
+        prepared = _make_prepared_turn(
+            continuity=ContinuityOutcome(), account_id=admission.account_id, mapping_id=uuid.uuid4()
+        )
+        watermark = "41" if reused else None
+        return replace(prepared, admission=admission, reused=reused, watermark=watermark)
+
+    async def run(*_args: Any, **kwargs: Any) -> RunOutcome:
+        controls.append(kwargs["user_message"])
+        controls.append(await kwargs["reseed_user_message"]())
+        cards.append(kwargs["lifecycle"].requester_is_admin)
+        cards.append(kwargs["recovery_lifecycle"](asyncio.Event()).requester_is_admin)
+        return _run_outcome(state=TurnState(), mapping_id=None)
+
+    with (
+        patch("daimon.adapters.discord.bot.bind_session", holds_an_admins_turn(bind)),
+        patch("daimon.adapters.discord.bot.run_prepared_turn", run),
+    ):
+        await bot.on_message(message)
+
+    told = [call.kwargs["is_admin"] for build in asked for call in build.call_args_list]
+    assert told == [False, False], "the message sent and its rebuild"
+    assert len(controls) == 2
+    assert all('"effective_role":"user"' in text.replace(" ", "") for text in controls)
+    assert cards == [False, False]
 
 
 @pytest.mark.parametrize(
@@ -500,7 +571,7 @@ async def test_outcome_replaced_after_loss_leaves_the_reply_as_the_agents_text(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",
@@ -552,7 +623,7 @@ async def test_ordinary_turn_posts_no_system_message(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",
@@ -601,7 +672,7 @@ async def test_pending_change_posts_must_finish_copy_after_the_answer(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",
@@ -657,7 +728,7 @@ async def test_replaced_leaves_the_reply_as_the_agents_text_and_tells_the_agent(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",
@@ -719,7 +790,7 @@ async def test_replaced_with_no_answer_posts_no_summary_message(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",
@@ -785,20 +856,38 @@ async def test_session_busy_posts_must_finish_copy_and_runs_no_turn(
     await _assert_no_recoverable_cards(db_session_factory)
 
 
-@pytest.mark.parametrize("reason", sorted(ACCESS_CHANGED_REASONS))
+@pytest.mark.parametrize(
+    ("reason", "said"),
+    [
+        *(
+            (
+                reason,
+                "This channel's access settings changed while I was getting ready.\n"
+                "Send your message again and I'll answer under the new settings.",
+            )
+            for reason in sorted(ACCESS_CHANGED_REASONS)
+        ),
+        (
+            "session_active",
+            "Daimon is still working in this conversation.\n"
+            "Wait for it to finish, then @mention Daimon.",
+        ),
+    ],
+)
 @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
-async def test_session_busy_for_changed_access_says_to_send_again(
+async def test_session_busy_without_a_new_agent_names_no_takeover(
     mock_resolve_config: AsyncMock,
     mock_resolve_env: AsyncMock,
     mock_resolve_agent: AsyncMock,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     reason: str,
+    said: str,
 ) -> None:
     """A seal landing while the turn is prepared, or a session running under another hold of
-    the room, defers it; the copy asks for a resend and names no takeover."""
+    the room, asks for a resend; another turn still running says to wait."""
     guild_id = "700000011"
     await _seed_tenant(db_session, guild_id=guild_id)
     mock_resolve_config.return_value = _stub_resolved_config()
@@ -825,10 +914,7 @@ async def test_session_busy_for_changed_access_says_to_send_again(
         for c in message.channel.send.return_value.edit.call_args_list
         if c.kwargs.get("view") is not None
     ]
-    assert (
-        "This channel's access settings changed while I was getting ready.\n"
-        "Send your message again and I'll answer under the new settings."
-    ) in edited, edited
+    assert said in edited, edited
     await _assert_no_recoverable_cards(db_session_factory)
 
 
@@ -885,7 +971,7 @@ async def test_mention_turn_admin_settings_card_reads_no_agent_source(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            return_value=prepared,
+            side_effect=binds(prepared),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn",

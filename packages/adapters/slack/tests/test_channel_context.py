@@ -457,6 +457,7 @@ async def _first_turn(
         reused=False,
         continuity=ContinuityOutcome(),
         session_ref=None,
+        admission=admission,
     )
 
     @asynccontextmanager

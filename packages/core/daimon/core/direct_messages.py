@@ -134,6 +134,7 @@ from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import (
     HandoffNotice,
     build_handoff_notice,
+    origin_stamp,
     render_turn_origin,
     turn_origin,
 )
@@ -920,17 +921,14 @@ async def _run_admitted_dm_turn(
         destination if destination is not None else nullcontext(),
         turn_origin(
             deps.sessionmaker,
+            **origin_stamp(prepared),
             tenant_id=tenant_id,
-            account_id=prepared.admission.account_id,
             platform=platform,
             parent_channel_id=parent_channel_id,
             thread_id=scope_id,
             responder_ma_agent_id=prepared.admission.agent.id,
             responder_name=prepared.admission.agent.name,
-            role=Role.ADMIN if prepared.admission.is_platform_admin else Role.USER,
             attended=origin != "routine" and (continues is None or not unattended),
-            sender_foreign=prepared.admission.hold is not None and prepared.admission.hold.client,
-            shared_channel=prepared.admission.shared_channel,
             platform_channel_id=platform_channel_id,
             platform_message_id=platform_message_id,
             own_dm_reach=own_dm_reach,

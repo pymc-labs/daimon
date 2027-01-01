@@ -265,6 +265,11 @@ async def test_a_previous_agent_whose_record_is_gone_still_gets_the_notice(
             "Agent takes over from your next message here.\n"
             "The message I'm working on now finishes with me.",
         ),
+        (
+            "session_active",
+            "Daimon is still working in this conversation.\n"
+            "Wait for it to finish, then @mention Daimon.",
+        ),
         *(
             (
                 reason,
@@ -274,7 +279,7 @@ async def test_a_previous_agent_whose_record_is_gone_still_gets_the_notice(
             for reason in sorted(ACCESS_CHANGED_REASONS)
         ),
     ],
-    ids=["agent_identity", *sorted(ACCESS_CHANGED_REASONS)],
+    ids=["agent_identity", "session_active", *sorted(ACCESS_CHANGED_REASONS)],
 )
 async def test_a_busy_refusal_names_a_takeover_only_when_the_agent_changes(
     db_session_factory: async_sessionmaker[AsyncSession], reason: str, expected: str
@@ -309,10 +314,7 @@ async def test_queued_work_refused_for_changed_access_is_not_told_to_send_again(
     text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
         busy, ma_agent(name="Agent"), direct_chat=False, tenant_id=TENANT, queued=True
     )
-    assert text == (
-        "Agent takes over from your next message here.\n"
-        "The message I'm working on now finishes with me."
-    )
+    assert text == "Daimon is still working in this conversation."
     assert actions == ()
 
 
