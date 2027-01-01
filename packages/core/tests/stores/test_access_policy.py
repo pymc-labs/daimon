@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import re
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
@@ -30,6 +32,8 @@ from daimon.core.purge import purge_account
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
+    PolicyBase,
+    PolicyBusyError,
     PolicyMovedOn,
     clear_access_policy,
     load_access_policy,
@@ -42,8 +46,11 @@ from daimon.core.stores.agent_rename import rename_policy_keys
 from daimon.core.team_rooms import TeamRoomTarget, set_team_room
 from daimon.core.workspace_settings import set_invokers
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from ..conftest import wait_for_pg_blocker
 
 
 async def test_tenant_without_a_policy_row_gets_the_open_default(db_session: AsyncSession) -> None:
@@ -696,6 +703,384 @@ async def test_a_saved_policy_with_old_spaces_settings_reads_and_saves_back_unch
     )
     db_session.expire_all()
     assert (await _stored(db_session, tenant_id))["spaces"] == OLD_SPACES
+
+
+def _answers_with(agent: str, **extra: object) -> TenantAccessPolicy:
+    """A policy that names `agent` in both places a rename moves."""
+    return TenantAccessPolicy.model_validate(
+        {
+            "agent_rules": {agent: {"runs_in": ["C1"]}},
+            "spaces": {"guests": {"member_roles": ["301"], "agent": agent}},
+            **extra,
+        }
+    )
+
+
+async def _named_agents(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> tuple[list[str], str, list[tuple[int, str | None]]]:
+    """The agents of `agent_rules`, the Space's agent and the numbered writes, as committed."""
+    async with sessions() as s:
+        rules, answerer = (
+            await s.execute(
+                text(
+                    "SELECT ARRAY(SELECT jsonb_object_keys(policy->'agent_rules')),"
+                    " policy->'spaces'->'guests'->>'agent'"
+                    " FROM tenant_access_policies WHERE tenant_id = :t"
+                ),
+                {"t": tenant_id},
+            )
+        ).one()
+        revisions = await s.execute(
+            text("SELECT rev, why FROM access_policy_revisions WHERE tenant_id = :t ORDER BY rev"),
+            {"t": tenant_id},
+        )
+        return rules, answerer, [(r.rev, r.why) for r in revisions]
+
+
+async def _named_helper(sessions: async_sessionmaker[AsyncSession]) -> tuple[uuid.UUID, PolicyBase]:
+    async with sessions.begin() as s:
+        tenant_id = (await make_tenant(s)).id
+        s.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
+        await set_access_policy(s, tenant_id=tenant_id, policy=_answers_with("helper"), why="start")
+    async with sessions() as s:
+        return tenant_id, (await load_access_policy_and_revision(s, tenant_id=tenant_id))[1]
+
+
+async def _backend(session: AsyncSession) -> int:
+    return (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+
+
+@asynccontextmanager
+async def _edit_past_its_check(
+    sessions: async_sessionmaker[AsyncSession],
+    edit: AsyncSession,
+    tenant_id: uuid.UUID,
+    base: PolicyBase,
+) -> AsyncIterator[asyncio.Task[int]]:
+    """A set stopped between its check and its write by a held room-facts row, which a team
+    room change writes; it goes on when this ends. It holds no lock of the policy row yet."""
+    async with sessions() as facts:
+        await facts.execute(
+            select(DiscordAudienceState.tenant_id)
+            .where(DiscordAudienceState.tenant_id == tenant_id)
+            .with_for_update()
+        )
+        editor = await _backend(edit)
+        editing = asyncio.create_task(
+            set_access_policy(
+                edit,
+                tenant_id=tenant_id,
+                policy=_answers_with("helper", team_room_ids=["1001"]),
+                base=base,
+                why="edit",
+            )
+        )
+        await wait_for_pg_blocker(
+            sessions,
+            blocker=await _backend(facts),
+            waiter=editor,
+            work=editing,
+            boundary="the edit to pass its base check",
+        )
+        yield editing
+
+
+async def test_a_rename_that_commits_between_an_edit_s_check_and_its_write_is_kept(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _named_helper(sessions)
+
+    async with sessions() as edit:
+        async with (
+            _edit_past_its_check(sessions, edit, tenant_id, base) as editing,
+            hang_limit("the rename to commit"),
+            sessions.begin() as rename,
+        ):
+            assert await rename_policy_keys(
+                rename, tenant_id=tenant_id, old="helper", new="assistant"
+            ) == ["agent_rules", "spaces"]
+        with pytest.raises(PolicyMovedOn) as moved:
+            await editing
+        assert (moved.value.base, moved.value.now) == (1, 2)
+        await edit.rollback()
+
+    assert await _named_agents(sessions, tenant_id) == (
+        ["assistant"],
+        "assistant",
+        [(1, "start"), (2, "agent helper renamed to assistant")],
+    )
+    _, facts, _ = await _committed_state(sessions, tenant_id)
+    assert facts == (True, 4), "the refused edit's team room change is undone with it"
+
+
+async def test_a_rename_there_and_back_refuses_an_edit_that_waits_behind_it(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    """The stored settings read the same again, but at revision 3, not the edit's 1."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _named_helper(sessions)
+
+    async with sessions() as edit, sessions() as back:
+        editor = await _backend(edit)
+        async with (
+            _edit_past_its_check(sessions, edit, tenant_id, base) as editing,
+            hang_limit("both renames"),
+        ):
+            async with sessions.begin() as there:
+                await rename_policy_keys(there, tenant_id=tenant_id, old="helper", new="assistant")
+            await rename_policy_keys(back, tenant_id=tenant_id, old="assistant", new="helper")
+        await wait_for_pg_blocker(
+            sessions,
+            blocker=await _backend(back),
+            waiter=editor,
+            work=editing,
+            boundary="the edit to wait for the second rename",
+        )
+        await back.commit()
+        with pytest.raises(PolicyMovedOn) as moved:
+            await editing
+        assert (moved.value.base, moved.value.now) == (1, 3)
+
+    assert await _named_agents(sessions, tenant_id) == (
+        ["helper"],
+        "helper",
+        [
+            (1, "start"),
+            (2, "agent helper renamed to assistant"),
+            (3, "agent assistant renamed to helper"),
+        ],
+    )
+
+
+async def _row_version(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[str, str]:
+    row = await session.execute(
+        text(
+            "SELECT xmin::text AS xmin, ctid::text AS ctid"
+            " FROM tenant_access_policies WHERE tenant_id = :t"
+        ),
+        {"t": tenant_id},
+    )
+    xmin, ctid = row.one()
+    return xmin, ctid
+
+
+async def _refused_when(
+    session: AsyncSession, change: str, between: str
+) -> tuple[uuid.UUID, tuple[str, str], PolicyMovedOn]:
+    """An edit that is refused because its own transaction runs `between` after its check: it
+    drops a team room, which writes the room facts just before the policy, and a trigger there
+    runs the statement. The tenant, the row's version as the edit read it and the refusal."""
+    tenant_id = (await make_tenant(session)).id
+    await set_access_policy(
+        session, tenant_id=tenant_id, policy=_answers_with("helper", team_room_ids=["1001"])
+    )
+    session.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
+    await session.flush()
+    _, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+    await session.execute(
+        text(
+            "CREATE FUNCTION between_check_and_write() RETURNS trigger LANGUAGE plpgsql"
+            f" AS $$ BEGIN {between}; RETURN NULL; END $$"
+        )
+    )
+    await session.execute(
+        text(
+            "CREATE TRIGGER between_check_and_write AFTER UPDATE ON discord_audience_state"
+            " FOR EACH ROW EXECUTE FUNCTION between_check_and_write()"
+        )
+    )
+    checked = await _row_version(session, tenant_id)
+    with pytest.raises(PolicyMovedOn) as moved:
+        if change == "set":
+            await set_access_policy(
+                session, tenant_id=tenant_id, policy=_answers_with("helper"), base=base
+            )
+        else:
+            await clear_access_policy(session, tenant_id=tenant_id, base=base)
+    assert (await _stored(session, tenant_id))["team_room_ids"] == ["1001"]
+    return tenant_id, checked, moved.value
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("change", ["set", "clear"])
+async def test_an_update_by_the_edit_s_own_transaction_after_its_check_refuses_it(
+    db_session: AsyncSession, change: str
+) -> None:
+    """Two updates by one transaction can share their `xmin`; only `ctid` tells them apart."""
+    tenant_id, checked, _ = await _refused_when(
+        db_session,
+        change,
+        "UPDATE tenant_access_policies SET updated_at = now() WHERE tenant_id = NEW.tenant_id",
+    )
+    updated = await _row_version(db_session, tenant_id)
+    assert updated[0] == checked[0], "the same transaction"
+    assert updated[1] != checked[1], "another version of the row"
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("change", ["set", "clear"])
+async def test_a_revision_numbered_after_an_edit_s_check_refuses_it(
+    db_session: AsyncSession, change: str
+) -> None:
+    """PostgreSQL can give a later version of the row the `xmin` and `ctid` of an earlier one;
+    the revisions numbered between them still tell."""
+    tenant_id, checked, moved = await _refused_when(
+        db_session,
+        change,
+        "INSERT INTO access_policy_revisions (tenant_id, rev) VALUES (NEW.tenant_id, 2)",
+    )
+    assert (moved.base, moved.now) == (1, 2)
+    assert await _row_version(db_session, tenant_id) == checked, "the same version of the row"
+
+
+@pytest.mark.parametrize("change", ["set", "clear"])
+async def test_an_edit_of_a_policy_that_holds_a_long_decimal_is_not_refused(
+    db_session: AsyncSession, change: str
+) -> None:
+    """PostgreSQL keeps every digit; Python reads the number back rounded."""
+    tenant_id = await _old_row(
+        db_session,
+        {
+            "spaces": {"team": {"member_roles": ["301"], "integrations": "LONG"}},
+            "space_order": ["team"],
+        },
+    )
+    await db_session.execute(
+        text(
+            "UPDATE tenant_access_policies"
+            " SET policy = replace(policy::text, '\"LONG\"', '0.1234567890123456789')::jsonb"
+        )
+    )
+    loaded, base = await load_access_policy_and_revision(db_session, tenant_id=tenant_id)
+    assert loaded.spaces["team"]["integrations"] == 0.12345678901234568
+
+    if change == "set":
+        wanted = loaded.model_copy(update={"invoker_user_ids": ("u2",)})
+        assert (
+            await set_access_policy(db_session, tenant_id=tenant_id, policy=wanted, base=base) == 1
+        )
+        assert (await _stored(db_session, tenant_id))["invoker_user_ids"] == ["u2"]
+    else:
+        assert await clear_access_policy(db_session, tenant_id=tenant_id, base=base)
+        assert await load_access_policy(db_session, tenant_id=tenant_id) == OPEN_ACCESS_POLICY
+
+
+async def test_a_rename_that_starts_after_an_edit_s_write_waits_and_moves_what_it_stored(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _named_helper(sessions)
+
+    async with sessions() as edit, sessions() as rename:
+        await set_access_policy(
+            edit,
+            tenant_id=tenant_id,
+            policy=_answers_with("helper", invoker_user_ids=["u2"]),
+            base=base,
+            why="edit",
+        )
+        renaming = asyncio.create_task(
+            rename_policy_keys(rename, tenant_id=tenant_id, old="helper", new="assistant")
+        )
+        await wait_for_pg_blocker(
+            sessions,
+            blocker=await _backend(edit),
+            work=renaming,
+            boundary="the rename to wait for the edit",
+        )
+        await edit.commit()
+        assert await renaming == ["agent_rules", "spaces"]
+        await rename.commit()
+
+    assert await _named_agents(sessions, tenant_id) == (
+        ["assistant"],
+        "assistant",
+        [(1, "start"), (2, "edit"), (3, "agent helper renamed to assistant")],
+    )
+    async with sessions() as s:
+        assert (await _stored(s, tenant_id))["invoker_user_ids"] == ["u2"], "the edit's own change"
+
+
+@pytest.mark.parametrize("renamed", ["before the edit", "while the edit waits"])
+@pytest.mark.parametrize("change", ["set", "clear"])
+async def test_an_edit_that_starts_during_a_rename_waits_and_is_refused(
+    db_committing_engine: AsyncEngine, db_clean: None, change: str, renamed: str
+) -> None:
+    """The waiting edit already holds the workspace row, and numbering the rename's revision
+    checks its key to that row: "while the edit waits" shows the two do not deadlock."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _named_helper(sessions)
+
+    async with sessions() as rename, sessions() as edit:
+
+        async def move() -> None:
+            assert await rename_policy_keys(
+                rename, tenant_id=tenant_id, old="helper", new="assistant"
+            ) == ["agent_rules", "spaces"]
+
+        if renamed == "before the edit":
+            await move()
+        else:  # the rename's own first statement
+            await rename.execute(
+                text("SELECT policy FROM tenant_access_policies WHERE tenant_id = :t FOR UPDATE"),
+                {"t": tenant_id},
+            )
+        editing = asyncio.create_task(
+            set_access_policy(edit, tenant_id=tenant_id, policy=_answers_with("helper"), base=base)
+            if change == "set"
+            else clear_access_policy(edit, tenant_id=tenant_id, base=base)
+        )
+        await wait_for_pg_blocker(
+            sessions,
+            blocker=await _backend(rename),
+            work=editing,
+            boundary="the edit to wait for the rename",
+        )
+        if renamed == "while the edit waits":
+            await move()
+        await rename.commit()
+        with pytest.raises(PolicyMovedOn) as moved:
+            await editing
+        assert (moved.value.base, moved.value.now) == (1, 2)
+        await edit.commit()
+
+    assert await _named_agents(sessions, tenant_id) == (
+        ["assistant"],
+        "assistant",
+        [(1, "start"), (2, "agent helper renamed to assistant")],
+    )
+
+
+async def test_two_first_edits_of_a_workspace_without_a_policy_store_one(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    """No policy row exists to lock: the policy write lock and the workspace row order them."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as s:
+        tenant_id = (await make_tenant(s)).id
+    async with sessions() as s:
+        _, base = await load_access_policy_and_revision(s, tenant_id=tenant_id)
+    assert base == PolicyBase(rev=0, digest="none")
+    late = TenantAccessPolicy(invoker_user_ids=("u2",))
+
+    async with sessions() as first, sessions() as second:
+        assert (
+            await set_access_policy(
+                first, tenant_id=tenant_id, policy=_answers_with("helper"), base=base, why="first"
+            )
+            == 1
+        )
+        with pytest.raises(PolicyBusyError):
+            await set_access_policy(second, tenant_id=tenant_id, policy=late, base=base)
+        await second.rollback()
+        await first.commit()
+        with pytest.raises(PolicyMovedOn) as moved:
+            await set_access_policy(second, tenant_id=tenant_id, policy=late, base=base)
+        assert (moved.value.base, moved.value.now) == (0, 1)
+
+    assert await _named_agents(sessions, tenant_id) == (["helper"], "helper", [(1, "first")])
 
 
 ADMIN = Subject(is_admin=True, operator=True, platform_user_id="700000000000000111")

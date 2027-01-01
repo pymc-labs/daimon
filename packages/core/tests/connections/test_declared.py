@@ -38,6 +38,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy_and_revision,
     set_access_policy,
 )
+from daimon.core.stores.agent_rename import rename_policy_keys
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -45,8 +46,10 @@ from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspac
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import OwnCard
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.shared_helpers import settings as make_settings
 from pydantic import JsonValue
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -491,6 +494,42 @@ async def test_a_spaces_file_read_before_a_share_does_not_undo_it(place: Place) 
         async with place.deps.sessions.begin() as session:
             await _apply(place, session, read_first=True)
     assert await place.entries() == {"north": ("ledger",), "south": ()}
+
+
+async def test_a_share_during_an_agent_rename_waits_and_keeps_the_rename(place: Place) -> None:
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    async with place.deps.sessions.begin() as session:
+        policy = await load_access_policy(session, tenant_id=place.tenant_id)
+        north = {**policy.spaces["north"], "agent": "helper"}
+        await set_access_policy(
+            session,
+            tenant_id=place.tenant_id,
+            policy=policy.model_copy(update={"spaces": {**policy.spaces, "north": north}}),
+        )
+
+    async with place.deps.sessions() as rename:
+        assert await rename_policy_keys(
+            rename, tenant_id=place.tenant_id, old="helper", new="assistant"
+        ) == ["spaces"]
+        pressed = asyncio.create_task(_stop_or_share(place, share=True))
+        # Asked on the rename's own session: this pool has two connections, both in use.
+        waiting = text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks"
+            " WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        async with hang_limit("the share to wait for the rename"):
+            while not await rename.scalar(waiting):
+                assert not pressed.done(), pressed.result()
+                await asyncio.sleep(0)
+        await rename.commit()
+
+    assert await pressed == Refused(
+        "The access settings changed at the same moment. Nothing changed. Try again."
+    )
+    async with place.deps.sessions() as session:
+        policy = await load_access_policy(session, tenant_id=place.tenant_id)
+    assert policy.spaces["north"]["agent"] == "assistant"
+    assert await place.entries() == {"north": (), "south": ()}
 
 
 async def test_a_share_rewrites_only_its_own_entry(place: Place) -> None:
