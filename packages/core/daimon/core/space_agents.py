@@ -1,7 +1,8 @@
 """An agent that answers a saved Space's name is not archived.
 
 A Space whose name reaches no agent gives its people no answer, and an archive can't be
-undone. Every archive asks here, through the lookup a turn uses, as its last wait.
+undone. Every archive asks here, through the lookup a turn uses, as its last wait. A person
+is refused; Daimon's own clean-up keeps the agent and says why.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from collections.abc import Mapping, Sequence
 
 from anthropic import AsyncAnthropic
 from daimon.core.errors import UserFacingError
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import find_agent_id_cached, new_resolver_cache
 from daimon.core.spaces import SpaceSpec
 from daimon.core.stores.access_policy import (
@@ -18,6 +20,7 @@ from daimon.core.stores.access_policy import (
     compiled_spaces,
     load_access_policy,
 )
+from mux.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _SETTINGS_UNREADABLE = (
@@ -41,10 +44,14 @@ class AgentNamedBySpace(UserFacingError):
 
     @property
     def answers_for(self) -> str:
+        return f"It answers for the {self.space_list}"
+
+    @property
+    def space_list(self) -> str:
         quoted = [f"'{space}'" for space in self.spaces]
         if len(quoted) == 1:
-            return f"It answers for the Space {quoted[0]}"
-        return f"It answers for the Spaces {', '.join(quoted[:-1])} and {quoted[-1]}"
+            return f"Space {quoted[0]}"
+        return f"Spaces {', '.join(quoted[:-1])} and {quoted[-1]}"
 
 
 async def load_saved_spaces(
@@ -101,3 +108,41 @@ async def refuse_archive_of_a_spaces_agent(
     )
     if answered:
         raise AgentNamedBySpace(answered)
+
+
+async def why_cleanup_keeps_agent(
+    client: AsyncAnthropic,
+    agent_id: str,
+    *,
+    tenant_id: uuid.UUID,
+    records: async_sessionmaker[AsyncSession],
+    kept: str,
+    then: str,
+) -> str | None:
+    """What an operator reads when Daimon's own clean-up must keep the agent; None when it may
+    go. `kept` names the agent, `then` says how to run the clean-up again.
+
+    It asks what a person's archive asks, also on a dry run. Call it right before the archive."""
+    try:
+        spaces = await load_saved_spaces(records, tenant_id=tenant_id)
+        await refuse_archive_of_a_spaces_agent(
+            client, spaces, agent_id, tenant_id=tenant_id, records=records
+        )
+    except AgentNamedBySpace as why:
+        uses = "uses" if len(why.spaces) == 1 else "use"
+        reason = f"the {why.space_list} {uses} it. {why.step}"
+    except AccessPolicyUnreadable:
+        reason = "the access settings could not be read, so a Space may use it. Fix them"
+    except ProviderError:
+        # Only a record stored here raises this: Anthropic's own errors stop the clean-up.
+        reason = "an agent stored here could not be read, so a Space may use this one. Fix it"
+    else:
+        return None
+    return f"Kept {kept}: {reason}, then {then}."
+
+
+def run_defaults_again(tenant_id: uuid.UUID) -> str:
+    """How the defaults run again: the command reaches only the local workspace."""
+    if tenant_id == derive_tenant_uuid(platform="cli", workspace_id="local"):
+        return "run `daimon defaults apply` again"
+    return "restart Daimon"

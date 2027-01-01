@@ -60,6 +60,7 @@ from daimon.core.stores.seeded_skills import list_seeded_skill_names
 from mux.errors import ScopeViolation
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 skills_app = typer.Typer(help="Skills: sync, add, list, get, delete.")
 
@@ -139,7 +140,7 @@ async def sync_skills(
     for col in ("name", "action", "anthropic_id", "error"):
         table.add_column(col)
     for o in outcomes:
-        table.add_row(o.name, o.action.value, o.anthropic_id or "", o.error or "")
+        table.add_row(Text(o.name), o.action.value, o.anthropic_id or "", Text(o.error or ""))
     console.print(table)
 
 
@@ -272,9 +273,9 @@ async def sync_agent(
         details.add_column("identifier")
         details.add_column("reason")
         for url, reason in report.skipped_repos:
-            details.add_row("skipped-repo", url, reason)
+            details.add_row("skipped-repo", Text(url), Text(reason))
         for name, reason in report.failed_uploads:
-            details.add_row("failed-upload", name, reason)
+            details.add_row("failed-upload", Text(name), Text(reason))
         console.print(details)
 
 

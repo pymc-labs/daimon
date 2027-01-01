@@ -1,9 +1,9 @@
 """Removed-YAML detection for each resource type.
 
-Sweep reads the MA API directly (list-then-filter) with no DB reads; the one
-DB fact the skill sweep needs, which skills a channel rule adds, is read by
-the caller and passed in. The YAML validation in apply.py is the guard
-against unsafe sweeps.
+Sweep reads the MA API directly (list-then-filter). The agent sweep also asks
+whether an agent answers for a saved Space; the one DB fact the skill sweep
+needs, which skills a channel rule adds, is read by the caller and passed in.
+The YAML validation in apply.py is the guard against unsafe sweeps.
 
 Per main-design 'Delete vs archive on MA':
 - Agents: MA archive only (no hard delete).
@@ -35,7 +35,7 @@ from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, archive_environment
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
 
@@ -57,7 +57,13 @@ async def sweep_removed_agents(
     present_names: set[str],
     tenant_id: uuid.UUID,
     dry_run: bool,
+    records: async_sessionmaker[AsyncSession],
 ) -> list[ResourceOutcome]:
+    """Archive the seeded agents that left the tree. One that answers for a saved Space, or
+    may, is kept and reported as deferred; the next apply asks again."""
+    # Inline import: this module imports this package.
+    from daimon.core.space_agents import run_defaults_again, why_cleanup_keeps_agent
+
     all_agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     outcomes: list[ResourceOutcome] = []
     for ag in all_agents:
@@ -67,12 +73,30 @@ async def sweep_removed_agents(
         if name in present_names or is_renamed_seeded_agent(ag.metadata):
             # The renamed seeded agent is spared: see `LEGACY_BUILTIN_AGENT_NAME`.
             continue
-        if dry_run:
+        kept = await why_cleanup_keeps_agent(
+            client,
+            ag.id,
+            tenant_id=tenant_id,
+            records=records,
+            kept=name,
+            then=run_defaults_again(tenant_id),
+        )
+        if kept is not None:
+            _log.warning(
+                "defaults.sweep_agent_kept", tenant_id=str(tenant_id), name=name, reason=kept
+            )
             outcomes.append(
-                ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
+                ResourceOutcome(
+                    kind="agent",
+                    name=name,
+                    action=Action.DEFERRED,
+                    anthropic_id=ag.id,
+                    error=kept,
+                )
             )
             continue
-        await archive_agent(client, ag.id, scope=resource_scope(tenant_id=str(tenant_id)))
+        if not dry_run:
+            await archive_agent(client, ag.id, scope=resource_scope(tenant_id=str(tenant_id)))
         outcomes.append(
             ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
         )
