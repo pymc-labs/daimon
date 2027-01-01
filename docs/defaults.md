@@ -119,7 +119,6 @@ Daimon.
 | --- | --- | --- | --- |
 | `workspace-write` | `workspace-writer` | Google binding | Gmail send and draft, Drive create, copy and rename, Docs edits, Calendar create and update |
 | `slides-workflow` | `workspace-writer` | Google binding | Copy a named template or edit a named deck, then render changed slides to check them |
-| `toggl-edits` | `time-editor` | `TOGGL_API_TOKEN` | Edit stopped Toggl entries for a named member, up to 365 days old |
 | `image-workflow` | `image-maker` | `OPENAI_API_KEY` | Generate or edit one PNG into the reply's outputs directory |
 | `lead-intake` | none | none | Classify enquiries and draft replies for [lead intake](lead-intake.md) |
 
@@ -131,7 +130,7 @@ daimon agents create defaults/agents-optional/workspace-writer.yaml
 daimon agents bind-google workspace-writer <shared-email> --scopes <scope>...
 ```
 
-Collect Toggl and OpenAI keys with `request_agent_key`. The specs hold no
+Collect the OpenAI key with `request_agent_key`. The specs hold no
 credentials and attach nothing on their own.
 
 A Google binding uses `credentials.google_user_json` when its email matches

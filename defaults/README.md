@@ -62,19 +62,12 @@ default Daimon agent.
 and PNG rendering for `workspace-writer`. Rendered slides must be inspected before
 completion. It shares the same short-lived Google binding as Workspace writes.
 
-`toggl-edits` provides named-member update and bulk edits of stopped entries on
-`time-editor`, with Reports-verified ownership and no key-owner fallback or admin
-operations. Queries cover today minus 365 days through today, using UTC date
-bounds. Running entries, very recent edits missing from Reports, and older entries
-are unsupported. Running timers must be stopped in Toggl itself because a shared
-key cannot verify their owner through Reports.
-
 `image-workflow` generates and edits images through OpenAI and validates PNG
 attachments in the reply's outputs directory, using a limited project key on `image-maker`.
 The retired optional Gemini Imagen endpoint is refused.
 
-Opt-in agent specs live in `agents-optional/workspace-writer.yaml`,
-`agents-optional/time-editor.yaml` and `agents-optional/image-maker.yaml`. After
+Opt-in agent specs live in `agents-optional/workspace-writer.yaml` and
+`agents-optional/image-maker.yaml`. After
 applying the default skill library, create each with `daimon agents create <path>`.
 They are not auto-created and carry no credentials. Restrict their audience before
 binding Google or collecting keys; every user of an agent can use its credentials.
@@ -94,6 +87,5 @@ Google tokens last about one hour; their handoff passes through the session
 transcript. Workspace and Slides skills provide exact quoted heredocs that send the
 token on script stdin; the scripts do not accept token arguments or save tokens.
 Workspace Drive operations and template copying opt into Shared Drive support.
-Toggl ownership preflight uses workspace Reports v3 rather than a key-owner-only
-read. `sync_workflow_runtime.py --check` fails on missing skill folders, and tests
+`sync_workflow_runtime.py --check` fails on missing skill folders, and tests
 enforce byte-identical runtime copies.

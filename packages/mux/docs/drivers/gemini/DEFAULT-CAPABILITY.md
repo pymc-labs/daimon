@@ -4,9 +4,9 @@ Gemini's supplementary F1 adapter is explicitly selected through
 `replay_default_capability`. It constructs only an offline driver and in-memory
 resources; no key discovery, SDK client or live invocation is installed.
 
-F1 currently returns typed `ADAPTER_DEPENDENCY` before provisioning. The full
-authored default includes the complete `pymc-artifact-style` skill, with binary
-fonts/images beyond native inline limits. The driver supports an explicit
+F1 currently returns typed `ADAPTER_DEPENDENCY` before provisioning: the
+authenticated `daimon-mcp` server needs a credential resolver. A skill may carry
+binary fonts and images beyond native inline limits. For those the driver supports an explicit
 `skill_bundle_publisher` implementing `SkillBundlePublisher`: it receives every
 original file byte and returns a `GCSBundleDeployment` for a versioned directory.
 The receipt binds tenant, account, provider account, version and the exact sorted
@@ -31,11 +31,10 @@ UTF-8 root SKILL.md, safe canonical paths and no file/directory collisions.
 The host must supply an authorized, idempotent publisher, immutable retention
 and provider-readable GCS access; the driver discovers no bucket/credentials
 and does not make content public. Its receipt is the publisher's attestation,
-not an independent remote download verification. Offline tests carry all twelve
-real default bundles byte-for-byte through a scripted publisher and the actual
+not an independent remote download verification. Offline tests carry the
+real default bundles and a large binary one byte-for-byte through a scripted publisher and the actual
 SDK over MockTransport. They certify compiler/pin behavior, not a live GCS
-deployment. F1's adapter supplies no publisher, so its dependency remains
-honest. A text-only subset never establishes full default parity.
+deployment. F1's adapter supplies no publisher. A text-only subset never establishes full default parity.
 
 The Gemini API supports remote MCP over streamable HTTP, with optional headers
 (`source-G-runtime.txt:587-613`), and filesystem-native skills under

@@ -28,6 +28,7 @@ from mux.errors import OperationConflict, ProviderError, ScopeViolation, Unsuppo
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
 from mux.testing.isolated_sdk import AmbientSDKConfigurationError, build_gemini_client
+from mux.testing.skill_bundles import LARGE_SKILL_NAME, large_skill_files
 from pydantic import BaseModel, JsonValue
 
 SCOPE = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="allowed")
@@ -139,6 +140,17 @@ def defaults() -> dict[str, SkillUpload]:
     }
 
 
+@pytest.fixture
+def large() -> SkillUpload:
+    return SkillUpload(
+        display_title=LARGE_SKILL_NAME,
+        files=tuple(
+            SkillUploadFile(path=path, content=content)
+            for path, content in sorted(large_skill_files().items())
+        ),
+    )
+
+
 class OfflinePublisher:
     """Scripted storage adapter, explicitly not evidence of a live deployment."""
 
@@ -212,8 +224,8 @@ async def session(ma: GeminiManagedAgents, pins: tuple[SkillRef, ...], *, key: s
 
 
 @pytest.mark.asyncio
-async def test_all_twelve_full_default_bundles_reach_sdk_as_pinned_gcs_directories(
-    defaults: dict[str, SkillUpload],
+async def test_full_default_and_large_bundles_reach_sdk_as_pinned_gcs_directories(
+    defaults: dict[str, SkillUpload], large: SkillUpload
 ) -> None:
     publisher, storage = OfflinePublisher(), MemoryStorage()
     captured: list[httpx.Request] = []
@@ -243,26 +255,27 @@ async def test_all_twelve_full_default_bundles_reach_sdk_as_pinned_gcs_directori
         async with client.aio:
             ma = driver(SDKTransport(client), storage, publisher)
             pins: list[SkillRef] = []
-            for name, bundle in defaults.items():
+            for name, bundle in (defaults | {LARGE_SKILL_NAME: large}).items():
                 skill = await ma.skills.create(SCOPE, bundle, key=name)
                 assert skill.latest_version is not None
                 pins.append(skill.latest_version)
             assert len(pins) == len(publisher.calls) == 12
             assert captured == []  # Native Interactions I/O starts at the turn.
-            assert (
-                sum(len(file.content) for file in defaults["pymc-artifact-style"].files)
-                > MAX_BUNDLE_BYTES
-            )
+            assert sum(len(file.content) for file in large.files) > MAX_BUNDLE_BYTES
             expected: list[JsonValue] = []
             for pin, (scope, account, version, original) in zip(pins, publisher.calls, strict=True):
                 assert scope == SCOPE and account == "project" and version == pin.version
                 uri = f"gs://offline-bundles/t/a/{version}/"
                 directory = ROOT / "defaults/skills" / str(original.display_title)
-                assert publisher.contents[uri] == {
-                    path.relative_to(directory).as_posix(): path.read_bytes()
-                    for path in directory.rglob("*")
-                    if path.is_file()
-                }
+                assert publisher.contents[uri] == (
+                    large_skill_files()
+                    if original.display_title == LARGE_SKILL_NAME
+                    else {
+                        path.relative_to(directory).as_posix(): path.read_bytes()
+                        for path in directory.rglob("*")
+                        if path.is_file()
+                    }
+                )
                 expected.append(
                     {"type": "gcs", "source": uri, "target": f".agents/skills/{pin.id}"}
                 )
@@ -281,11 +294,11 @@ async def test_all_twelve_full_default_bundles_reach_sdk_as_pinned_gcs_directori
 
 @pytest.mark.asyncio
 async def test_publish_pins_old_bytes_and_idempotent_replay_does_not_republish(
-    defaults: dict[str, SkillUpload],
+    large: SkillUpload,
 ) -> None:
     publisher, transport, storage = OfflinePublisher(), FakeTransport(), MemoryStorage()
     ma = driver(transport, storage, publisher)
-    original = defaults["pymc-artifact-style"]
+    original = large
     skill = await ma.skills.create(SCOPE, original, key="create")
     assert skill.latest_version is not None
     assert await ma.skills.create(SCOPE, original, key="create") == skill
@@ -336,7 +349,7 @@ async def test_publish_pins_old_bytes_and_idempotent_replay_does_not_republish(
     ],
 )
 async def test_bad_publisher_receipt_never_acknowledges_a_skill(
-    defaults: dict[str, SkillUpload],
+    large: SkillUpload,
     changes: dict[str, object],
     error: type[Exception],
 ) -> None:
@@ -344,19 +357,19 @@ async def test_bad_publisher_receipt_never_acknowledges_a_skill(
     publisher.receipt_changes = changes
     ma = driver(transport, storage, publisher)
     with pytest.raises(error):
-        await ma.skills.create(SCOPE, defaults["pymc-artifact-style"], key="bad")
+        await ma.skills.create(SCOPE, large, key="bad")
     async with storage.transaction() as records:
         assert not records.skills and not records.creations
     assert transport.requests == []
 
 
 @pytest.mark.asyncio
-async def test_unconfigured_full_default_is_a_typed_dependency_before_io(
-    defaults: dict[str, SkillUpload],
+async def test_unconfigured_large_skill_is_a_typed_dependency_before_io(
+    large: SkillUpload,
 ) -> None:
     ma = driver(FakeTransport(), MemoryStorage(), None)
     with pytest.raises(UnsupportedCapability, match="skill_bundle_gcs_deployment"):
-        await ma.skills.create(SCOPE, defaults["pymc-artifact-style"], key="no-publisher")
+        await ma.skills.create(SCOPE, large, key="no-publisher")
 
 
 @pytest.mark.parametrize(
@@ -405,11 +418,11 @@ def test_publisher_uri_refuses_credentials_and_ambiguous_paths(source: str) -> N
 
 @pytest.mark.asyncio
 async def test_persisted_receipt_tampering_refuses_before_native_io(
-    defaults: dict[str, SkillUpload],
+    large: SkillUpload,
 ) -> None:
     publisher, storage, transport = OfflinePublisher(), MemoryStorage(), FakeTransport()
     ma = driver(transport, storage, publisher)
-    skill = await ma.skills.create(SCOPE, defaults["pymc-artifact-style"], key="create")
+    skill = await ma.skills.create(SCOPE, large, key="create")
     assert skill.latest_version is not None and skill.latest_version.version is not None
     version = skill.latest_version.version
     async with storage.transaction() as records:
@@ -424,7 +437,7 @@ async def test_persisted_receipt_tampering_refuses_before_native_io(
 
 @pytest.mark.asyncio
 async def test_publisher_failure_rolls_back_without_acknowledgement(
-    defaults: dict[str, SkillUpload],
+    large: SkillUpload,
 ) -> None:
     class FailingPublisher(OfflinePublisher):
         async def publish(
@@ -435,7 +448,7 @@ async def test_publisher_failure_rolls_back_without_acknowledgement(
     storage, transport = MemoryStorage(), FakeTransport()
     ma = driver(transport, storage, FailingPublisher())
     with pytest.raises(ProviderError):
-        await ma.skills.create(SCOPE, defaults["pymc-artifact-style"], key="failed")
+        await ma.skills.create(SCOPE, large, key="failed")
     async with storage.transaction() as records:
         assert not records.skills and not records.creations
     assert not transport.requests

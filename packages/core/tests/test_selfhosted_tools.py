@@ -736,8 +736,6 @@ async def test_real_shipped_daimon_agent_builds_with_the_open_office_skills() ->
     assert {skill.name for skill in tools.skills} == {ref.id for ref in (*own, *teams)}
     assert {"open-docx", "open-pptx", "open-xlsx"} <= {skill.name for skill in tools.skills}
     assert "marimo_notebooks" in {skill.name for skill in tools.skills}
-    art = next(skill for skill in tools.skills if skill.name == "pymc-artifact-style")
-    assert art.binary_files, "the real artwork/font assets must reach the harness"
     for skill in tools.skills:
         assert skill.sha256 and "SKILL.md" in skill.files
 

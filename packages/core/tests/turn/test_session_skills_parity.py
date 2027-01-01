@@ -116,28 +116,23 @@ def test_the_skills_a_gemini_capture_keeps_are_the_ones_its_session_installs() -
     """Capture reads a skill's measured size; mux reads its bytes. Both keep the same
     skills, and each spends the same inline bytes: a kept large skill really uploads."""
     import uuid
-    from pathlib import Path
 
     from daimon.core.turn.session_skills import fitting_skills, measure_archive, skill_spend
     from mux.contracts.ids import SkillRef
     from mux.drivers.gemini.bundles import MAX_BUNDLE_BYTES
+    from mux.testing.skill_bundles import large_skill_files
 
     mib, head = 1024 * 1024, b"---\nname: s\ndescription: Fixture.\n---\n"
-    style = Path(__file__).parents[4] / "defaults/skills/pymc-artifact-style"
     shapes = {
         "text": {"SKILL.md": head, "ref.md": b"a" * 1_000_000},
-        "default": {
-            p.relative_to(style).as_posix(): p.read_bytes()
-            for p in sorted(style.rglob("*"))
-            if p.is_file()
-        },
+        "assets": large_skill_files(),
         "binary": {"SKILL.md": head + b"b" * 200_000, "f.ttf": b"\xff" * (3 * mib)},
         "big_manifest": {"SKILL.md": head + b"m" * mib, "f.bin": b"\xff" * mib},
         "binary_manifest": {"SKILL.md": head + b"\xff", "f.bin": b"\xff" * (3 * mib)},
         "over_cap": {"SKILL.md": head, "f.bin": b"\xff" * (29 * mib)},
         "many_files": {"SKILL.md": head, **{f"f{i}.bin": b"\xff" for i in range(256)}},
     }
-    kept = {"text", "default", "binary"}
+    kept = {"text", "assets", "binary"}
     profile = PROFILES["gemini.inline_reuse"]
     tenant = uuid.uuid4()
     sizes = {(sid, "1"): measure_archive(tenant, sid, "1", _zip(f)) for sid, f in shapes.items()}
@@ -145,7 +140,7 @@ def test_the_skills_a_gemini_capture_keeps_are_the_ones_its_session_installs() -
         spend = skill_spend(profile, sizes[(sid, "1")])
         assert spend == _mux_spend(files), sid
         assert (spend is not None) == (sid in kept), sid
-    assert sum(map(len, shapes["default"].values())) > 4 * mib, "the default agent's own"
+    assert sum(map(len, shapes["assets"].values())) > 4 * mib, "many fonts, far past inline"
     # Together: the kept set fits mux's shared inline cap, and the next one would not.
     pins = tuple(SkillRef(id=sid, version="1") for sid in shapes)
     session = fitting_skills(profile, pins, sizes)

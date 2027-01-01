@@ -284,8 +284,6 @@ skills:
   - type: custom
     skill_id: workspace-setup
   - type: custom
-    skill_id: pymc-artifact-style
-  - type: custom
     skill_id: data-ingestion
   - type: custom
     skill_id: data-validation

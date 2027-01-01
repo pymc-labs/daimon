@@ -26,7 +26,7 @@ const LINKS = new Map<string, Link>([
       "data-validation": fromRepo("acme/mmm-skills", "skills/data-validation", 3),
       "exploratory-data-analysis": fromRepo("acme/shared-skills", "skills/exploratory-data-analysis", 70),
       "warehouse-pulls": fromRepo("acme/mmm-skills", "skills/warehouse-pulls", 3),
-      "pymc-artifact-style": { origin: "library", updated_at: ago(400) },
+      "chart-style": { origin: "library", updated_at: ago(400) },
       "pymc-marketing": { origin: "external", updated_at: ago(40) },
       "eda-storytelling": { origin: "external", updated_at: ago(300) },
     },

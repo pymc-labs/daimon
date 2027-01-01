@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from daimon.core.defaults.loader import (
     load_agent_specs,
     load_environment_specs,
     load_platform_skills,
+    load_retired_skill_names,
     load_skill_paths,
     load_skill_spec,
     load_system_config,
@@ -263,3 +265,20 @@ def test_parse_skill_frontmatter_does_not_enforce_dirname(tmp_path: Path) -> Non
     # tmp_path name != "differentname" — but no error, unlike load_skill_spec
     spec, body = parse_skill_frontmatter(skill_md)
     assert spec.name == "differentname"
+
+
+def test_the_shipped_defaults_carry_nothing_of_one_company() -> None:
+    root = Path(__file__).parents[4] / "defaults"
+    named = re.compile(rb"pymc[ -]labs", re.IGNORECASE)
+    assert [
+        str(path.relative_to(root))
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and named.search(path.read_bytes())
+    ] == []
+    agents = load_agent_specs(root / "agents") + load_agent_specs(root / "agents-optional")
+    held = {skill.skill_id for agent in agents for skill in agent.skills or ()}
+    assert not held & {"pymc-artifact-style", "toggl-edits"}
+    assert "time-editor" not in {agent.name for agent in agents}
+    shipped = {path.name for path in load_skill_paths(root / "skills")}
+    assert {"pymc-artifact-style", "toggl-edits"} <= load_retired_skill_names(root / "skills")
+    assert not shipped & {"pymc-artifact-style", "toggl-edits"}

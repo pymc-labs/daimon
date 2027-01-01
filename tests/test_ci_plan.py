@@ -783,9 +783,6 @@ def test_every_test_folder_has_a_destination() -> None:
 #: Test files no pytest run in ci.yml reaches, and why. Tests marked `contract` are
 #: contract.yml's, which a person starts.
 _FILES_NOT_IN_CI: dict[str, str] = {
-    "defaults/skills/pymc-artifact-style/lint/test_publish_lint.py": (
-        "a script, not pytest: the lint job runs it"
-    ),
     "tests/judge/test_manual.py": "replays recorded transcripts through a paid judge, by hand",
     "tests/platform_contract/test_platform_validators.py": (
         "sends payloads to the real Slack and Discord with QA bot tokens, by hand"
@@ -983,12 +980,6 @@ def test_a_slow_run_of_a_folder_covers_its_files() -> None:
     path = "tests/unit/test_sample.py"
     source = "pytestmark = pytest.mark.slow\ndef test_case(): ..."
     assert _why_not_run(path, source, {"tests"}, {"tests/unit"}) is None
-
-
-def test_lint_job_runs_the_artifact_self_test() -> None:
-    path = "defaults/skills/pymc-artifact-style/lint/test_publish_lint.py"
-    assert path in _FILES_NOT_IN_CI
-    assert any(path in step.get("run", "").split() for step in _ci()["lint"]["steps"])
 
 
 def test_every_test_file_is_run_or_named() -> None:

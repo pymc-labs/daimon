@@ -45,6 +45,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import ScopeViolation
+from mux.testing.skill_bundles import large_skill_files
 from sqlalchemy import event
 from structlog.testing import capture_logs
 
@@ -1481,11 +1482,10 @@ async def test_a_real_turn_revokes_its_credential_however_it_ends(template, monk
             if source["target"].startswith(".agents/skills/")
         }
         assert len(mounted) == len(CUSTOM), "every custom skill is listed in its environment"
-        style = Path(__file__).parents[4] / "defaults/skills/pymc-artifact-style"
         assets = {
-            p.relative_to(style).as_posix(): p.stat().st_size
-            for p in style.rglob("*")
-            if p.is_file() and p.name != "SKILL.md"
+            path: len(content)
+            for path, content in large_skill_files().items()
+            if path != "SKILL.md"
         }
         (uploaded,) = {p.split("/")[2] for p in _uploaded(calls)}
         assert uploaded in mounted

@@ -1267,7 +1267,6 @@
   "tests/write_workflows/test_images.py": 0.17,
   "tests/write_workflows/test_packaging.py": 0.36,
   "tests/write_workflows/test_slides.py": 0.09,
-  "tests/write_workflows/test_toggl.py": 0.14,
   "tests/write_workflows/test_workspace.py": 0.08
  },
  "discord": {

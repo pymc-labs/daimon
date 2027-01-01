@@ -4,6 +4,7 @@ import io
 import json
 import re
 import shutil
+import uuid
 import zipfile
 from datetime import UTC, datetime
 from functools import partial
@@ -23,7 +24,7 @@ from daimon.core.errors import DefaultsError
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.shared_helpers import door_settings
-from mux.testing.drivers.anthropic.ma import MARouter, list_response
+from mux.testing.drivers.anthropic.ma import MARouter, json_body, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -556,3 +557,93 @@ async def test_a_skill_that_leaves_the_defaults_stays_in_the_library(
 
     assert [(o.name, o.anthropic_id) for o in again.skills] == [("a", "sk_a")]
     assert [row["id"] for row in skills] == ["sk_a"]
+
+
+async def test_a_skill_that_leaves_the_defaults_stays_on_the_agents_that_hold_it(
+    tmp_path: Path, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    from daimon.core.session_snapshot import hash_skills
+    from daimon.core.stores.seeded_skills import list_seeded_skill_names
+
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "environments").mkdir()
+    (tmp_path / "environments" / "default.yaml").write_text("name: default\n")
+
+    def write_tree(*names: str) -> None:
+        refs = "".join(f"  - type: custom\n    skill_id: {name}\n" for name in names)
+        (tmp_path / "agents" / "daimon.yaml").write_text(
+            f"name: daimon\nmodel: claude-sonnet-4-6\nskills:\n{refs}"
+        )
+        for name in ("a", "b", "c"):
+            folder = tmp_path / "skills" / name
+            shutil.rmtree(folder, ignore_errors=True)
+            if name in names:
+                folder.mkdir(parents=True)
+                (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: t\n---\nb\n")
+
+    # A provider that remembers what apply writes; a delete has no route and raises.
+    skills: list[dict[str, Any]] = []
+    agents: list[dict[str, Any]] = []
+    environments: list[dict[str, Any]] = []
+    router = MARouter()
+    router.add("GET", r"/v1/skills", lambda _r, _m: list_response(list(skills)))
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response(list(agents)))
+    router.add("GET", r"/v1/environments", lambda _r, _m: list_response(list(environments)))
+    router.add("GET", r"/v1/agents/ag_1", lambda _r, _m: httpx.Response(200, json=agents[0]))
+
+    def create_skill(request: httpx.Request, _m: object) -> httpx.Response:
+        title = re.search(rb'name="display_title"\r\n\r\n([^\r]+)', request.content)
+        assert title is not None
+        name = title[1].decode()
+        row = skill_listed(id=f"sk_{name.rsplit('-', 1)[-1]}", display_title=name)
+        skills.append(row.model_dump(mode="json"))
+        return httpx.Response(200, json=skills[-1])
+
+    def save_agent(request: httpx.Request, _m: object) -> httpx.Response:
+        body = json_body(request)
+        before = agents[0] if agents else ma_agent(id="ag_1", name="daimon").model_dump(mode="json")
+        after = before | {k: v for k, v in body.items() if k not in ("model", "metadata")}
+        after["metadata"] = (before["metadata"] if agents else {}) | body.get("metadata", {})
+        after["skills"] = [
+            {"version": "latest"} | skill for skill in body.get("skills", before["skills"])
+        ]
+        after["model"] = _AGENT_MODEL.model_dump(mode="json")
+        after["version"] = before["version"] + 1 if agents else 1
+        agents[:] = [after]
+        return httpx.Response(200, json=after)
+
+    def save_environment(request: httpx.Request, _m: object) -> httpx.Response:
+        row = ma_environment(id="env_1", name="default").model_dump(mode="json")
+        row["metadata"] = json_body(request).get("metadata", {})
+        environments[:] = [row]
+        return httpx.Response(200, json=row)
+
+    router.add("POST", r"/v1/skills", create_skill)
+    router.add("POST", r"/v1/agents", save_agent)
+    router.add("POST", r"/v1/agents/ag_1", save_agent)
+    router.add("POST", r"/v1/environments", save_environment)
+    router.add("POST", r"/v1/environments/env_1", save_environment)
+    client = build_fake_anthropic_http(router.dispatch)
+
+    write_tree("a", "b", "c")
+    first = await _apply_defaults(db_session_factory, client, tmp_path)
+    assert not first.is_failure(), first
+    held_before = hash_skills(ma_agent(id="ag_1", skills=agents[0]["skills"]).skills)
+
+    write_tree("a", "c")
+    second = await _apply_defaults(db_session_factory, client, tmp_path)
+
+    assert not second.is_failure(), second
+    assert [outcome.action for outcome in second.agents] == [Action.UPDATED]
+    assert [skill["skill_id"] for skill in agents[0]["skills"]] == ["sk_a", "sk_c", "sk_b"]
+    # Claude conversations compare the set, not the order.
+    assert hash_skills(ma_agent(id="ag_1", skills=agents[0]["skills"]).skills) == held_before
+    tenant_id = uuid.UUID(await _get_tenant_id(db_session_factory))
+    async with db_session_factory() as session:
+        assert set(await list_seeded_skill_names(session, tenant_id=tenant_id)) == {"a", "c"}
+
+    third = await _apply_defaults(db_session_factory, client, tmp_path)
+
+    assert [o.action for o in (*third.skills, *third.environments, *third.agents)] == [
+        Action.SKIPPED
+    ] * 4, third
