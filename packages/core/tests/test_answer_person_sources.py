@@ -12,7 +12,7 @@ PACKAGES = Path(__file__).resolve().parents[2]
 # restores a Person from fields the reader already settled for a scoped read.
 PERSON_CALLS = Counter(
     {
-        ("core/daimon/core/stores/answering.py", "person_of"): 3,
+        ("core/daimon/core/stores/answering.py", "person_of"): 2,
         ("core/daimon/core/stores/answering.py", "person_from_fields"): 1,
     }
 )

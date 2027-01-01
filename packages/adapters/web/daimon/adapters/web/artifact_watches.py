@@ -1,5 +1,6 @@
 """Manage the watches on a page from its Activity tab: whoever manages the page may pause
-or delete any of them, an owner their own; only a watch's owner may resume it."""
+or delete any of them, an owner their own. Only a watch's owner may resume it, and only as
+one of the team, since that starts its work again."""
 
 from __future__ import annotations
 
@@ -68,6 +69,8 @@ def artifact_watches_router(runtime: WebRuntime) -> APIRouter:
                 return Response(status_code=204)
             if not mine:
                 raise HTTPException(status_code=403, detail=_OWNER_ONLY)
+            if caller.standing != "team":
+                raise HTTPException(status_code=403, detail=caller.not_allowed)
             keys = tuple(k.get_secret_value() for k in runtime.settings.crypto.keys)
             try:
                 await watches_store.ensure_page_key(db, watch, keys, now=now)

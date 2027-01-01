@@ -89,6 +89,12 @@ _BY_ROLE: dict[Role, frozenset[Capability]] = {
     ),
     "visitor": frozenset({"chat.use", "credits.view_own"}),
 }
+#: All that a person from outside the team may use (`web_identity.team_standing`): their own
+#: chats, files and credit, and the pages others share with them by name.
+#: Everything else sets Daimon up for the team, which `authz` refuses a client too.
+OUTSIDE_CAPABILITIES: frozenset[Capability] = frozenset(
+    {"chat.use", "files.attach", "artifacts.view", "credits.view_own"}
+)
 # Each capability lives in one module; turning the module off removes it.
 _MODULE_OF: dict[Capability, WebModuleKey] = {
     "chat.use": "chat",

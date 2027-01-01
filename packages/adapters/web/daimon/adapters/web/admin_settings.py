@@ -9,7 +9,6 @@ from __future__ import annotations
 import uuid
 from typing import Any, Literal
 
-from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.admin_common import WorkspaceAdmin, admin_of, listed_agents, refused
 from daimon.adapters.web.audit import audit
 from daimon.adapters.web.caller import WebCaller
@@ -107,9 +106,7 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
     @router.patch("/settings")
     async def change_settings(body: SettingsChange, caller: WorkspaceAdmin) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
         tenant_id = caller.person.tenant_id
-        subject = Subject(
-            is_admin=is_admin(caller.role), platform_user_id=str(caller.person.account_id)
-        )
+        subject = caller.subject(str(caller.person.account_id))
         agents = {a.id: a.name for a in await listed_agents(runtime, tenant_id)}
         invokers = body.invokers
         try:

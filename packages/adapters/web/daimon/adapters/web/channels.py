@@ -26,7 +26,6 @@ from daimon.adapters.web.channel_visibility import readable_channels, request_ch
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.access_policy import ChannelReaders, ChannelRule, ChannelWriters
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.authz import Subject
 from daimon.core.channel_budget import (
     ChannelBudgetError,
     ChannelBudgetStatus,
@@ -498,7 +497,7 @@ def actor_of(caller: WebCaller, channel_id: str, platform: str, setting: str) ->
     return ChannelActor(
         tenant_id=tenant_id,
         account_id=caller.person.account_id,
-        subject=Subject(is_admin=is_admin(caller.role)),
+        subject=caller.subject(),
         surface="web",
         on_write=audited,
     )

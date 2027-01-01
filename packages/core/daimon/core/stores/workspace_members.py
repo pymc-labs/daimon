@@ -278,22 +278,6 @@ async def member_is_internal(
     return None if roles is None else bool(set(roles) & set(internal_role_ids))
 
 
-async def list_member_role_ids(
-    session: AsyncSession, *, tenant_id: uuid.UUID, user_ids: Collection[str]
-) -> dict[str, list[str]]:
-    """The mirror's current role ids of each listed member that has them, in one read."""
-    if not user_ids:
-        return {}
-    rows = await session.execute(
-        select(WorkspaceMember.platform_user_id, WorkspaceMember.role_ids).where(
-            WorkspaceMember.tenant_id == tenant_id,
-            WorkspaceMember.platform_user_id.in_(list(user_ids)),
-            WorkspaceMember.role_ids.is_not(None),
-        )
-    )
-    return {user_id: list(roles or ()) for user_id, roles in rows.tuples()}
-
-
 async def clear_members(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
     """Forget the workspace's list, for an install that ended."""
     await session.execute(delete(WorkspaceMember).where(WorkspaceMember.tenant_id == tenant_id))
@@ -353,7 +337,7 @@ async def list_chat_standings(
     rows = await session.execute(
         chat_standings(
             tuple_(PlatformPrincipal.tenant_id, PlatformPrincipal.account_id).in_(list(people))
-        )
+        ).add_columns(WorkspaceMember.role_ids)
     )
     return {
         (row.tenant_id, row.account_id): ChatStandingRow(
@@ -365,6 +349,7 @@ async def list_chat_standings(
             member=row.member,
             is_admin=bool(row.is_admin),
             foreign_home_id=row.foreign_home_id,
+            role_ids=None if row.role_ids is None else tuple(row.role_ids),
         )
         for row in rows
     }

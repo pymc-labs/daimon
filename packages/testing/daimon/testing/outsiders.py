@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.access_policy import TenantAccessPolicy, tells_people_apart
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy, spaces_on
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -18,19 +19,34 @@ from sqlalchemy.ext.asyncio import AsyncSession
 INTERNAL_ROLE = "9001"
 
 
-async def hold_audience(session: AsyncSession, tenant_id: uuid.UUID) -> None:
-    """Turn `audience_hold` on for the tenant, with one internal role."""
-    await set_access_policy(
-        session, tenant_id=tenant_id, policy=TenantAccessPolicy(internal_role_ids=(INTERNAL_ROLE,))
-    )
-    await set_feature_value(
-        session,
-        tenant_id=tenant_id,
-        target=FeatureTarget("workspace"),
-        key="audience_hold",
-        value="on",
-        set_by=None,
-        surface="chat",
+async def hold_audience(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    *,
+    internal_role_ids: tuple[str, ...] = (INTERNAL_ROLE,),
+) -> None:
+    """Turn `audience_hold` on for the tenant, with one internal role. With none, the server
+    has a Space, which alone lets the setting be turned on."""
+    keys = ["audience_hold"]
+    policy = TenantAccessPolicy(internal_role_ids=internal_role_ids)
+    if not internal_role_ids:
+        keys.insert(0, "spaces")
+        spaces = from_yaml_spaces({"north": {"member_roles": ["9003"]}})
+        policy = TenantAccessPolicy.model_validate(spaces)
+    await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+    for key in keys:
+        await set_feature_value(
+            session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    stored = await load_access_policy(session, tenant_id=tenant_id)
+    assert tells_people_apart(stored, spaces_on=await spaces_on(session, tenant_id)), (
+        "the setting can be turned on here"
     )
 
 

@@ -91,6 +91,9 @@ class Me(BaseModel):
     accounts: list[ConnectedAccount]
     credit: CreditMeter | None = None
     invited_by: str | None = Field(default=None, exclude_if=_omit_none)
+    # Said while nothing can tell whether the person is on the team, so their sections are
+    # missing for a reason they can read.
+    access_note: str | None = Field(default=None, exclude_if=_omit_none)
     dev: bool
 
 
@@ -226,6 +229,7 @@ def me_router(runtime: WebRuntime) -> APIRouter:
             accounts=await _accounts(runtime, caller),
             credit=await credit_meter(runtime, caller),
             invited_by=await _invited_by(runtime, caller.person),
+            access_note=caller.not_allowed if caller.standing == "unknown" else None,
             dev=runtime.web.dev,
         )
 

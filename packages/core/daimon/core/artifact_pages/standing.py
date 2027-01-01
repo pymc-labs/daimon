@@ -1,8 +1,9 @@
 """Who a page counts as a visitor: the one rule every path asks.
 
-A web visitor is one. So is a member the server's audience rules class as an outsider (a
-Discord member with no internal role while `audience_hold` is `on`): a page opens to them,
-and they send events, as a visitor does, though the workspace lists them as a member.
+A web visitor is one. So is a member who is an outsider: a Discord member with no internal
+role while `audience_hold` is `on`, or someone Slack places in another workspace, whatever
+that setting says. A page opens to them, and they send events, as a visitor does, though
+the workspace lists them as a member.
 A workspace with no such classification has only its web visitors.
 """
 
@@ -11,33 +12,32 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 
+from daimon.core.access_policy import standing_of
 from daimon.core.channel_audience import audience_mode
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.workspace_members import list_member_role_ids
-from daimon.core.web_identity import chat_identities
+from daimon.core.stores.workspace_members import list_chat_standings
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def outsider_accounts(
     session: AsyncSession, *, tenant_id: uuid.UUID, account_ids: Collection[uuid.UUID]
 ) -> frozenset[uuid.UUID]:
-    """Of the accounts, those whose chat account is an outsider here; the same verdict as
-    the web principal's `org` (`linked_member_standing`), which also keeps their chats to a
-    client's. One read each of the mode, the policy, the chat accounts and their roles."""
-    if not account_ids or await audience_mode(session, FeaturePlace(tenant_id, "discord")) != "on":
+    """Of the accounts, those whose chat account is an outsider here; the same verdict as the
+    web's (`team_standing`), which an admin's own rights override there. One read each of the
+    chat accounts with their roles, the mode and the policy."""
+    if not account_ids:
         return frozenset()
-    chats = await chat_identities(session, tenant_id=tenant_id, account_ids=account_ids)
-    discord = {a: user_id for a, (platform, user_id) in chats.items() if platform == "discord"}
-    if not discord:
-        return frozenset()
+    found = await list_chat_standings(session, people={(tenant_id, a) for a in account_ids})
+    outsiders = {c.account_id for c in found.values() if c.foreign_home_id is not None}
+    discord = [c for c in found.values() if c.platform == "discord"]
+    if not discord or await audience_mode(session, FeaturePlace(tenant_id, "discord")) != "on":
+        return frozenset(outsiders)
     # No internal role configured, or none mirrored for the member: an outsider (fail closed).
-    internal = set((await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids)
-    roles = await list_member_role_ids(session, tenant_id=tenant_id, user_ids=discord.values())
-    return frozenset(
-        a for a, user_id in discord.items() if not internal & set(roles.get(user_id, ()))
-    )
+    internal = (await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids
+    outsiders |= {c.account_id for c in discord if standing_of(c.role_ids, internal) != "internal"}
+    return frozenset(outsiders)
 
 
 async def visitor_accounts(

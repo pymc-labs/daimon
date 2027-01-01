@@ -1872,6 +1872,8 @@ class ChatStandingRow(BaseModel):
     member: bool
     is_admin: bool
     foreign_home_id: str | None = None
+    # The roles the member list holds for them; None when it records none (`member_role_ids`).
+    role_ids: tuple[str, ...] | None = None
 
     @property
     def admitted(self) -> bool:

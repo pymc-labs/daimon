@@ -28,10 +28,11 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 
 import structlog
+from daimon.core.access_policy import Standing, standing_of
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import internal_role_ids, load_access_policy
 from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
@@ -46,8 +47,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 _log = structlog.get_logger(__name__)
 
 AudienceMode = Literal["off", "shadow", "on"]
-Standing = Literal["internal", "not_internal", "unknown"]
-"""Whether a person holds an internal role now. `unknown`: no source could say."""
 AudienceSource = Literal["registry", "facts", "none"]
 ShadowKind = Literal[
     "turn_held",
@@ -376,20 +375,17 @@ async def requester_standing(
             _log.warning("audience.no_internal_roles", tenant_id=str(tenant_id))
             return RequesterOrg.OUTSIDER
         return RequesterOrg.HOST
-    internal = (
-        await _is_internal(
+    if known is None:
+        roles = await _observed_roles(
             session,
             tenant_id=tenant_id,
             user_id=user_id,
-            internal_roles=internal_roles,
             event_role_ids=event_role_ids,
             resolver=resolver,
             roles_read=roles_read,
         )
-        if known is None
-        else known == "internal"
-    )
-    if internal is True:
+        known = standing_of(roles, internal_roles)
+    if known == "internal":
         return RequesterOrg.HOST
     if mode == "on":
         return RequesterOrg.OUTSIDER
@@ -429,47 +425,58 @@ async def person_standing(
 
     The sources and their order are `requester_standing`'s. Unlike it, a person no source
     can answer for is `unknown`, never folded into "not internal", and the mode changes
-    nothing: Report only reads the same answer as `on`. A server with no
-    `internal_role_ids` cannot tell anyone apart: everyone is `not_internal`, as `on` holds
-    them. The GitHub rule reads this (`daimon.core.outside_access`).
+    nothing: Report only reads the same answer as `on`. In a server with no
+    `internal_role_ids` nobody is internal, so nobody is looked up. The GitHub rule reads
+    this (`daimon.core.outside_access`).
     """
-    internal_roles = (await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids
+    internal_roles = await internal_role_ids(session, tenant_id=tenant_id)
     if not internal_roles:
-        return "not_internal"
-    internal = await _is_internal(
+        return standing_of(None, internal_roles)
+    roles = await _observed_roles(
         session,
         tenant_id=tenant_id,
         user_id=user_id,
-        internal_roles=internal_roles,
         event_role_ids=event_role_ids,
         resolver=resolver,
         roles_read=roles_read,
     )
-    if internal is None:
-        return "unknown"
-    return "internal" if internal else "not_internal"
+    return standing_of(roles, internal_roles)
 
 
-async def _is_internal(
+async def _observed_roles(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     user_id: str,
-    internal_roles: Collection[str],
     event_role_ids: Collection[str] | None,
     resolver: MembershipResolver | None,
-    roles_read: list[tuple[str, ...]] | None = None,
-) -> bool | None:
-    """Whether the person holds an internal role; None when no source could answer."""
-    if event_role_ids is not None:
-        if roles_read is not None:
-            roles_read.append(tuple(event_role_ids))
-        return bool(set(event_role_ids) & set(internal_roles))
+    roles_read: list[tuple[str, ...]] | None,
+) -> tuple[str, ...] | None:
+    """The person's roles from the first source that knows, none for someone who is not in the
+    server; None when no source could answer. `roles_read` is given what was found."""
+    roles = (
+        tuple(event_role_ids)
+        if event_role_ids is not None
+        else await _looked_up_roles(
+            session, tenant_id=tenant_id, user_id=user_id, resolver=resolver
+        )
+    )
+    if roles is not None and roles_read is not None:
+        roles_read.append(roles)
+    return roles
+
+
+async def _looked_up_roles(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: str,
+    resolver: MembershipResolver | None,
+) -> tuple[str, ...] | None:
+    """The roles the member list holds for them, else one fresh member fetch's."""
     mirrored_roles = await member_role_ids(session, tenant_id=tenant_id, user_id=user_id)
     if mirrored_roles is not None:
-        if roles_read is not None:
-            roles_read.append(tuple(mirrored_roles))
-        return bool(set(mirrored_roles) & set(internal_roles))
+        return tuple(mirrored_roles)
     if resolver is None:
         return None
     try:
@@ -482,9 +489,7 @@ async def _is_internal(
         return None
     if found.is_member is None:
         return None
-    if roles_read is not None:
-        roles_read.append(tuple(found.role_ids) if found.is_member else ())
-    return found.is_member and bool(set(found.role_ids) & set(internal_roles))
+    return tuple(found.role_ids) if found.is_member else ()
 
 
 __all__ = [

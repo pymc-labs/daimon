@@ -16,8 +16,10 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final, Literal, NoReturn
 
+import structlog
+from daimon.core.access_policy import Standing, standing_of
 from daimon.core.authz import Subject
-from daimon.core.channel_audience import audience_mode, requester_standing
+from daimon.core.channel_audience import audience_mode
 from daimon.core.config import WebProvider
 from daimon.core.errors import UserFacingError
 from daimon.core.features.snapshot import FeaturePlace
@@ -30,7 +32,8 @@ from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store
-from daimon.core.stores.domain import ChatPlatform, Role, WebPersonRow
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, internal_role_ids
+from daimon.core.stores.domain import ChatPlatform, ChatStandingRow, Role, WebPersonRow
 from daimon.core.stores.identity import (
     create_platform_principal,
     find_platform_principal,
@@ -39,6 +42,8 @@ from daimon.core.stores.identity import (
 from daimon.core.stores.workspace_members import member_role_ids
 from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_log = structlog.get_logger(__name__)
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -317,6 +322,9 @@ async def _carry_role(
 WebRoleName = Literal["owner", "admin", "member", "visitor"]
 """A person's role in their workspace, highest first."""
 
+TeamStanding = Literal["team", "outside", "unknown"]
+"""Whether a person sets Daimon up with the team. `unknown`: nothing could say just now."""
+
 #: Platforms whose principal a linked web person runs as, so spend and memory stay theirs.
 _LINKABLE: Final = ("discord", "slack", "teams")
 
@@ -421,10 +429,10 @@ async def principal_of(
     org = RequesterOrg.OTHER if visitor else RequesterOrg.HOST
     roles: tuple[str, ...] | None = None
     if not visitor and platform == "discord":
-        org = await linked_member_standing(
-            session, tenant_id=person.tenant_id, external_id=external_id
-        )
         roles = await member_role_ids(session, tenant_id=person.tenant_id, user_id=external_id)
+        standing = await linked_standing(session, tenant_id=person.tenant_id, role_ids=roles)
+        # One the list says nothing about is an outsider here, as in `requester_standing`.
+        org = RequesterOrg.HOST if standing == "internal" else RequesterOrg.OUTSIDER
     return WebPrincipal(
         platform=platform,
         external_id=external_id,
@@ -437,17 +445,46 @@ async def principal_of(
     )
 
 
-async def linked_member_standing(
-    session: AsyncSession, *, tenant_id: uuid.UUID, external_id: str
-) -> RequesterOrg:
-    """OUTSIDER for a member linked to a Discord account with no internal role, in a server
-    whose `audience_hold` is `on`; HOST otherwise. The web has no Discord client, so the
-    member mirror is the only source: a member it cannot say anything about is an outsider
-    here, as in `requester_standing`."""
-    mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
-    if mode != "on":
-        return RequesterOrg.HOST
-    return await requester_standing(session, tenant_id=tenant_id, user_id=external_id, mode=mode)
+async def linked_standing(
+    session: AsyncSession, *, tenant_id: uuid.UUID, role_ids: Collection[str] | None
+) -> Standing:
+    """Whether a member linked to a Discord account holds an internal role (`standing_of`);
+    `internal` for everyone in a server whose `audience_hold` is not `on`. The web has no
+    Discord client, so the member list is the only source: `role_ids` is what the caller read
+    there, None when it says nothing."""
+    if await audience_mode(session, FeaturePlace(tenant_id, "discord")) != "on":
+        return "internal"
+    return standing_of(role_ids, await internal_role_ids(session, tenant_id=tenant_id))
+
+
+async def team_standing(
+    session: AsyncSession, person: WebPersonRow, role: WebRoleName, chat: ChatStandingRow | None
+) -> TeamStanding:
+    """Whether `person`, whose chat account is `chat`, sets Daimon up with the team. An admin
+    does whatever their chat roles. A visitor never does, nor a member Slack places in another
+    workspace (`foreign_home_id`), nor one `linked_standing` finds no internal role for.
+    Access settings that can't be read are `unknown`: nothing is set up, and the rest works."""
+    if role in ("owner", "admin"):
+        return "team"
+    if person.kind == "visitor":
+        return "outside"
+    if chat is None:
+        return "team"
+    if chat.foreign_home_id is not None:
+        return "outside"
+    if chat.platform != "discord":
+        return "team"
+    try:
+        standing = await linked_standing(
+            session, tenant_id=person.tenant_id, role_ids=chat.role_ids
+        )
+    except AccessPolicyUnreadable:
+        # The person must still get in, to chat or to move to another workspace.
+        _log.warning("web.standing_unreadable", tenant_id=str(person.tenant_id))
+        return "unknown"
+    if standing == "unknown":
+        return "unknown"
+    return "team" if standing == "internal" else "outside"
 
 
 async def with_spend_person(

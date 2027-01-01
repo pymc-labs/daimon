@@ -72,9 +72,7 @@ def people_router(runtime: WebRuntime) -> APIRouter:
         spend queries a listing leaves out."""
         identities = await identities_store.list_for_person(db, person_id=person.id)
         role = await role_of(db, person, for_management=True)
-        meter = await person_meter(
-            runtime, person, role, frozenset(g for i in identities for g in i.groups)
-        )
+        meter = await person_meter(runtime, person)
         credit = (
             None if meter is None else Credit(left_usd=meter.left_usd, total_usd=meter.total_usd)
         )

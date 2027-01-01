@@ -100,7 +100,7 @@ packages/core/daimon/core/agent_details.py|load_agent_details|resolve|1|person|c
 packages/core/daimon/core/agent_fork.py|_copy_owned_agent|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/agent_rename.py|rename_user_agent|_archive_retired|1|owed||a saved Space the replacement would leave without its agent is moved or refused before rollout
 packages/core/daimon/core/anthropic_guard.py|guard_selfhosted_channel|answering_agent|1|person|caller_id|the asking person determines the routed answer or access
-packages/core/daimon/core/channel_audience.py|_is_internal|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/channel_audience.py|_looked_up_roles|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/channel_backend.py|answering_agent|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/channel_backend.py|answering_agent|resolve|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/channel_environments.py|authorize_environment_pick|ScopeContext|1|place||this reads the place for setup, an operator, or a system task

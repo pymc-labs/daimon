@@ -18,7 +18,7 @@ from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.agent_access import actor_of as agent_actor_of
 from daimon.adapters.web.agent_access import change_deps, edit_refusal
 from daimon.adapters.web.audit import audit
-from daimon.adapters.web.caller import NOT_ALLOWED, WebCaller, current_caller
+from daimon.adapters.web.caller import WebCaller, current_caller
 from daimon.adapters.web.channels import channel_refusals, one_row
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.admin_actions import DelegatedAction, admin_for_action
@@ -108,7 +108,7 @@ def features_router(runtime: WebRuntime) -> APIRouter:
     def readable(caller: WebCaller, place: FeaturePlace) -> None:
         needed = "agents.view" if place.channel_id is None and place.agent_id else "channels.view"
         if needed not in caller.capabilities:
-            raise HTTPException(403, f"You can't see this. {NOT_ALLOWED}")
+            raise HTTPException(403, f"You can't see this. {caller.not_allowed}")
 
     async def names(caller: WebCaller, place: FeaturePlace) -> str:
         """What an audit row calls the place."""
@@ -204,7 +204,7 @@ def features_router(runtime: WebRuntime) -> APIRouter:
             if not thread_open_to_anyone(body.key, locked=body.locked) and (
                 needed not in caller.capabilities
             ):
-                raise HTTPException(403, f"You can't change this. {NOT_ALLOWED}")
+                raise HTTPException(403, f"You can't change this. {caller.not_allowed}")
             thread_key, channel_id = place.thread_key, place.channel_id
             async with runtime.sessionmaker() as db:
                 if (

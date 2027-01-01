@@ -59,8 +59,11 @@ export function AppShell() {
             <Sidebar />
           </SheetContent>
         </Sheet>
-        <div key={loc.pathname.split("/").slice(1, 3).join("/")} className="flex min-w-0 flex-1">
-          <Crashed className="h-auto flex-1" resetKey={loc.pathname}><Suspense fallback={<Rows className="w-full p-6" />}><Outlet /></Suspense></Crashed>
+        <div className="flex min-w-0 flex-1 flex-col">
+          {me?.access_note && <p role="status" className="shrink-0 border-b bg-muted px-4 py-2 text-sm whitespace-pre-line">{me.access_note}</p>}
+          <div key={loc.pathname.split("/").slice(1, 3).join("/")} className="flex min-h-0 min-w-0 flex-1">
+            <Crashed className="h-auto flex-1" resetKey={loc.pathname}><Suspense fallback={<Rows className="w-full p-6" />}><Outlet /></Suspense></Crashed>
+          </div>
         </div>
       </div>
       <CommandPalette open={palette} onOpenChange={setPalette} />

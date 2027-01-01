@@ -32,7 +32,13 @@ from daimon.core.stores import (
     workspace_members,
 )
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.domain import WebMessageBlocks, WebMessageRow, WebPersonRow, WebThreadRow
+from daimon.core.stores.domain import (
+    Platform,
+    WebMessageBlocks,
+    WebMessageRow,
+    WebPersonRow,
+    WebThreadRow,
+)
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.builders import provision_workspace
@@ -69,10 +75,15 @@ class Workspace:
     person: WebPersonRow
 
 
-async def funded_workspace(factory: async_sessionmaker[AsyncSession]) -> Workspace:
+async def funded_workspace(
+    factory: async_sessionmaker[AsyncSession], *, platform: Platform = "discord"
+) -> Workspace:
     """A provisioned workspace with credit and one member signed up on the web."""
     tenant = await provision_workspace(
-        factory, f"g-{uuid.uuid4().hex[:8]}", signup_credit=Decimal("100")
+        factory,
+        f"g-{uuid.uuid4().hex[:8]}",
+        platform=platform,
+        signup_credit=Decimal("100"),
     )
     person_id = uuid.uuid4()
     async with factory.begin() as session:

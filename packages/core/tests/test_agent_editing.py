@@ -513,6 +513,25 @@ async def test_update_agent_refuses_a_member_who_does_not_own_it(
     assert updates == [], "nothing is written"
 
 
+async def test_update_agent_refuses_an_owner_from_outside_the_team(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    actor = await _actor(db_session, owner=True)
+    client = dataclasses.replace(actor.subject, client=True)
+    outside = dataclasses.replace(actor, subject=client)
+    updates: list[dict[str, Any]] = []
+    with pytest.raises(AgentEditError) as refused:
+        await agent_editing.update_agent(
+            _deps(_router(actor.tenant_id, updates), db_session_factory),
+            actor=outside,
+            ma_agent_id="ag_x",
+            patch=AgentPatch(description="Mine"),
+            expected_version=3,
+        )
+    assert str(refused.value) == "Only team members can change this agent. Ask an admin for help."
+    assert updates == []
+
+
 async def test_update_agent_refuses_a_managed_agent_even_for_an_admin(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

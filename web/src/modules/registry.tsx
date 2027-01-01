@@ -28,8 +28,8 @@ export const actionsFor = (me: Me) => enabled(me).flatMap((m) => (m.actions ?? [
 /** The sidebar: the module pages this person can use. */
 export const sidebarFor = (me: Me): NavItem[] => navFor(me)
 
-/** Where a path this person may not open leads: the first page they can use. */
-export const homeFor = (me: Me) => navFor(me)[0]?.to ?? "/chat"
+/** Where a path this person may not open leads: the first page they can use, or their profile, which everyone can. */
+export const homeFor = (me: Me) => navFor(me)[0]?.to ?? "/profile"
 
 /** The page to send the person to instead of `path`, or null when they may open it. */
 export function redirectFor(me: Me, path: string): string | null {

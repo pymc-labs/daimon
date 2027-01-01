@@ -16,12 +16,11 @@ from typing import Annotated, Literal
 
 from anthropic import APIStatusError
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.adapters.web.access import Role
 from daimon.adapters.web.audit import (
     audit,
     usd,
 )
-from daimon.adapters.web.caller import WebCaller, current_caller, groups_of, requires
+from daimon.adapters.web.caller import WebCaller, current_caller, requires
 from daimon.adapters.web.channel_names import named_spend_channels
 from daimon.adapters.web.chat_json import AgentRef, agent_ref
 from daimon.adapters.web.faces import avatars_of
@@ -48,7 +47,7 @@ from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores.domain import SpendAllowanceRow, WebPersonRow
 from daimon.core.web_admin import WebAdmin, WebAdminError
-from daimon.core.web_identity import linked_identity, principal_of, with_spend_person
+from daimon.core.web_identity import linked_identity
 from fastapi import APIRouter, Depends, HTTPException
 from mux.errors import ScopeViolation
 from pydantic import BaseModel, Field
@@ -205,30 +204,32 @@ Admin = Annotated[WebCaller, Depends(requires("credits.manage"))]
 
 async def credit_meter(runtime: WebRuntime, caller: WebCaller) -> CreditMeter | None:
     """Where the caller stands against the allowance that governs them."""
-    return await person_meter(runtime, caller.person, caller.role, groups_of(caller))
+    return await person_meter(runtime, caller.person)
 
 
-async def person_meter(
-    runtime: WebRuntime, person: WebPersonRow, role: Role, groups: frozenset[str]
-) -> CreditMeter | None:
+async def person_meter(runtime: WebRuntime, person: WebPersonRow) -> CreditMeter | None:
     """Where a person stands against the allowance that governs them.
 
     Counted under the id and groups their turns run as, so the meter and the gate agree.
     None when nothing limits them and they are not a visitor.
     """
     async with runtime.sessionmaker() as db:
-        principal = await with_spend_person(
-            db, person, await principal_of(db, person, role, groups=groups)
+        _, user_id = await linked_identity(db, person)
+        spender = await spend_person_of_account(
+            db,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            platform_user_id=user_id,
         )
         verdict = await person_verdict(
             db,
             request=SpendRequest(
                 tenant_id=person.tenant_id,
-                platform_user_id=principal.external_id,
+                platform_user_id=user_id,
                 platform="web",
                 channel_id=None,
                 agent_id=None,
-                person=principal.spend_person,
+                person=spender,
             ),
             markup=runtime.settings.billing.markup,
             now=runtime.now(),

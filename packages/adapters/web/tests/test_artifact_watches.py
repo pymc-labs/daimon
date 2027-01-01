@@ -1,5 +1,5 @@
 """The Activity tab's watch buttons: a manager pauses or deletes any watch on the page,
-an owner their own, and only the owner resumes one."""
+an owner their own, and only the owner resumes one, as part of the team."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from daimon.core.stores import artifact_pages, watches
 from daimon.core.stores.domain import ArtifactRow, WebPersonRow
 from daimon.core.stores.identity import create_platform_principal
 from daimon.testing.builders import new_thread_session
+from daimon.testing.outsiders import hold_audience, link_discord_member
 from daimon.testing.watch_fixtures import install_poll_ports
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -158,3 +159,35 @@ async def test_a_delivery_the_database_refuses_is_logged_and_the_event_kept(
     assert {"event": "web.artifacts.event_refused", "watch_id": str(watch_id)}.items() <= next(
         log for log in logs if log["event"] == "web.artifacts.event_refused"
     ).items()
+
+
+async def test_an_outside_owner_stops_their_watch_and_cannot_start_it_again(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    async with db_session_factory.begin() as db:
+        await install_poll_ports(db)
+        await watches.set_watch_control(db, scope="global", enabled=True)
+    t = await team(db_session_factory)
+    async with db_session_factory.begin() as db:
+        await hold_audience(db, t.tenant_id)
+        await link_discord_member(
+            db, tenant_id=t.tenant_id, account_id=t.member.account_id, internal=False
+        )
+    page = await publish(
+        db_session_factory, t.owner, events=True, access="people", people=(t.member.account_id,)
+    )
+    watch_id = await _watch_of(db_session_factory, t.member, page)
+    url = f"/api/artifacts/{page.id}/watches/{watch_id}"
+
+    async with page_client(db_session_factory, t.member) as client:
+        paused = await client.post(url, json={"action": "pause"}, headers=OWN)
+        resumed = await client.post(url, json={"action": "resume"}, headers=OWN)
+        async with db_session_factory() as db:
+            kept = await watches.get_watch(db, watch_id)
+            key = await watches.live_key_id(db, watch_id, now=datetime.now(UTC))
+        deleted = await client.delete(url, headers=OWN)
+
+    assert (paused.status_code, resumed.status_code, deleted.status_code) == (204, 403, 204)
+    assert resumed.json() == {"detail": "Only this workspace's team can do this. Ask an admin."}
+    assert kept is not None and (kept.status, key) == ("paused", None), "paused, and no key made"
