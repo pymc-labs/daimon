@@ -39,6 +39,7 @@ from daimon.core.stores.channel_skills import add_channel_skill, list_skill_chan
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.seeded_skills import record_seeded_skill
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing import make_tarball
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -883,18 +884,18 @@ async def test_skills_sync_happy_path(
 @pytest.mark.asyncio
 async def test_skills_sync_refuses_a_seeded_skill_name(
     db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A repo skill named like a seeded one is reported failed and never uploaded."""
+    """A repo skill named like a seeded one is reported failed and never uploaded. The table
+    prints its name as it is written, and not as markup."""
     async with db_session_factory() as s, s.begin():
         tenant = await get_tenant(s, derive_tenant_uuid(platform="cli", workspace_id="local"))
         assert tenant is not None, "conftest autoseeds the cli:local tenant"
         await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
         await record_seeded_skill(
-            s, tenant_id=tenant.id, name="my-skill", content_hash="h", anthropic_id="sk_seeded"
+            s, tenant_id=tenant.id, name="Acme[/]", content_hash="h", anthropic_id="sk_seeded"
         )
 
-    monkeypatch.setattr("daimon.core.skills.pipeline.fetch_repo", _tracking_fetch([]))
+    tarball = make_tarball({"repo-main/SKILL.md": b"---\nname: Acme[/]\ndescription: d\n---\nbody"})
     posts: list[str] = []
 
     def on_post(req: httpx.Request, _m: object) -> httpx.Response:
@@ -905,7 +906,7 @@ async def test_skills_sync_refuses_a_seeded_skill_name(
     router.add("GET", r"/v1/skills", lambda req, _m: list_response([]))
     router.add("POST", r"/v1/skills", on_post)
     buf = StringIO()
-    console = Console(file=buf, force_terminal=False, highlight=False, width=200)
+    console = Console(file=buf, force_terminal=False, highlight=False, width=400)
 
     await sync_skills(
         _build_rt_with_router(db_session_factory, router),
@@ -914,12 +915,19 @@ async def test_skills_sync_refuses_a_seeded_skill_name(
         branch="main",
         path="",
         http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, content=b""))
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, content=tarball))
         ),
     )
 
     assert posts == [], "the seeded skill must not be created or versioned"
-    assert "failed" in buf.getvalue(), "the outcome table reports the refusal"
+    [row] = [line for line in buf.getvalue().splitlines() if "failed" in line]
+    assert [cell.strip() for cell in row.split("│")[1:-1]] == [
+        "Acme[/]",
+        "failed",
+        "",
+        "skill name 'Acme[/]' belongs to a default skill and cannot be replaced by an import. "
+        "Rename the skill (e.g. Acme[/]-2) and re-sync.",
+    ]
 
 
 @pytest.mark.asyncio
