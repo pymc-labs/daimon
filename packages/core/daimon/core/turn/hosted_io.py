@@ -80,6 +80,7 @@ from mux.drivers.selfhosted.wire import (
     THREAD_TOO_LONG,
 )
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
+from mux.state.lease import StaleFence
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 log = structlog.get_logger(__name__)
@@ -1225,9 +1226,10 @@ class SelfHostedTurnIO(HostedTurnIO):
 
         receipt = await self._resent(attempt)
         if receipt.status in ("queued", "processed") and key not in self._steers_recorded:
-            # Learned only once the reply ended, there is no lease left to journal it under;
-            # the loop still took it, so the next reply must not answer it again.
-            with suppress(ScopeViolation):
+            # Learned only once the reply ended, there is no lease left to journal it under
+            # (dropped by the turn, or already released in the store: a stale fence); the loop
+            # still took it, so the next reply must not answer it again.
+            with suppress(ScopeViolation, StaleFence):
                 await self._record_message(message, "steer:" + key)
             self._steers_recorded.add(key)
         return receipt.status

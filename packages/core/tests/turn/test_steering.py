@@ -21,7 +21,8 @@ from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
 from mux.drivers.selfhosted import wire
 from mux.drivers.selfhosted.normalize import normalize
-from mux.errors import ProviderError, UnsupportedCapability
+from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
+from mux.state.lease import StaleFence
 
 ENDED = ProviderError("conflict", retryable=False, native_code="turn_not_running")
 # The harness refused a steered file, as it refuses a new reply's: "Files sent with this
@@ -810,6 +811,25 @@ async def test_a_delivery_the_harness_showed_is_recorded_though_its_journal_writ
     may_send = False
     await steering.settle(reply)
     assert await steering.took("m1") and answers == []
+
+
+@pytest.mark.parametrize(
+    "gone", [ScopeViolation("s", "turn does not hold its lease"), StaleFence("s", 1)]
+)
+async def test_a_follow_up_taken_as_its_reply_ended_is_known_as_taken(gone):
+    """The harness has the message, and the reply's lease is gone when it is journaled: the
+    turn dropped it, or released it in the store a moment before (a stale fence)."""
+
+    async def send(scope, session, events, *, key, expected_turn=None):
+        return SendReceipt(operation_id=key, status="processed", input_ids=(key,))
+
+    async def record(session, event, *, source_key=None):
+        raise gone
+
+    reply, _ = hosted(send, record=record)
+    assert await steering.offer(reply, "ann", "also this", "m1")
+    await steering.settle(reply)
+    assert await steering.took("m1"), "the loop took it: nobody else may answer it"
 
 
 async def test_a_transports_own_retry_asks_again_whether_it_may_send():
