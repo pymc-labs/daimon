@@ -278,7 +278,21 @@ async def test_two_agents_with_one_name_never_save_the_wrong_one(office: Any) ->
         by_id = await here.create()
         assert await here.saved() == []
     assert refused(by_name) == (422, PLACE_AGENT)
-    assert by_id.status_code == 422, by_id.text
+    assert refused(by_id) == (422, PLACE_AGENT)
+
+
+async def test_an_admin_never_gets_a_namesake_of_the_agent_they_picked(office: Any) -> None:
+    """A name finds the newest of two, here `ag_x_new`."""
+    async with office("owner") as here:
+        here.list_agents({**NAMES, "ag_x_new": "billing"})
+        older = await here.create(**IN_DM, agent_id=X)
+        assert await here.saved() == []
+        newer = await here.create(**IN_DM, agent_id="ag_x_new")
+        assert newer.status_code == 200, newer.text
+        moved = await here.client.patch(f"/api/routines/{newer.json()['id']}", json={"agent_id": X})
+        [saved] = await here.saved()
+    assert refused(older) == refused(moved) == (422, "Pick an agent from the list.")
+    assert saved.agent_id == "ag_x_new"
 
 
 async def test_a_routine_that_exists_keeps_its_agent_through_a_members_edits(office: Any) -> None:
