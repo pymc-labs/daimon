@@ -723,21 +723,31 @@ async def set_access_policy(
     ):
         if not payload.get(key):
             payload.pop(key, None)
-    written = await session.execute(
-        insert(TenantAccessPolicyRecord)
-        .values(
-            tenant_id=tenant_id,
-            policy=payload,
+    if unchanged is not None and base is not None and base.digest != _row_digest(None):
+        # Not an upsert: it checks its condition only on a conflict, so it would put back a
+        # row that was deleted since the check.
+        written = await session.execute(
+            update(TenantAccessPolicyRecord)
+            .where(TenantAccessPolicyRecord.tenant_id == tenant_id, unchanged)
+            .values(policy=payload, updated_at=func.now())
+            .execution_options(synchronize_session=False)
         )
-        .on_conflict_do_update(
-            index_elements=[TenantAccessPolicyRecord.tenant_id],
-            set_={
-                "policy": payload,
-                "updated_at": func.now(),
-            },
-            where=unchanged,
+    else:
+        written = await session.execute(
+            insert(TenantAccessPolicyRecord)
+            .values(
+                tenant_id=tenant_id,
+                policy=payload,
+            )
+            .on_conflict_do_update(
+                index_elements=[TenantAccessPolicyRecord.tenant_id],
+                set_={
+                    "policy": payload,
+                    "updated_at": func.now(),
+                },
+                where=unchanged,
+            )
         )
-    )
     if base is not None and not cast(CursorResult[Any], written).rowcount:
         raise PolicyMovedOn(base=base.rev, now=await policy_revision(session, tenant_id=tenant_id))
     rev = await record_policy_revision(

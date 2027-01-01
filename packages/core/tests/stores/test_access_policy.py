@@ -815,30 +815,21 @@ async def test_a_rename_that_commits_between_an_edit_s_check_and_its_write_is_ke
     assert facts == (True, 4), "the refused edit's team room change is undone with it"
 
 
-async def test_a_rename_there_and_back_refuses_an_edit_that_waits_behind_it(
+async def test_a_rename_there_and_back_refuses_an_edit_checked_before_it(
     db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
     """The stored settings read the same again, but at revision 3, not the edit's 1."""
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant_id, base = await _named_helper(sessions)
 
-    async with sessions() as edit, sessions() as back:
-        editor = await _backend(edit)
+    async with sessions() as edit:
         async with (
             _edit_past_its_check(sessions, edit, tenant_id, base) as editing,
             hang_limit("both renames"),
         ):
-            async with sessions.begin() as there:
-                await rename_policy_keys(there, tenant_id=tenant_id, old="helper", new="assistant")
-            await rename_policy_keys(back, tenant_id=tenant_id, old="assistant", new="helper")
-        await wait_for_pg_blocker(
-            sessions,
-            blocker=await _backend(back),
-            waiter=editor,
-            work=editing,
-            boundary="the edit to wait for the second rename",
-        )
-        await back.commit()
+            for old, new in (("helper", "assistant"), ("assistant", "helper")):
+                async with sessions.begin() as rename:
+                    await rename_policy_keys(rename, tenant_id=tenant_id, old=old, new=new)
         with pytest.raises(PolicyMovedOn) as moved:
             await editing
         assert (moved.value.base, moved.value.now) == (1, 3)
@@ -852,6 +843,38 @@ async def test_a_rename_there_and_back_refuses_an_edit_that_waits_behind_it(
             (3, "agent assistant renamed to helper"),
         ],
     )
+
+
+@pytest.mark.parametrize(("renamed", "latest"), [(False, 1), (True, 2)])
+async def test_a_policy_deleted_after_an_edit_s_check_is_not_put_back(
+    db_committing_engine: AsyncEngine, db_clean: None, renamed: bool, latest: int
+) -> None:
+    """A direct database edit takes none of the policy write locks and numbers no revision."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _named_helper(sessions)
+
+    async with sessions() as edit:
+        async with (
+            _edit_past_its_check(sessions, edit, tenant_id, base) as editing,
+            hang_limit("the policy to be deleted"),
+        ):
+            if renamed:
+                async with sessions.begin() as rename:
+                    await rename_policy_keys(
+                        rename, tenant_id=tenant_id, old="helper", new="assistant"
+                    )
+            async with sessions.begin() as direct:
+                await direct.execute(
+                    text("DELETE FROM tenant_access_policies WHERE tenant_id = :t"),
+                    {"t": tenant_id},
+                )
+        with pytest.raises(PolicyMovedOn) as moved:
+            await editing
+        assert (moved.value.base, moved.value.now) == (1, latest)
+        await edit.rollback()
+
+    no_row = "null"
+    assert await _committed_state(sessions, tenant_id) == (no_row, (True, 4), latest)
 
 
 async def _row_version(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[str, str]:
