@@ -485,6 +485,27 @@ def test_log_redaction_covers_other_turns_and_exception_tracebacks(caplog):
     assert "ValueError" in caplog.text and "[redacted]" in caplog.text
 
 
+def test_log_redaction_leaves_the_process_as_it_was(caplog):
+    import logging
+
+    from daimon_harness.credentials import credential_log_redaction
+
+    before = logging.getLogRecordFactory()
+    with credential_log_redaction({"a": "first-secret"}):
+        with credential_log_redaction({"b": "second-secret"}):
+            pass
+        assert logging.getLogRecordFactory() is not before
+        logging.getLogger("sdk").warning("response: %s", "first-secret")
+    assert logging.getLogRecordFactory() is before
+    try:
+        raise ValueError("later")
+    except ValueError:
+        logging.getLogger("sdk").exception("failed")
+    during, after = caplog.records
+    assert during.getMessage() == "response: [redacted]"
+    assert after.exc_info is not None and after.exc_info[0] is ValueError
+
+
 @pytest.mark.parametrize("auth_mode", ["key", "bearer"])
 async def test_sdk_debug_logs_keep_header_filters_and_hide_all_secrets(
     tmp_path, monkeypatch, caplog, auth_mode
