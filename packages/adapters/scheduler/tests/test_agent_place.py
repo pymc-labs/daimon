@@ -58,8 +58,8 @@ from daimon.core.workflows import agent_step, engine, runs
 from daimon.core.workflows.agent_step import (
     AUTHORING_TOOLS,
     AgentStepExecutor,
-    session_tools,
     step_decider,
+    step_session_tools,
 )
 from daimon.core.workflows.brief import render_brief
 from daimon.core.workflows.lanes import lane_key
@@ -638,7 +638,7 @@ async def _provider_step(
     lane = HeadlessLaneTurn(lane.client, lane.sm, lane.settings, lane.deployment_default,
                             lane.resolver_cache, provider=provider_turn)  # fmt: skip
     step = StepTurn(
-        tools=session_tools(cast("AgentNode", work.node)), decide=lambda p: p, workflow_run_id=work.run.id,
+        tools=step_session_tools(cast("AgentNode", work.node)), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
         before=before or LaneFiles(),
         session_terms=for_step(

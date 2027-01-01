@@ -652,7 +652,7 @@ async def test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn(
 ) -> None:
     """R1: the recheck before a nudge reads the calling chain's budget, not only the run's."""
     nodes = {
-        "a": COLLECT["collect"] | {"next": "f"},
+        "a": COLLECT["collect"] | {"session": "fresh", "next": "f"},
         "f": {"kind": "finish"},
     }
     world, parent, child = await spent_caller(db_session, nodes, "a")
@@ -665,6 +665,9 @@ async def test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn(
     failed = await world.get(child)
     assert (failed.status, failed.failure_reason) == ("failed", "over_budget"), f"{failed}"
     assert lane.sessions == [None], "no nudge turn ran"
+    async with world.sm() as s:
+        left = await workflow_runs.get_lane(s, run_id=child, lane="fresh:a#1")
+    assert left == "ses_1", "a retry continues it, even for a fresh step"
 
 
 async def test_contract_errors_come_back_exact_and_are_capped(db_session: AsyncSession) -> None:

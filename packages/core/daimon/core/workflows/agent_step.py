@@ -522,7 +522,7 @@ def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
     )
 
 
-def session_tools(stored: AgentNode, other: OtherTools = "refuse") -> StepTools:
+def step_session_tools(stored: AgentNode, other: OtherTools = "refuse") -> StepTools:
     """`tools_of` for a step's session; `stored` is the step as stored. A declared `lookup`
     step adds nothing of its agent's (`StepTools.bare`); one stored before `contained` does."""
     return replace(tools_of(stored, other), bare=is_declared_lookup(stored))
@@ -1401,7 +1401,7 @@ class AgentStepExecutor:
             self.connections,
         )
         step = StepTurn(
-            tools=session_tools(stored, other_tools_of(work.spec, node)),
+            tools=step_session_tools(stored, other_tools_of(work.spec, node)),
             decide=decide,
             workflow_run_id=work.run.id,
             workflow_step_id=work.step.id,

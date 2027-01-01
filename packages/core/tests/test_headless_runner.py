@@ -96,7 +96,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepSessionRefused, StepTools
-from daimon.core.workflows.agent_step import session_tools, tools_of
+from daimon.core.workflows.agent_step import step_session_tools, tools_of
 from daimon.core.workflows.spec import AgentNode
 from daimon.core.workflows.step_session_terms import for_step
 from daimon.testing.builders import new_agent_file
@@ -692,7 +692,7 @@ async def _lookup_turn(
                 jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
             ),
             step=headless_runner.StepTurn(
-                tools=session_tools(node),
+                tools=step_session_tools(node),
                 decide=lambda base: base,
                 workflow_run_id=uuid.uuid4(),
                 workflow_step_id=uuid.uuid4(),

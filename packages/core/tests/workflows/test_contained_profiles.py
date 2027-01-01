@@ -799,6 +799,15 @@ async def test_a_declared_closed_step_gets_closed_terms_and_content_free_records
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
 
     assert claimed.content_free is True
+    item = (await world.items(run.id))["each[0]"]
+    async with world.sm() as session:
+        [ready] = [
+            e
+            for e in await list_events(session, run.id)
+            if e.step_key == "each[0]" and "item" in e.data
+        ]
+    assert item.inputs == {"item": {"mail": "m1"}, "index": 0}, "its item is kept"
+    assert ready.data["item"] == {"index": 0, "label": "m1"}
     [turn] = lane.steps
     terms = turn.session_terms
     assert terms is not None

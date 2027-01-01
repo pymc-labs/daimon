@@ -1032,22 +1032,25 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _CONTAINED + "test_a_declared_closed_step_gets_closed_terms_and_content_free_records",
         _CONTAINED + "test_a_contained_step_s_brief_holds_the_text_of_only_the_skills_it_may_load",
     ),
-    "It is never continued or nudged, stores and logs nothing": (
+    "It is never continued or nudged, and runs only on": (
         _AGENT_STEP + "test_a_step_that_decides_lead_mail_ends_only_with_a_decision",
-        _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
         _AGENT_STEP + "test_mail_decision_refuses_other_turn_path_before_brief_or_session",
     ),
+    "Its run history leaves out what it reads, says and sends.": _AGENT_STEP
+    + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
+    "Its item is stored like any For each item": _CONTAINED
+    + "test_a_declared_closed_step_gets_closed_terms_and_content_free_records",
     "may use the web search and web fetch its place has on": (
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
         _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
     ),
-    "It too runs only on Managed Agents, and is refused": (
+    "It too runs only on Managed Agents.": (
         _CONTAINED
         + "test_only_a_declared_lookup_step_is_refused_on_another_provider_before_its_brief",
         _SCHED + "test_agent_place.py::"
         "test_a_declared_lookup_step_refuses_other_provider_before_session",
     ),
-    "A lookup step's turn holds its agent's own instructions": (
+    "A lookup step's turn holds its agent's instructions": (
         _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
         _HEADLESS + "test_a_lookup_step_is_told_nothing_its_agent_s_repository_says",
     ),
@@ -1057,14 +1060,25 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
         _HEADLESS + "test_a_lookup_step_is_told_nothing_its_agent_s_repository_says",
     ),
-    "Files its agent's sessions carry are there, but": (
+    "Its agent's files are there, but no tool it has": (
         _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
         _HEADLESS + "test_a_lookup_step_is_told_nothing_its_agent_s_repository_says",
     ),
     "A web tool switched off during the step stays on": _HEADLESS
     + "test_a_lookup_step_s_follow_up_keeps_the_web_tools_it_started_with",
-    "Only `closed` keeps nothing.": _CONTAINED
-    + "test_a_declared_closed_step_gets_closed_terms_and_content_free_records",
+    "Only `closed` leaves what it reads and says out of run history.": (
+        _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
+        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
+    ),
+    "A lookup step stopped by a spending limit continues": (
+        _AGENT_STEP + "test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn",
+        _AGENT_STEP + "test_a_retry_takes_the_files_its_failed_attempt_made",
+    ),
+    "With `at: origin` on another provider, the run starts": (
+        _W + "test_publish_checks.py::test_publish_shows_each_rule_a_run_applies",
+        _CONTAINED
+        + "test_only_a_declared_lookup_step_is_refused_on_another_provider_before_its_brief",
+    ),
     "It takes an item of one field, an id": (
         _CONTAINED + "test_a_lookup_item_that_is_not_one_uuid_never_starts",
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",

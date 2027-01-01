@@ -592,6 +592,9 @@ _CORE_RULES = {
     ("turn/unattended_capabilities.py", "_refuse"): ProviderRule(
         "runtime", "raises", "prepared tools and capability policy"
     ),
+    ("workflows/tool_declarations.py", "tools_fit"): ProviderRule(
+        "unrelated", "false", "contained step profile, not a model provider"
+    ),
 }
 _DRIVER_RULES = {
     ("anthropic/__init__.py", "AnthropicManagedAgents.extension"): ProviderRule(
@@ -2534,6 +2537,7 @@ packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDen
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|existing refusal class to cause mapping
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|existing refusal class to cause mapping
 packages/core/daimon/core/turn/output.py|_refuse_repeated_output|AdmissionDenied|indirect call|1|existing assign then return refusal builder
+packages/core/daimon/core/turn/unattended_capabilities.py|StepSessionRefused|AdmissionDenied|ClassDef|1|a workflow step's refusal that its executor tells apart, recorded as any admission refusal
 """
 
 
