@@ -3276,7 +3276,6 @@ async def _decide_again(
         if grant.hold is not None:
             subject = replace(subject, is_admin=False, client=grant.hold.client)
         grant = replace(grant, subject=subject)
-        admission = replace(admission, grant=grant)
     if grant.act_for_creator and (
         not authorize(
             policy, subject=grant.subject, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
