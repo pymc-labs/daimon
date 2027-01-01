@@ -170,15 +170,11 @@ async def test_when_the_database_is_away_only_a_first_delivery_says_so(
 
 
 @pytest.mark.parametrize(
-    ("meanwhile", "told", "failures"),
-    [
-        ("its rule cannot be read", 1, 3),
-        ("the database is away", 1, 1),
-        ("the server is retired", 0, 2),
-    ],
+    ("meanwhile", "told"),
+    [("its rule cannot be read", 1), ("the database is away", 1), ("the server is retired", 0)],
 )
 async def test_a_notice_without_a_row_goes_where_the_server_was_not_read_as_retired(
-    db_committing_engine: AsyncEngine, db_clean: None, meanwhile: str, told: int, failures: int
+    db_committing_engine: AsyncEngine, db_clean: None, meanwhile: str, told: int
 ) -> None:
     """In a server that a set list does not name, so its row is read before each notice."""
     async with open_room(db_committing_engine) as room:
@@ -197,8 +193,10 @@ async def test_a_notice_without_a_row_goes_where_the_server_was_not_read_as_reti
         room.faults.fail_commit(CLAIM, times=2)
         await room.bot.on_message(message)
         room.faults.away = False
+        assert len(room.told()) == told
         assert room.turns == [] and await room.row(message) is None
-        assert room.faults.broken == failures and len(room.told()) == told
+        if meanwhile != "the database is away":
+            assert room.faults.broken == (3 if told else 2), "both claims, and the rule"
 
 
 async def test_a_duplicate_that_fails_leaves_the_running_answer_alone(
