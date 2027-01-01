@@ -1081,10 +1081,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
     ),
-    "A lookup step stopped by a spending limit can continue": (
-        _AGENT_STEP + "test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn",
-        _AGENT_STEP + "test_a_retry_takes_the_files_its_failed_attempt_made",
-    ),
+    "A lookup step stopped by a spending limit can continue": _CONTAINED
+    + "test_a_retried_lookup_step_goes_on_about_its_own_item",
     "With `at: origin` on another provider, the run starts": (
         _W + "test_publish_checks.py::test_publish_shows_each_rule_a_run_applies",
         _CONTAINED
