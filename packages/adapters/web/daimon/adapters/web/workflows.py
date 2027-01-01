@@ -203,7 +203,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         )
         for agent in usable:
             # `server/*` names no tool to pick; a spec may still name one under it.
-            own = catalog.agent_tool_ids(agent, usable_by(agent, reached))
+            own = catalog.agent_tool_ids(agent, usable_by(agent, reached), policy)
             data = policy.data_tools
             ids = [t for t in own if not t.endswith("/*") and data.get(t) != "unusable"]
             for tool_id in ids:

@@ -86,6 +86,10 @@ Answer = Literal["run", "named", "switch", "never"]
 connection's switch for rooms people from outside read."""
 
 _Here = Literal["listed", "named"]
+RunStep = Literal["live", "closed", "test", "action"]
+_STEP_WHERE: Final[Mapping[RunStep, CallWhere]] = {"live": "step", "closed": "closed"}
+#: A live run's agent step: its changes are checked against what publishing approved.
+LIVE_STEP: Final[frozenset[CallWhere]] = frozenset({"step", "closed"})
 
 _COLUMNS: Final[tuple[RoomKind, ...]] = ("private", "space", "open", "outsiders", "unreadable")
 
@@ -186,7 +190,9 @@ class AgentTurn:
     on. `common`: the next person goes on in the same session, so nobody's own account is used.
     `page` is who can open the page the question came from. `task` is the routine, watch or
     workflow that runs, whose owner is asked in private. `step` is the kind of run a workflow's
-    agent step works in, or an Action that reads company data, which only reads in any run.
+    agent step works in (`closed`: a contained one's live run, for its server's step tools), or
+    an Action that reads company data, which only reads in any run. `step_tools` are all a contained
+    step may use, each as `connection/tool`.
     `agent_name` is what a signed call says besides the id, empty where the turn's record does
     not have it."""
 
@@ -199,7 +205,8 @@ class AgentTurn:
     common: bool = False
     page: RoomKind | None = None
     task: tuple[TaskKind, str] | None = None
-    step: Literal["live", "test", "action"] | None = None
+    step: RunStep | None = None
+    step_tools: frozenset[str] = frozenset()
     agent_name: str = field(default="", compare=False)
     dm_fire: bool | None = None
 
@@ -244,7 +251,7 @@ class AgentTurn:
             case "routine", kind if self.step is not None:
                 if not in_room and not (here and kind == "dm"):
                     return "nowhere"
-                return "step" if self.step == "live" else "run"
+                return _STEP_WHERE.get(self.step, "run")
             case "routine", "dm" if place.routine_id is not None and self.dm_fire is not None:
                 return "run" if self.dm_fire else "nowhere"
             case "routine", _ if place.routine_id is not None and (in_room or not hosted):
@@ -300,7 +307,7 @@ async def owner_turn(
     agent_id: str,
     *,
     task: tuple[TaskKind, str] | None = None,
-    step: Literal["live", "test", "action"] | None = None,
+    step: RunStep | None = None,
 ) -> AgentTurn:
     """A run nobody attends, for its owner or the person it runs as, or a turn a person's own
     coding tool began, where no card can reach them. The caller has proven whose it is."""
@@ -770,7 +777,7 @@ async def _read(
         else:
             # A live step's change is checked against its approval when sent.
             usable.append(
-                replace(reach, reads_only=_only_reads(reach, room) and turn.where != "step")
+                replace(reach, reads_only=_only_reads(reach, room) and turn.where not in LIVE_STEP)
             )
     known = {reach.connection.id for reach in (*usable, *waiting)}
     more = _called([reach for reach in guests if reach.connection.id not in known], rows, own)

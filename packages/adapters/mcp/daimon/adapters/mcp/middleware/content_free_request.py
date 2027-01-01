@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from typing import Final, cast
 
 import jwt
 from daimon.core.content_free_logs import marked
 from daimon.core.mcp_auth import CONTENT_FREE_CLAIM
+from daimon.core.tool_safety import UNLISTED_TOOL
 from daimon.core.workflows.tool_declarations import CLOSED_TOOLS
 from starlette.applications import Starlette
 from starlette.datastructures import State
@@ -18,8 +20,6 @@ REPLY_MARK_SCOPE = "daimon.content_free_reply"
 
 #: The tools a content-free credential may call, by the name it calls them.
 CLOSED_TOOL_NAMES: Final = frozenset(tool.partition("/")[2] for tool in CLOSED_TOOLS)
-#: What a record calls any other tool such a credential asked for. Never a tool's own name.
-UNLISTED_TOOL: Final = "unlisted_tool"
 
 _NO_DECIDING_TOOL = (
     "The mail decision runs only on the managed-agents path, which offers only "
@@ -83,11 +83,19 @@ ROUTE_CREDENTIALS: dict[str, tuple[str, str]] = {
 }
 
 
-def kept_tool_name(name: str, *, method: str | None, content_free: bool) -> str:
+def own_tool_names(listed: Collection[str]) -> Collection[str]:
+    """The names a content-free credential may call: what its running step lists of a company
+    server's (`listed`), or with none the declared ones of Daimon's own."""
+    return listed or CLOSED_TOOL_NAMES
+
+
+def kept_tool_name(
+    name: str, *, method: str | None, content_free: bool, listed: Collection[str] = ()
+) -> str:
     """The tool name a record, log line or label may keep. The model chooses the name it
-    calls, and a content-free one has read the mail: its call keeps only a declared tool's.
-    A listing's name is Daimon's own."""
-    if not content_free or method == "tools/list" or name in CLOSED_TOOL_NAMES:
+    calls, and a content-free one has read the mail: its call keeps only one of
+    `own_tool_names`. A listing's name is Daimon's own."""
+    if not content_free or method == "tools/list" or name in own_tool_names(listed):
         return name
     return UNLISTED_TOOL
 

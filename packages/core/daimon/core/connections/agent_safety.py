@@ -22,6 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
 from daimon.core.connections.access import Sessions, on_the_team
 from daimon.core.connections.agent_use import (
+    LIVE_STEP,
     UNCHECKED,
     AgentTurn,
     AgentUse,
@@ -106,7 +107,7 @@ def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Of
     return (
         not tool.reads
         and not turn.place.attended
-        and (not conn.kept_to_spaces or turn.where == "step")
+        and (not conn.kept_to_spaces or turn.where in LIVE_STEP)
         and any(
             unattended_write_listed(policy, server_name=name, tool_name=tool.name)
             for name in (reach.handle, conn.key)

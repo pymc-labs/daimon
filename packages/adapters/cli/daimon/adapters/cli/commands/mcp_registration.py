@@ -45,7 +45,8 @@ from typer.core import TyperCommand
 
 _FILE_READ = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
 _FILE_SHAPE = (
-    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps and titles."
+    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps, "
+    "titles and step_tools."
 )
 _TOOLS = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
 _WARNINGS = "Invalid cannot_undo. List each irreversible write once."
@@ -57,6 +58,10 @@ _FROM_APPS = (
 _TITLES = (
     "Invalid titles. Name a listed tool and give it at most "
     f"{TITLE_MAX_CHARS} Latin letters, digits and plain punctuation."
+)
+_STEP_TOOLS = (
+    "Invalid step_tools. Give each tool, none of them in tools, its kind (read or write), its "
+    "description and the JSON schema of its arguments."
 )
 _STDIN = "Give the deployment choices as one JSON object on standard input."
 _DEPLOYMENT_SHAPE = (
@@ -124,6 +129,7 @@ class ToolDifferences:
     cards: tuple[str, ...]
     app_uses: tuple[str, ...]
     titles: tuple[str, ...]
+    step_tools: tuple[str, ...]
     order_changed: bool
 
 
@@ -185,6 +191,7 @@ def read_reviewed(data: bytes) -> DoorSettings:
         "cards",
         "from_apps",
         "titles",
+        "step_tools",
     }:
         raise InvalidInput(_FILE_SHAPE)
     try:
@@ -197,6 +204,8 @@ def read_reviewed(data: bytes) -> DoorSettings:
             raise InvalidInput(_WARNINGS) from None
         if location[:1] == ("titles",):
             raise InvalidInput(_TITLES) from None
+        if location[:1] == ("step_tools",):
+            raise InvalidInput(_STEP_TOOLS) from None
         if refusal := card_refusal(error):
             raise InvalidInput(refusal) from None
         if location[:1] in ((), ("from_apps",)):
@@ -261,7 +270,7 @@ def compose_entry(
     door = {
         "tools": [[name, kind] for name, kind in reviewed.tools],
         "cannot_undo": sorted(reviewed.cannot_undo),
-        **reviewed.model_dump(mode="json", include={"cards", "from_apps", "titles"}),
+        **reviewed.model_dump(mode="json", include={"cards", "from_apps", "titles", "step_tools"}),
         **{key: True for key, value in choices.items() if value is True},
     }
     element: dict[str, JsonValue] = {**outer, "door": cast("JsonValue", door)}
@@ -400,6 +409,14 @@ def registration_differences(
     expected = dict(reviewed.tools)
     actual = dict(configured.tools)
     common = expected.keys() & actual.keys()
+    # As JSON: `true` is no `1` in a schema.
+    step_tools = [
+        {
+            (n, json.dumps(t.model_dump(mode="json"), sort_keys=True))
+            for n, t in d.step_tools.items()
+        }
+        for d in (reviewed, configured)
+    ]
     return ToolDifferences(
         missing=tuple(sorted(expected.keys() - actual.keys())),
         extra=tuple(sorted(actual.keys() - expected.keys())),
@@ -426,6 +443,7 @@ def registration_differences(
                 if reviewed.titles.get(name) != configured.titles.get(name)
             )
         ),
+        step_tools=tuple(sorted({name for name, _ in step_tools[0] ^ step_tools[1]})),
         order_changed=(expected.keys() == actual.keys() and tuple(expected) != tuple(actual)),
     )
 
@@ -533,20 +551,23 @@ def _check_report(
         or differences.cards
         or differences.app_uses
         or differences.titles
+        or differences.step_tools
         or differences.order_changed
     ):
         count = "1 tool" if len(reviewed.tools) == 1 else f"{len(reviewed.tools)} tools"
         return (
             f"Checked {count} against the reviewed file. "
-            "All names, kinds, order, warnings, cards, app uses and titles match.\n"
+            "All names, kinds, order, warnings, cards, app uses, titles and step tools match.\n"
             f"Registration digest: {registration.digest}\n"
             f"{_OTHER_RECEIVERS}\n"
             f"{_OFFLINE_LIMIT}",
             0,
         )
 
-    reviewed_positions = {name: index for index, (name, _) in enumerate(reviewed.tools, 1)}
-    configured_positions = {name: index for index, (name, _) in enumerate(target.door.tools, 1)}
+    def positions(door: DoorSettings) -> dict[str, int]:
+        return {name: n for n, name in enumerate([*dict(door.tools), *door.step_tools], 1)}
+
+    reviewed_positions, configured_positions = positions(reviewed), positions(target.door)
 
     def safe_names(names: tuple[str, ...]) -> str:
         values: list[str] = []
@@ -569,6 +590,7 @@ def _check_report(
         f"Changed cards: {safe_names(differences.cards)}\n"
         f"Changed app uses: {safe_names(differences.app_uses)}\n"
         f"Changed titles: {safe_names(differences.titles)}\n"
+        f"Changed step tools: {safe_names(differences.step_tools)}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n"
         f"{_OFFLINE_LIMIT}",

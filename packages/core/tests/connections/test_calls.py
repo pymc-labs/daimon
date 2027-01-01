@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import get_args
@@ -38,6 +38,7 @@ from daimon.core.connections.calls import (
     list_tools,
     recent,
     record,
+    step_let_through,
 )
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.model import GONE, Actor, Deps, Offered, Person, Reach, Refused
@@ -70,6 +71,8 @@ from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from pydantic import JsonValue
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
@@ -622,6 +625,178 @@ async def test_a_rule_can_hold_or_stop_a_read_and_nothing_leaves(scene: Scene) -
         scene.deps, scene.agent(scene.adder, "ask"), "docs", "search", {}, via="make_change"
     )
     assert isinstance(approved, dict), "the read a rule asks on runs once approved"
+
+
+class Records:
+    """A company data server, reached by the service's own sender. A contained step has its
+    `read_item` and `finish`."""
+
+    def __init__(self, scene: Scene) -> None:
+        self.scene, self.asked = scene, list[str]()
+        words = {"description": "Reviewed", "input_schema": {"type": "object"}}
+        entry = {
+            "name": "records", "url": URL, "issuer": "example", "audience": "records",
+            "workspaces": ["discord:g-1"], "channel_scoped": False,
+            "door": {
+                "tools": [["pay", "write"]],
+                "step_tools": {
+                    "read_item": words | {"kind": "read"},
+                    "finish": words | {"kind": "write"},
+                },
+            },
+        }  # fmt: skip
+        identity = McpIdentitySettings.model_validate({"servers": [entry]})
+        upstream = replace(scene.deps.upstream, identity=identity, sender=self)
+        settings = scene.deps.settings.model_copy(update={"mcp_identity": identity})
+        self.deps = replace(scene.deps, upstream=upstream, settings=settings)
+        self.instructions = None
+
+    def open(self, *_: object, **__: object) -> Records:
+        return self
+
+    async def list_tools(self) -> list[dict[str, JsonValue]]:
+        self.asked.append("its tools")
+        return [{"name": "finish"}, {"name": "pay"}]
+
+    async def call_tool_result(
+        self, name: str, arguments: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        self.asked.append(name)
+        return {"content": [], "isError": False}
+
+    async def reach(self) -> Reach:
+        """The shared connection, as the one this server is declared for."""
+        row = {"name": "records", "id": self.scene.conn.id}
+        sql = (
+            "update connections set signed_server = :name, sign_in = 'signed',"
+            " kept_to_spaces = true, answers_per_person = true where id = :id"
+        )
+        async with self.scene.sessions.begin() as session:
+            await session.execute(text(sql), row)
+        return replace(await self.scene.reach(self.scene.adder), called="docs")
+
+    def closed(self, *tools: str, rule: Rule = "alone") -> ByAgent:
+        """A contained step of a workflow's live run that lists `tools`."""
+        run = self.scene.routine(self.scene.adder)
+        # In a private place: a room would need its Spaces known, and the server kept to them.
+        place = replace(run.turn.place, kind="dm", room_id=None)
+        turn = replace(
+            run.turn, place=place, task=("workflow", "w"), step="closed",
+            step_tools=frozenset(tools),
+        )  # fmt: skip
+        return ByAgent(turn, _says(rule))
+
+
+async def test_only_a_running_steps_own_tool_may_end_it(scene: Scene) -> None:
+    """Every other exact call only reads, whoever approved what. The step's tools are the
+    declaration's, so the server is never asked for its own list."""
+    await scene.build()
+    await scene.for_agent()
+    await scene.share_with_everyone()
+    records = Records(scene)
+    exact, step = await records.reach(), records.closed("docs/read_item", "docs/finish", "docs/pay")
+
+    async def use(who: ByAgent, tool: str, where: Reach | str = exact) -> object:
+        return await call(records.deps, who, where, tool, {}, via="use_tool")
+
+    assert isinstance(await use(step, "finish"), dict) and records.asked == ["finish"]
+    live = replace(step, turn=replace(step.turn, step="live"))
+    assert isinstance(await use(live, "finish"), Refused)
+    assert records.asked == ["finish", "its tools"], "the same list for a step that is not closed"
+    for who, tool in (
+        (records.closed("docs/finish", rule="deny"), "finish"),
+        (records.closed("docs/read_item"), "finish"),
+        (records.closed("other/finish"), "finish"),
+        (step, "pay"),
+        (step, "made_up"),
+    ):
+        assert isinstance(await use(who, tool), Refused), (who, tool)
+    assert records.asked.count("finish") == 1 and "pay" not in records.asked
+
+
+@pytest.mark.parametrize(
+    ("tool", "level", "rule", "runs"),
+    [
+        ("read_item", None, "allow", True),
+        ("read_item", "full", "allow", True),
+        ("read_item", "ask", "allow", False),
+        ("read_item", "none", "allow", False),
+        ("finish", None, "alone", True),
+        ("finish", "full", "alone", True),
+        ("finish", "ask", "alone", False),
+        ("finish", "none", "alone", False),
+        ("finish", None, "allow", False),
+        ("finish", "full", "allow", False),
+    ],
+)
+async def test_an_admins_level_holds_for_a_running_steps_tool(
+    scene: Scene, tool: str, level: store.Level | None, rule: Rule, runs: bool
+) -> None:
+    """A level only refuses. A read runs without one, and a change only where publishing approved it
+    (`alone`), though a row from before gives it full access."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact = await records.reach()
+
+    step = records.closed("docs/read_item", "docs/finish", rule=rule)
+    async with scene.sessions.begin() as session:
+        await review.note_listing(session, scene.conn, [{"name": "read_item"}, {"name": "finish"}])
+        if level is not None:
+            await store.set_level(
+                session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, name=tool,
+                level=level,
+            )  # fmt: skip
+
+    listed = [str(entry["name"]) for entry in await step_let_through(records.deps, step, exact)]
+    result = await call(records.deps, step, exact, tool, {}, via="use_tool")
+
+    assert (tool in listed, isinstance(result, dict)) == (runs, runs), result
+    assert records.asked == ([tool] if runs else [])
+
+
+async def test_a_contained_steps_call_of_an_ordinary_connection_only_reads(scene: Scene) -> None:
+    await scene.build()
+    await scene.for_agent()
+    exact = replace(await scene.reach(scene.adder), called="docs")
+    step = Records(scene).closed("docs/search", "docs/delete")
+    assert isinstance(await call(scene.deps, step, exact, "search", {}, via="use_tool"), dict)
+    refused = await call(scene.deps, step, exact, "delete", {}, via="use_tool")
+    assert isinstance(refused, Refused)
+    assert scene.server.methods.count("tools/call") == 1
+
+
+async def test_an_exact_call_keeps_its_signed_server(scene: Scene) -> None:
+    """The same id and address under another declaration is another target."""
+    await scene.build()
+    await scene.for_agent()
+    found = replace(await scene.reach(scene.adder), called="docs")
+    other = replace(found, connection=found.connection.model_copy(update={"signed_server": "x"}))
+    agent = scene.agent(scene.adder)
+    assert isinstance(await call(scene.deps, agent, found, "search", {}, via="use_tool"), dict)
+    assert isinstance(await call(scene.deps, agent, other, "search", {}, via="use_tool"), Refused)
+
+
+async def test_a_steps_list_hides_what_a_rule_stops(scene: Scene) -> None:
+    """The list and the call ask the same rules."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact, step = await records.reach(), records.closed("docs/read_item", "docs/finish")
+
+    async def rule(reach: Reach, tool: Offered, arguments: object) -> Rule:
+        return "deny" if tool.name == "read_item" else "alone"
+
+    async def names(who: ByAgent) -> list[object]:
+        return [tool["name"] for tool in await step_let_through(records.deps, who, exact)]
+
+    assert await names(step) == ["read_item", "finish"]
+    assert await names(replace(step, verdict=rule)) == ["finish"]
+    assert await names(replace(step, verdict=_says("allow"))) == ["read_item"], "needs its yes"
+    assert await names(records.closed("docs/finish")) == ["finish"]
+    await scene.pause()
+    assert await names(step) == []
+    assert records.asked == []
 
 
 async def test_an_agent_is_never_handed_a_sign_in_link(scene: Scene) -> None:

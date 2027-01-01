@@ -1544,6 +1544,7 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"door": {"tools": [["x", "read"]], "titles": {"x": "Find \u202eit"}}}, "titles"),
         ({"door": {"tools": [["x", "read"]], "titles": {"x": "<@1> *now*"}}}, "titles"),
         ({"door": {"tools": [["x", "read"]], "titles": {"x": 1}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "step_tools": {"y": {"kind": "read"}}}}, "step_tools"),
         ({"door": {"tools": [], "extra": True}}, "tools"),
         ({"door": {"tools": [["x", "read"]], "from_apps": []}}, "from_apps"),
         ({"door": {"tools": [["x", "read"]], "from_apps": {"x": "other"}}}, "from_apps"),

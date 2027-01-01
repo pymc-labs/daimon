@@ -24,7 +24,13 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
-from daimon.core.tool_safety import DeclaredPolicy, ToolCall, ToolSafetyPolicy, is_daimon_server
+from daimon.core.tool_safety import (
+    CompanyServer,
+    DeclaredPolicy,
+    ToolCall,
+    ToolSafetyPolicy,
+    is_daimon_server,
+)
 from daimon.core.turn.approvals import RuleLookup, rule_for
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, parse_spec, slug
@@ -93,11 +99,18 @@ def agent_name(agent: BetaManagedAgentsAgent) -> str:
     return str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
 
 
-def agent_tool_ids(agent: BetaManagedAgentsAgent, servers: Sequence[AgentServer] = ()) -> list[str]:
+def agent_tool_ids(
+    agent: BetaManagedAgentsAgent,
+    servers: Sequence[AgentServer] = (),
+    policy: ToolSafetyPolicy | None = None,
+) -> list[str]:
     """The `server/tool` ids of the agent's enabled MCP tools, those of the connections among
     its `servers` included. A toolset on by default enables tools it does not list, as run time
     reads it (`tool_client._enabled`), and Managed Agents lists only the configured ones, so it adds
-    `server/*`, as a connection whose tools are not known here does (`AgentServer.others`)."""
+    `server/*`, as a connection whose tools are not known here does (`AgentServer.others`). Of a
+    company data server (`company_servers`) it has only what `policy` says is declared for everyone,
+    not what a listing from before named."""
+    company = company_servers(policy, servers)
     ids: list[str] = []
     for t in agent.tools:
         if t.type != "mcp_toolset":
@@ -110,8 +123,22 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent, servers: Sequence[AgentServer]
         for s in servers
         if s.connection is not None
         for name, on in [*s.tools.items(), (ANY_TOOL, s.others)]
-        if on
+        if on and (s.name not in company or name in company[s.name].tools)
     ]
+
+
+def company_servers(
+    policy: ToolSafetyPolicy | None, servers: Sequence[AgentServer]
+) -> dict[str, CompanyServer]:
+    """The company data servers among an agent's `servers`, by its name for each. Only a connection
+    signed under the declared name is one: a name alone is anybody's, and a name that the agent's
+    own definition uses is that server's (`agent_servers.usable_by`)."""
+    known = policy.company if isinstance(policy, DeclaredPolicy) else {}
+    return {
+        s.name: known[s.connection.signed_server]
+        for s in servers
+        if s.connection is not None and s.connection.signed_server in known
+    }
 
 
 def _held(agent: BetaManagedAgentsAgent, servers: Servers) -> Sequence[AgentServer]:
@@ -145,7 +172,7 @@ async def tool_catalog(
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
     held_by = servers or {}
-    tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ())) for a in listed}
+    tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ()), policy) for a in listed}
     rules = {} if rules_of is None else await _rules(policy, listed, spec, rules_of, held_by)
     return catalog_of(
         policy,
@@ -157,7 +184,20 @@ async def tool_catalog(
         duplicate_servers={
             agent_key(a): d for a in listed if (d := _duplicates(_held(a, held_by)))
         },
+        company={
+            agent_key(a): {
+                name: server.steps
+                for name, server in company_servers(policy, _open(held_by.get(a.id, ()))).items()
+            }
+            for a in listed
+        },
     )
+
+
+def _open(servers: Sequence[AgentServer]) -> list[AgentServer]:
+    return [
+        s for s in servers if s.connection is not None and not (s.needs_yes or s.connection.paused)
+    ]
 
 
 def _duplicates(servers: Sequence[AgentServer]) -> frozenset[str]:

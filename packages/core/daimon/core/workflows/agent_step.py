@@ -130,6 +130,8 @@ from daimon.core.workflows.runs import (
     running_agent_node,
     running_agent_work,
 )
+from daimon.core.workflows.signed_step import ITEM_REFUSED as SIGNED_ITEM_REFUSED
+from daimon.core.workflows.signed_step import TEST_REFUSED, item_id, signed_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -232,8 +234,13 @@ def _contained_refusal(work: StepWork, node: AgentNode) -> str | None:
     if old is None:
         if node.contained is None:
             return None
-        if contained_step_problems(work.spec, work.step.node_id):
+        if contained_step_problems(work.spec, work.step.node_id, work.catalog):
             return CONTAINED_REFUSED
+        if signed_tools(node):
+            if work.run.mode != "live":
+                return TEST_REFUSED
+            if item_id(work.context.get("item")) is None:
+                return SIGNED_ITEM_REFUSED
         if node.contained.profile == "lookup" and not _id_item(work.context.get("item")):
             return ITEM_REFUSED
     elif is_two_legacy_steps(node):
@@ -687,7 +694,8 @@ def step_decider(
     words = contained_words(node)
     node = as_declared(node)
     contained = node.contained is not None
-    held = held_tools(node)
+    # A company data tool is never called by its own server's name.
+    held = held_tools(node) - signed_tools(node)
     web = tools_of(node).builtins if contained else frozenset[str]()
     # Daimon's memory tools stand for the built-ins a Claude step reads its memory with.
     memory = not MEMORY_BUILTINS.isdisjoint(tools_of(node).builtins)

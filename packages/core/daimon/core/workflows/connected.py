@@ -17,7 +17,7 @@ from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone, safety_of
-from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn
+from daimon.core.connections.agent_use import LIVE_STEP, AgentTurn, RunStep, agent_use, owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps, find_here, no_answer, own_tools
 from daimon.core.connections.decide import Rule, decide_call
 from daimon.core.connections.declared import within
@@ -33,8 +33,9 @@ from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, ToolVerdict
 from daimon.core.workflows.place import workflow_subject
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import Sessions, StepWork
+from daimon.core.workflows.signed_step import signed_tools
 from daimon.core.workflows.spec import ActionNode, AgentNode
-from daimon.core.workflows.taint import reads_company_data
+from daimon.core.workflows.taint import named_tools, reads_company_data
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Daimon's tools that show an agent its connections, or read what is not a tool.
@@ -119,11 +120,17 @@ async def turn_of_run(
         )
         place = of_routine(subject, platform=tenant.platform, owner=account, held=held)
         place = replace(place, kind=place.kind or "dm", routine_id=None)
-    step = run.mode if isinstance(work.node, AgentNode) else None
+    step: RunStep | None = run.mode if isinstance(work.node, AgentNode) else None
+    if step == "live" and signed_tools(work.node):
+        step = "closed"
     if reads_company_data(work.node, work.catalog):
         step = "action"
     task: tuple[TaskKind, str] = ("workflow", str(run.workflow_id))
-    return await owner_turn(session, place, agent_id, task=task, step=step)
+    turn = await owner_turn(session, place, agent_id, task=task, step=step)
+    if step != "closed" or not isinstance(work.node, AgentNode):
+        return turn
+    # Less those its `writes` refuse, which it is not offered either.
+    return replace(turn, step_tools=signed_tools(work.node).intersection(named_tools(work.node)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +199,7 @@ def behind_of(
         )
         verdict = await safety_of(sm, policy, turn, reach, inner, reads=tool.reads)
         rule: Rule = "alone" if runs_alone(policy, turn, reach, tool) else "allow"
-        step = turn.where == "step"
+        step = turn.where in LIVE_STEP
         alone = decide_call(reach, tool, "run", app=False, rule=rule, attended=False, step=step)
         if verdict.outcome != "allow" or alone.verdict == "run":
             return Behind(inner, tool.reads, verdict, reach.connection.kept_to_spaces)

@@ -23,6 +23,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.workflows.expressions import ExpressionError, template_refs
 from daimon.core.workflows.graph import ancestors, templates_of
+from daimon.core.workflows.signed_step import signed_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -79,6 +80,10 @@ class SkillPin(BaseModel):
     version: str
 
 
+#: What a contained step may do with each tool a company data server keeps for one.
+StepTools = dict[str, Literal["read", "write", "unusable"]]
+
+
 class Catalog(BaseModel):
     """What the editor's agents can call, keyed `server/tool`; built by the caller."""
 
@@ -111,6 +116,12 @@ class Catalog(BaseModel):
     default_agent: str | None = None
     #: Each agent's own model, by key; an agent absent here has the deployment's default.
     models: dict[str, str] = Field(default_factory=dict[str, str])
+    #: Each agent's company data servers that it may use now, by its name for them, and what a
+    #: contained step may do with the tools each keeps for one. An agent absent here comes from a
+    #: saved version, which keeps no connection.
+    company: dict[str, dict[str, StepTools]] = Field(
+        default_factory=dict[str, dict[str, StepTools]]
+    )
     #: The MCP server names an agent attaches more than once; a run finds none of them.
     duplicate_servers: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
 
@@ -123,6 +134,7 @@ def catalog_of(
     rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
     default_agent: str | None = None,
     duplicate_servers: Mapping[str, frozenset[str]] | None = None,
+    company: Mapping[str, dict[str, StepTools]] | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -135,6 +147,7 @@ def catalog_of(
         rules=dict(rules or {}),
         default_agent=default_agent,
         duplicate_servers=dict(duplicate_servers or {}),
+        company=dict(company or {}),
     )
 
 
@@ -248,6 +261,20 @@ def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write",
     return policy.data_tools if isinstance(policy, DeclaredPolicy) else {}
 
 
+def step_tools(catalog: Catalog | None, agent: str | None) -> StepTools:
+    """The same of the tools kept for contained steps by the company data servers of this agent,
+    the default one for None. Of an agent from a saved version, those of the workspace's own signed
+    connections by their names: the call itself finds the connection."""
+    if catalog is None:
+        return {}
+    servers = catalog.company.get(agent or catalog.default_agent or "")
+    if servers is None:
+        policy = catalog.policy
+        known = policy.company.values() if isinstance(policy, DeclaredPolicy) else ()
+        servers = {name: server.steps for server in known for name in server.names}
+    return {f"{name}/{tool}": use for name, steps in servers.items() for tool, use in steps.items()}
+
+
 def reads_company_data(node: AnyNode, catalog: Catalog | None) -> bool:
     """An Action whose tool is a read, as its company data server declares it."""
     return isinstance(node, ActionNode) and data_tools(catalog).get(node.tool) == "read"
@@ -276,7 +303,8 @@ def _exposed(node: AnyNode, spec: Spec, catalog: Catalog | None) -> bool:
     """Exposed to outside content by its own tools, whatever it reads."""
     inner = node.do if isinstance(node, ForEachNode) else node
     if isinstance(inner, AgentNode):
-        if inner.builtins not in (None, "none"):
+        # A company data server's contained step reads outside content by design.
+        if inner.builtins not in (None, "none") or signed_tools(inner):
             return True
         if catalog is not None:
             return any(

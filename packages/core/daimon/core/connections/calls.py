@@ -33,6 +33,7 @@ from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import review
 from daimon.core.connections.access import Sessions, reached
 from daimon.core.connections.agent_use import (
+    LIVE_STEP,
     PRIVATE_ONLY,
     SPACES_UNREAD,
     AgentTurn,
@@ -47,7 +48,13 @@ from daimon.core.connections.decide import (
     decide_call,
     decide_read,
 )
-from daimon.core.connections.declared import fit, hosted_personal_google_refusal, within
+from daimon.core.connections.declared import (
+    fit,
+    hosted_personal_google_refusal,
+    step_listing,
+    step_may_use,
+    within,
+)
 from daimon.core.connections.model import (
     Deps,
     Offered,
@@ -610,7 +617,8 @@ async def _same_target(deps: CallDeps, caller: Caller, target: Reach) -> Reach:
             (
                 reach
                 for reach in candidates
-                if (reach.connection.id, reach.connection.url) == (row.id, row.url)
+                if (reach.connection.id, reach.connection.url, reach.connection.signed_server)
+                == (row.id, row.url, row.signed_server)
                 and not reach.needs_yes
             ),
             None,
@@ -744,14 +752,21 @@ async def _tool_rows(
     listed: Sequence[review.Listed] = (),
     *,
     asked: bool = True,
+    closed: bool = False,
 ) -> list[store.ConnectionToolRow]:
     """The connection's tools for the caller the server `listed` them for, each with its level
     (`review.as_listed`). `asked` is False where the server was not: what is `listed` and not
-    stored yet then counts as listed for the first time (`review.first_listed`)."""
+    stored yet then counts as listed for the first time (`review.first_listed`). For a `closed`
+    step a level only refuses (`declared.step_may_use`): what its publisher did not approve asks
+    first, whatever a row from before gives."""
     async with deps.upstream.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     if not asked:
         rows += review.first_listed(conn, rows, listed)
+    if closed:
+        rows = [
+            r.model_copy(update={"level": None if step_may_use(r.level) else "none"}) for r in rows
+        ]
     return within(deps.upstream.identity, conn, review.as_listed(conn, rows, listed))
 
 
@@ -842,7 +857,8 @@ async def _ready(
     is False where the caller knows itself whether the tool works from there."""
     if listed is None:
         listed = await _listed(deps, caller, reach, patient=True)
-    rows = await _tool_rows(deps, reach.connection, listed, asked=asked)
+    closed = isinstance(caller, ByAgent) and caller.turn.where == "closed"
+    rows = await _tool_rows(deps, reach.connection, listed, asked=asked, closed=closed)
     offered = review.tool_standing(listed, rows, tool)
     rule: Rule = "allow"
     attended, step, app = True, False, isinstance(caller, Person)
@@ -852,7 +868,7 @@ async def _ready(
     if placed:
         _check_place(deps, caller, reach.connection, offered)
     if isinstance(caller, ByAgent) and arguments is not None:
-        attended, step = caller.turn.asks or caller.approved, caller.turn.where == "step"
+        attended, step = caller.turn.asks or caller.approved, caller.turn.where in LIVE_STEP
         if offered is not None:
             rule = await caller.verdict(reach, offered, arguments)
     decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended, step=step)
@@ -893,6 +909,36 @@ async def reads_let_through(
             continue
         let.add(tool)
     return frozenset(let)
+
+
+def _step_listing(deps: CallDeps, caller: Caller, reach: Reach) -> tuple[review.Listed, ...]:
+    """What a contained step that runs now may use of this connection: the tools it lists that the
+    connection's server declares for such a step. Empty for any other caller."""
+    if not isinstance(caller, ByAgent) or caller.turn.where != "closed":
+        return ()
+    tools = (tool.partition("/") for tool in caller.turn.step_tools)
+    names = {name for handle, _, name in tools if handle == reach.handle}
+    return step_listing(deps.upstream.identity, reach.connection, names)
+
+
+async def step_let_through(deps: CallDeps, caller: ByAgent, reach: Reach) -> list[review.Listed]:
+    """Those of a contained step's tools that `call` would run now, by `_ready` too, so a rule that
+    stops a call also hides its tool. The server is not asked. Nothing is recorded."""
+    try:
+        now = await _same_target(deps, caller, reach)
+    except Stop:
+        return []
+    found, declared = list[review.Listed](), _step_listing(deps, caller, now)
+    for tool in declared:
+        name = str(tool["name"])
+        try:
+            await _ready(
+                deps, caller, now, name, "use_tool", arguments={}, listed=declared, asked=False
+            )
+        except Stop:
+            continue
+        found.append(tool)
+    return found
 
 
 async def readable(
@@ -949,7 +995,10 @@ async def call(
     sign-in and a server that does not answer all come back as `Refused` with the text for
     the person; a tool's own error is a result. `timeout_s` ends the call sooner than its limits;
     `sending` runs once the server is reached, right before the call goes out, and what it raises
-    ends the use with nothing sent or recorded."""
+    ends the use with nothing sent or recorded.
+
+    An exact `Reach` only reads, for every caller but one: a contained step that runs, with a tool
+    it lists and its server declares for one (`_step_listing`), which may end it."""
 
     if (via == "direct") is isinstance(caller, ByAgent) and via not in ("use_tool", "make_change"):
         raise ValueError("an agent calls with use_tool or make_change, a coding tool by name")
@@ -957,15 +1006,20 @@ async def call(
     async def work(reach: Reach) -> Result:
         conn = reach.connection
         exact = isinstance(connection_key, Reach)
-        listed = await _listed(deps, caller, reach, patient=True) if exact else None
+        declared = _step_listing(deps, caller, reach) if exact else ()
+        of_step = tool in [entry["name"] for entry in declared]
+        listed, as_called = declared if of_step else None, via
+        if exact and not of_step:
+            listed, as_called = await _listed(deps, caller, reach, patient=True), "read"
         standing = await _ready(
             deps,
             caller,
             reach,
             tool,
-            "read" if exact else via,
+            as_called,
             arguments=arguments,
             listed=listed,
+            asked=not of_step,
         )
         if isinstance(connection_key, Reach):
             reach = await _same_target(deps, caller, connection_key)
@@ -994,9 +1048,10 @@ async def call(
                         caller,
                         current,
                         tool,
-                        "read",
+                        as_called,
                         arguments=arguments,
                         listed=listed,
+                        asked=not of_step,
                     )
                 sent = True
                 return await opened.call_tool_result(tool, arguments)
@@ -1040,6 +1095,7 @@ __all__ = [
     "recent",
     "record",
     "tool_names",
+    "step_let_through",
 ]
 
 

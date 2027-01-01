@@ -24,8 +24,19 @@ CONTAINED_TOOLS: Final[Mapping[str, frozenset[Profile]]] = {
 }
 
 
+def own_tool(tool: str) -> bool:
+    """Whether `server/tool` names a tool of Daimon's own server."""
+    return tool.startswith("daimon-mcp/")
+
+
 def tools_fit(profile: Profile, tools: Collection[str]) -> bool:
-    """Whether a step of `profile` may hold exactly `tools`: some, each made for it."""
+    """Whether a step of `profile` may hold exactly `tools`: some, each made for it. A `closed`
+    step may hold one company data server's tools instead, never with Daimon's own. Its server
+    says which are made for such a step, so that is read where a step is published and started
+    (`validate.contained_step_problems`) and at each call (`door_selection.tool_fit`)."""
+    if profile == "closed" and tools and not any(own_tool(tool) for tool in tools):
+        named = [tool.partition("/") for tool in tools]
+        return all(s and name for s, _, name in named) and len({s for s, *_ in named}) == 1
     return bool(tools) and all(profile in CONTAINED_TOOLS.get(tool, ()) for tool in tools)
 
 

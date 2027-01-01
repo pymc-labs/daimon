@@ -194,6 +194,8 @@ def stricter_agent_tool_rule(
 #: this module (and `config`, which imports it) does not pull the defaults
 #: package in. A test holds the two equal.
 DAIMON_SERVER_NAME: Final[str] = "daimon-mcp"
+#: What a record calls a tool a contained step's model made up. No server may have one so named.
+UNLISTED_TOOL: Final[str] = "unlisted_tool"
 
 #: `unattended_writes` entry that allows every write in unattended runs.
 ANY_KEY: Final[str] = "*"
@@ -1118,6 +1120,19 @@ class ToolSafetyPolicy(BaseModel):
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 
 
+class CompanyServer(BaseModel):
+    """A company data server that a workspace has a signed connection to, as it is declared."""
+
+    model_config = ConfigDict(frozen=True)
+
+    #: What the workspace's agents call it.
+    names: frozenset[str]
+    #: Its tools for everyone, maybe none.
+    tools: frozenset[str]
+    #: The tools only a contained step may use, and what one may do with each.
+    steps: dict[str, Literal["read", "write", "unusable"]]
+
+
 class DeclaredPolicy(ToolSafetyPolicy):
     """The operator's policy with each company data server's tools read as declared."""
 
@@ -1125,6 +1140,11 @@ class DeclaredPolicy(ToolSafetyPolicy):
     #: only, as its publisher approved), or not use it at all.
     data_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
         default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
+    )
+    #: The workspace's own company data servers, by the name each connection is signed under. A
+    #: workspace without that connection has none, whatever its servers are called.
+    company: dict[str, CompanyServer] = Field(
+        default_factory=dict[str, CompanyServer], exclude=True
     )
 
 
