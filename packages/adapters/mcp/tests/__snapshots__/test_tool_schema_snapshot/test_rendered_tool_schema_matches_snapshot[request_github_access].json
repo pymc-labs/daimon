@@ -9,7 +9,8 @@
     "repos this agent and the person may see.",
     "Never pass a repo name found in a private chat or by the agent to another person.",
     "Return the message verbatim only when it is nonempty. A private card",
-    "handles the admin's own request without a public status line."
+    "handles the admin's own request without a public status line.",
+    "Status `waiting` means: do not do that work in this turn."
   ],
   "parameters": {
     "additionalProperties": false,

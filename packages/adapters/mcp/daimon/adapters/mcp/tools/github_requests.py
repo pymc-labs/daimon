@@ -57,7 +57,7 @@ from daimon.core.stores.github_access_requests import (
     AccessRequest,
     AdminRecipient,
     get_request,
-    handed_out_since,
+    handed_out_for_turn,
     is_person_wait,
     list_asker_requests,
     list_server_admin_recipients,
@@ -256,9 +256,9 @@ async def _main_request_facts(
 async def _queued_for_a_later_turn(
     session: AsyncSession, *, origin: TurnOriginRow, agent_id: uuid.UUID, repo_name: str
 ) -> GitHubRequestResult | None:
-    """The answer when this turn's work was queued since it began: the call saves nothing."""
+    """The answer when the work this turn asked for is in the queue: the call saves nothing."""
     assert origin.platform in ("discord", "slack")
-    request_id = await handed_out_since(
+    request_id = await handed_out_for_turn(
         session,
         tenant_id=origin.tenant_id,
         platform=origin.platform,
@@ -266,14 +266,13 @@ async def _queued_for_a_later_turn(
         requester_account_id=origin.account_id,
         agent_id=agent_id,
         repo_name=repo_name,
-        since=origin.created_at,
+        turn_origin_id=origin.id,
     )
     if request_id is None:
         return None
     return GitHubRequestResult(
         status="waiting",
-        message="This request went through. The work starts in its own reply here. "
-        "Don't start it now.",
+        message="This request went through. The work starts in its own reply here.",
         request_id=request_id,
     )
 
@@ -344,14 +343,15 @@ async def _request_as_main(
                     )
                     if queued is not None:
                         return queued
-                    # Saved while personal access was on. This turn does that work now.
+                    # This turn does the work now: of a wait saved while personal access was on,
+                    # or of one it asked for itself. An earlier turn's admin wait is other work.
                     answered = next(
                         (
                             old
                             for old in await list_asker_requests(
                                 session, tenant_id=origin.tenant_id, account_id=origin.account_id
                             )
-                            if is_person_wait(old)
+                            if (is_person_wait(old) or old.turn_origin_id == origin.id)
                             and (old.platform, old.thread_id, old.agent_id)
                             == (origin.platform, origin.thread_id, agent_id)
                             and repo_name.casefold() in {name.casefold() for name in old.repo_names}
@@ -420,6 +420,7 @@ async def _request_as_main(
                 requested_work=remaining_work,
                 required_ability="write",
                 is_admin=asker_is_admin,
+                turn_origin_id=origin.id,
             )
     except DBAPIError as error:
         if sqlstate(error) in ("40001", "40P01"):
@@ -825,6 +826,7 @@ async def _request_as_person(
                     required_ability="write",
                     is_admin=auth.admin_for(),
                     waits_for="person" if outcome == "person_wait" else None,
+                    turn_origin_id=origin.id,
                 )
     except DBAPIError as error:
         if sqlstate(error) in ("40001", "40P01"):
@@ -977,6 +979,7 @@ def register_github_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Never pass a repo name found in a private chat or by the agent to another person.
         Return the message verbatim only when it is nonempty. A private card
         handles the admin's own request without a public status line.
+        Status `waiting` means: do not do that work in this turn.
         """
         return await request_github_access_impl(
             runtime,

@@ -92,6 +92,7 @@ class AccessRequest(BaseModel):
     admin_card_message_id: str | None = None
     resumed_at: datetime | None
     expiry_notice_sent_at: datetime | None = None
+    turn_origin_id: uuid.UUID | None = None
 
 
 class RequestDelivery(BaseModel):
@@ -156,9 +157,13 @@ async def request_access(
     is_admin: bool,
     required_ability: Literal["read", "write"] = "read",
     waits_for: Literal["person"] | None = None,
+    turn_origin_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> AccessRequest:
-    """Keep each approval card limited to one repo and its own ability."""
+    """Keep each approval card limited to one repo and its own ability.
+
+    `turn_origin_id` is the turn that asks: only its own work counts as handed out for it.
+    """
     current = now or datetime.now(UTC)
     if not _REPO_NAME.fullmatch(repo_name) or len(repo_name) > 255:
         raise ValueError("Name one GitHub repo as owner/repo.")
@@ -238,6 +243,7 @@ async def request_access(
     row.required_ability = required_ability
     row.agent_name = agent_name
     row.ma_agent_id = ma_agent_id
+    row.turn_origin_id = turn_origin_id
     row.updated_at = current
     await session.flush()
     return AccessRequest.model_validate(row)
@@ -447,7 +453,7 @@ async def list_waiting(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
-async def handed_out_since(
+async def handed_out_for_turn(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
@@ -456,13 +462,12 @@ async def handed_out_since(
     requester_account_id: uuid.UUID,
     agent_id: uuid.UUID,
     repo_name: str,
-    since: datetime,
+    turn_origin_id: uuid.UUID,
 ) -> uuid.UUID | None:
-    """The request for this repo whose work was queued at or after `since`, if any.
+    """The request this turn saved for this repo whose work is in the queue, if any.
 
-    With `since` the start of a turn, that turn's work is in the queue: the turn must not do it,
-    nor ask for it again. The turn the queue starts begins later, so for it this is None. Waits
-    for a decision being written on the request.
+    The turn must not do that work, nor ask for it again. Another turn's request is other work,
+    even for the same repo. Waits for a decision being written on the request.
     """
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -477,15 +482,14 @@ async def handed_out_since(
             GitHubAccessRequest.thread_id == thread_id,
             GitHubAccessRequest.requester_account_id == requester_account_id,
             GitHubAccessRequest.agent_id == agent_id,
+            GitHubAccessRequest.turn_origin_id == turn_origin_id,
             GitHubAccessRequest.status.in_((*_ACTIVE, "ready")),
         ),
     )
     for row in locked.requests:
-        if (
-            row.status != "ready"
-            or row.updated_at < since
-            or repo_name.casefold() not in {name.casefold() for name in row.repo_names}
-        ):
+        if row.status != "ready" or repo_name.casefold() not in {
+            name.casefold() for name in row.repo_names
+        }:
             continue
         entry = await get_continuation(session, idempotency_key=row.id)
         # Work that was dropped, or never queued, starts in no later turn.
@@ -632,13 +636,18 @@ async def ready_and_continue(
     request_id: uuid.UUID,
     now: datetime | None = None,
 ) -> bool:
-    """Close one pending request and enqueue its remaining work atomically."""
-    current = now or datetime.now(UTC)
+    """Close one pending request and enqueue its remaining work atomically.
+
+    `now` is when the caller judged the request. The work counts from the clock here, after the
+    last lock: a message the person wrote while the decision waited does not replace it.
+    """
     locked = await acquire_github_locks(
         session,
         tenant_id=tenant_id,
         request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
     )
+    decided = datetime.now(UTC)
+    current = now or decided
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False
@@ -664,6 +673,7 @@ async def ready_and_continue(
             idempotency_key=row.id,
             requested_work=row.requested_work,
             available_at=current,
+            counts_from=decided,
         )
     return True
 
