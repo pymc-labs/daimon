@@ -197,6 +197,24 @@ def parse_skill_markdown(content: str, *, source: str) -> tuple[SkillSpec, str]:
     return spec, body
 
 
+def load_retired_skill_names(root: Path) -> frozenset[str]:
+    """The names in `root/retired.txt` that have no folder: skills the tree stopped shipping.
+
+    One name per line; `#` starts a comment. A name whose folder is there is not retired. A list
+    that can't be read retires nothing: every self-hosted reply asks, whatever skills it has, and
+    one that misses a skill then fails as for any other missing skill.
+    """
+    path = root / "retired.txt"
+    try:
+        if not path.is_file():
+            return frozenset()
+        names = (line.split("#")[0].strip() for line in path.read_text("utf-8").splitlines())
+        return frozenset(name for name in names if name and not (root / name).exists())
+    except (OSError, ValueError) as err:
+        _log.warning("defaults.retired_skills_unreadable", path=str(path), error=str(err))
+        return frozenset()
+
+
 def load_skill_spec(skill_dir: Path) -> tuple[SkillSpec, str]:
     """Parse `SKILL.md` in `skill_dir`; return `(SkillSpec, body_markdown)`.
 

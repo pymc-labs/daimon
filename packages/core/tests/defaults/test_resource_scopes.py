@@ -22,7 +22,6 @@ from daimon.core.defaults.report import Action
 from daimon.core.defaults.sweep import (
     sweep_removed_agents,
     sweep_removed_environments,
-    sweep_removed_skills,
 )
 from daimon.core.mux_backend import managed_agents
 from daimon.core.specs import AgentSpec, EnvironmentSpec
@@ -330,44 +329,32 @@ async def test_tenant_skill_reconcile_scopes_create_publish_and_duplicate_delete
         assert_tenant_scopes(observed_scopes, len(expected))
 
 
-@pytest.mark.parametrize("resource", ["agents", "environments", "skills"])
+@pytest.mark.parametrize("resource", ["agents", "environments"])
 async def test_tenant_sweeps_use_tenant_scope_for_mutation(
     resource: str,
     observed_scopes: list[Scope],
-    db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     router = MARouter()
-    if resource == "skills":
-        router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
-        router.add("GET", r"/v1/skills/owned/versions", lambda _r, _m: list_response([]))
-        router.add(
-            "DELETE",
-            r"/v1/skills/owned",
-            lambda _r, _m: httpx.Response(
-                200, json={"id": "owned", "type": "skill", "deleted": True}
-            ),
-        )
-    else:
-        factory = ma_agent if resource == "agents" else ma_environment
-        records = [
-            factory(
-                id=native_id,
-                name="gone",
-                metadata={
-                    "daimon_tenant": str(tenant),
-                    "daimon_name": "gone",
-                    "daimon_managed": "true",
-                },
-            ).model_dump(mode="json")
-            for native_id, tenant in [("foreign", FOREIGN), ("owned", TENANT)]
-        ]
-        router.add("GET", f"/v1/{resource}", lambda _r, _m: list_response(records))
-        router.add(
-            "POST",
-            f"/v1/{resource}/owned/archive",
-            lambda _r, _m: httpx.Response(200, json=records[1]),
-        )
+    factory = ma_agent if resource == "agents" else ma_environment
+    records = [
+        factory(
+            id=native_id,
+            name="gone",
+            metadata={
+                "daimon_tenant": str(tenant),
+                "daimon_name": "gone",
+                "daimon_managed": "true",
+            },
+        ).model_dump(mode="json")
+        for native_id, tenant in [("foreign", FOREIGN), ("owned", TENANT)]
+    ]
+    router.add("GET", f"/v1/{resource}", lambda _r, _m: list_response(records))
+    router.add(
+        "POST",
+        f"/v1/{resource}/owned/archive",
+        lambda _r, _m: httpx.Response(200, json=records[1]),
+    )
     transport = ScriptedTransport(router=router)
     async with transport.client() as client:
         if resource == "agents":
@@ -378,42 +365,17 @@ async def test_tenant_sweeps_use_tenant_scope_for_mutation(
                 dry_run=False,
                 records=db_session_factory,
             )
-        elif resource == "environments":
+        else:
             result = await sweep_removed_environments(
                 client, present_names=set(), tenant_id=TENANT, dry_run=False
             )
-        else:
-            result = await sweep_removed_skills(
-                client,
-                present_names=set(),
-                tenant_id=TENANT,
-                dry_run=False,
-                channel_skill_ids=set(),
-                session=db_session,
-                skills_view=[
-                    skill_row("owned", f"{str(TENANT)[:8]}-gone"),
-                    skill_row("foreign", "ffffffff-gone"),
-                ],
-            )
     transport.assert_consumed()
     assert len(result) == 1 and result[0].anthropic_id == "owned"
-    if resource == "skills":
-        assert [(r.method, r.path) for r in transport.requests] == [
-            ("GET", "/v1/agents"),
-            ("GET", "/v1/agents"),
-            ("GET", "/v1/skills/owned/versions"),
-            ("DELETE", "/v1/skills/owned"),
-        ]
-        # References across all tenants protect shared skills: read once for the
-        # sweep and again under the delete's reference lock.
-        assert observed_scopes[0].is_platform and observed_scopes[1].is_platform
-        assert_tenant_scopes(observed_scopes[2:], 2)
-    else:
-        assert [(r.method, r.path) for r in transport.requests] == [
-            ("GET", f"/v1/{resource}"),
-            ("POST", f"/v1/{resource}/owned/archive"),
-        ]
-        assert_tenant_scopes(observed_scopes, 2)
+    assert [(r.method, r.path) for r in transport.requests] == [
+        ("GET", f"/v1/{resource}"),
+        ("POST", f"/v1/{resource}/owned/archive"),
+    ]
+    assert_tenant_scopes(observed_scopes, 2)
 
 
 def test_core_platform_scopes_are_limited_to_workspace_operations() -> None:
@@ -459,7 +421,6 @@ def test_core_platform_scopes_are_limited_to_workspace_operations() -> None:
             ("usage_sweep.py", "_platform_settle_scope"): 1,
             ("defaults/ma_index.py", "list_agents_by_tenants"): 1,
             ("defaults/ma_index.py", "list_agents_referencing_skill"): 1,
-            ("defaults/ma_index.py", "list_referenced_skill_ids"): 1,
             ("defaults/ma_index.py", "_collect_skills_page"): 1,
             ("defaults/platform_export.py", "export_platform"): 1,
             # Operator move to another Anthropic workspace: reads and copies every

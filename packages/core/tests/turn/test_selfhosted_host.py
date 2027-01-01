@@ -9,6 +9,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import cast
 
 import httpx
@@ -18,7 +19,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import count_recent_shared_threads, shared_owner
-from daimon.core.turn import selfhosted_host
+from daimon.core.turn import selfhosted_host, selfhosted_state
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
@@ -727,6 +728,28 @@ async def test_selfhosted_successor_inherits_space_when_room_facts_are_unknown(c
     binding = await store.get_binding(slot)
     assert binding is not None and binding.native_refs["space_binding"] == "north"
     assert successor.space_binding == "north"
+
+
+async def test_a_thread_is_told_of_each_left_out_skill_once(monkeypatch):
+    rows = []
+
+    async def read_events(session_id, *, after, limit):
+        return [row for row in rows if row.sequence > after][:limit]
+
+    async def record(session, event, *, source_key):
+        rows.append(event.model_copy(update={"sequence": len(rows)}))
+
+    active = SimpleNamespace(
+        binding=SimpleNamespace(id="b"), store=SimpleNamespace(read_events=read_events),
+        record=record,
+    )  # fmt: skip
+    monkeypatch.setattr(selfhosted_state, "persistence", lambda session: active)
+    session = ResourceRef(provider="selfhosted", kind="session", id="s", account_scope_id="a")
+    told = [
+        await selfhosted_state.skipped_skill_notice(session, text) is not None
+        for text in ("docx", "docx", "docx, gone", "docx, gone", "docx", "")
+    ]
+    assert told == [True, False, True, False, False, False]
 
 
 @pytest.mark.parametrize("prior_observations", [0, 501])

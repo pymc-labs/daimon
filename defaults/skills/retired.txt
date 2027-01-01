@@ -1,0 +1,2 @@
+# Skills this tree no longer ships, one name per line. A self-hosted agent that still
+# names one replies without it. See docs/defaults.md.

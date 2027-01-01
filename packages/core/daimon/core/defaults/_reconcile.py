@@ -15,7 +15,7 @@ from pathlib import Path
 
 import structlog
 from anthropic import APIError, AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsAgent, SkillListResponse
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait, allow_provider_transaction_idle
@@ -27,7 +27,6 @@ from daimon.core.defaults.loader import (
     load_skill_spec,
 )
 from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_strict
-from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.defaults.owned import reconcile_owned_environment
 from daimon.core.defaults.preflight import check_models_accepted
 from daimon.core.defaults.reconcile_agents import ReportReaderKept, reconcile_agent
@@ -47,16 +46,13 @@ from daimon.core.defaults.report import Action, ApplyReport, ResourceKind, Resou
 from daimon.core.defaults.sweep import (
     sweep_removed_agents,
     sweep_removed_environments,
-    sweep_removed_skills,
 )
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.features.deployment import absent_skills
 from daimon.core.specs import AgentSpec, EnvironmentSpec
 from daimon.core.stores.agent_rename import list_tenants_with_selfhosted_agent
-from daimon.core.stores.channel_skills import list_channel_skill_ids
 from daimon.core.stores.seeded_skills import prune_seeded_skills
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -75,24 +71,12 @@ async def _run_sweep(
     present_names: set[str],
     tenant_id: uuid.UUID,
     dry_run: bool,
-    skills_view: list[SkillListResponse] | None = None,
-    channel_skill_ids: set[str] | None = None,
-    session: AsyncSession | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     try:
         kwargs: dict[str, object] = {}
         if kind == "agent":
             kwargs["records"] = records
-        if kind == "skill":
-            if channel_skill_ids is None:
-                # Without the channel rules the sweep could delete a skill one
-                # still adds, failing every turn in that channel. Skip it.
-                raise DefaultsError("channel skills could not be read; skill sweep skipped")
-            kwargs["channel_skill_ids"] = channel_skill_ids
-            kwargs["session"] = session
-            if skills_view is not None:
-                kwargs["skills_view"] = skills_view
         for outcome in await sweep_fn(
             client, present_names=present_names, tenant_id=tenant_id, dry_run=dry_run, **kwargs
         ):
@@ -104,27 +88,6 @@ async def _run_sweep(
             "defaults.sweep_failed", kind=kind, error=str(err), causes=backend_refusal_causes(err)
         )
         report.add(ResourceOutcome(kind=kind, name="<sweep>", action=Action.FAILED, error=str(err)))
-
-
-async def _channel_skill_ids(
-    session_factory: async_sessionmaker[AsyncSession], session: AsyncSession | None
-) -> set[str] | None:
-    """Every skill id a channel rule adds, or None when the read failed.
-
-    Reads on the lock session when there is one (a second checkout could
-    starve a one-connection pool), inside a savepoint so a failed read leaves
-    that transaction usable for the rest of the apply; a dry run reads on its
-    own short session.
-    """
-    try:
-        if session is not None:
-            async with session.begin_nested():
-                return await list_channel_skill_ids(session)
-        async with session_factory() as read_session:
-            return await list_channel_skill_ids(read_session)
-    except SQLAlchemyError as err:
-        _log.warning("defaults.channel_skills_read_failed", error=str(err))
-        return None
 
 
 def _workspace_skills(skill_dirs: list[Path], tenant_id: uuid.UUID) -> list[Path]:
@@ -140,8 +103,9 @@ def _check_skill_references(agent_specs: list[AgentSpec], skill_names_present: s
         for ref in spec.skills:
             if ref.type == "custom" and ref.skill_id not in skill_names_present:
                 raise DefaultsError(
-                    f"agent {spec.name!r} references unknown skill {ref.skill_id!r}; "
-                    "add defaults/skills/<name>/SKILL.md first."
+                    f"agent {spec.name!r} references unknown skill {ref.skill_id!r}; restore "
+                    f"skills/{ref.skill_id}/SKILL.md in the defaults tree, or drop the skill "
+                    "from the agent file."
                 )
 
 
@@ -457,15 +421,10 @@ async def _reconcile_core(
                 sessions=session_factory,
             )
 
-        # Sweep in reverse order. Skills sweep compares canonical tenant-scoped
-        # display_titles, so map the bare authoring names through the shared title
-        # function (seeded shape: agent_name=None).
+        # Sweep in reverse order. Skills are not swept: one that left the tree stays
+        # in the library for whatever still pins it, until an admin deletes it.
         present_agents = {s.name for s in agent_specs}
         present_envs = {s.name for s in env_specs}
-        present_skills = {
-            tenant_scoped_display_title(tenant_id=tenant_id, name=name)
-            for name in skill_names_present
-        }
         if not skip_agents:
             await _run_sweep(
                 report,
@@ -485,18 +444,6 @@ async def _reconcile_core(
             present_envs,
             tenant_id,
             dry_run,
-        )
-        await _run_sweep(
-            report,
-            sweep_removed_skills,
-            "skill",
-            client,
-            present_skills,
-            tenant_id,
-            dry_run,
-            skills_view=skills_view,
-            channel_skill_ids=await _channel_skill_ids(session_factory, skill_session),
-            session=skill_session,
         )
         return report
 
