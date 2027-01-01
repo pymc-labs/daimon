@@ -46,6 +46,8 @@ from daimon.core.turn.output import OutputGate
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _install_audience_gate, _replace_dead_session
 from daimon.core.turn_hold import TurnHold
+from daimon.core.web_identity import place_of
+from daimon.testing.factories import make_web_person
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.room_spaces import TEAM_ROLE, put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
@@ -365,7 +367,10 @@ async def test_recovery_adoption_checks_private_shared_memory(
     if private == "dm":
         current = _in_dm(current)
     elif private == "web":
-        place = build_turn_place(channel_id="web:person", thread_id="thread-1")
+        async with factory.begin() as session:
+            person = await make_web_person(session, tenant=tenant, account=account)
+        own = place_of(person.id)
+        place = build_turn_place(channel_id=own, thread_id="thread-1")
         current = replace(
             current,
             grant=replace(
@@ -374,9 +379,9 @@ async def test_recovery_adoption_checks_private_shared_memory(
                 surface=Surface.WEB,
                 turn_place=place,
                 run_place=place,
-                channel_id="web:person",
+                channel_id=own,
             ),
-            origin_channel_id="web:person",
+            origin_channel_id=own,
         )
 
     async def recover():

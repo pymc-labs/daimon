@@ -18,7 +18,9 @@ from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.turn.admission import Admission, AdmissionDenied, reauthorize
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.core.web_identity import place_of
 from daimon.testing.builders import admit_chat
+from daimon.testing.factories import make_web_person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_admission import _NOW, _admittable_router, _deps, _seed_admittable_tenant
@@ -167,12 +169,14 @@ async def _admit_linked(
     principal_platform: str = "discord",
 ) -> Admission:
     """A web turn of a member whose linked Discord account the member mirror lists."""
+    async with deps.sessionmaker.begin() as db:
+        person = await make_web_person(db, tenant=tenant, email=None)
     return await admit_chat(
         deps,
         tenant,
         platform="web",
         external_user_id="U1",
-        channel_id="web",
+        channel_id=place_of(person.id),
         thread_id=THREAD,
         now=_NOW,
         surface=Surface.WEB,

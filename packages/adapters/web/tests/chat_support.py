@@ -21,18 +21,22 @@ from daimon.core.config import Settings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import (
+    accounts,
+    tenants,
     web_audit,
     web_identities,
     web_invites,
     web_logins,
     web_people,
     web_sessions,
+    workspace_members,
 )
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import WebMessageBlocks, WebMessageRow, WebPersonRow, WebThreadRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.builders import provision_workspace
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, ENV_ID
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, DEFAULT_ENV_NAME, ma_session
@@ -142,6 +146,38 @@ def build_turns(
         billing_config=None,
     )
     return WebTurns(settings, web_settings(render_interval_s=0.01), deps)
+
+
+async def person_becomes(
+    factory: async_sessionmaker[AsyncSession], person: WebPersonRow, change: str
+) -> None:
+    """`suspended`; `left`, gone from the chat workspace's member list; `unlisted`, a chat
+    account in a workspace whose list was never loaded; `linked`, moved to the account of a
+    chat user Daimon already knew; or `none`."""
+    async with factory.begin() as db:
+        if change == "suspended":
+            await web_people.update_person(db, person_id=person.id, status="suspended")
+        if change in ("left", "unlisted"):
+            tenant = await tenants.get_tenant(db, person.tenant_id)
+            account = await accounts.get_account(db, person.account_id)
+            await make_platform_principal(
+                db, platform="discord", external_id="4040", tenant=tenant, account=account
+            )
+        if change == "linked":
+            tenant = await tenants.get_tenant(db, person.tenant_id)
+            known = await make_account(db, tenant=tenant)
+            await make_platform_principal(
+                db, platform="discord", external_id="4141", tenant=tenant, account=known
+            )
+            await web_people.update_person(db, person_id=person.id, account_id=known.id)
+        if change == "left":
+            await workspace_members.replace_members(
+                db,
+                tenant_id=person.tenant_id,
+                members={},
+                workspace_name="Acme",
+                now=datetime.now(UTC),
+            )
 
 
 @contextmanager

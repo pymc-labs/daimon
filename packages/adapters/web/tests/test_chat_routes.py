@@ -10,20 +10,26 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.web import caller as caller_module
+from daimon.adapters.web import stream as stream_module
 from daimon.adapters.web.turns import WebTurns
+from daimon.core import web_roles_rules
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.stores import file_uploads, tenants
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.domain import WebMessageBlocks
+from daimon.core.stores.domain import WebMessageBlocks, WebPersonRow
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.factories import make_tenant_config
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, build_turn_router
+from daimon.testing.watch_fixtures import make_readable, make_unreadable
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .chat_support import (
     Workspace,
@@ -31,6 +37,7 @@ from .chat_support import (
     funded_workspace,
     new_thread,
     one_session,
+    person_becomes,
     signed_in,
     sse_frames,
 )
@@ -207,6 +214,94 @@ async def test_a_running_turn_is_resumed_from_the_last_event_seen(
     )
     assert sse_frames(other.text)[0][1]["type"] != "delta", "it starts from a snapshot"
     assert later_frames[-1][1]["message"]["stopped"] is True
+
+
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize(
+    ("change", "shown", "again"),
+    [
+        ("none", ["Half", " more", "done"], 404),
+        ("linked", ["Half", " more", "done"], 404),
+        ("unreadable", ["Half", " more", "done"], 404),
+        ("suspended", ["Half"], 403),
+        ("left", ["Half"], 403),
+    ],
+)
+async def test_an_open_answer_stops_for_a_viewer_who_is_no_longer_here(
+    web_client: WebClientFactory,
+    db_committing_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    shown: list[str],
+    again: int,
+) -> None:
+    """Connecting again asks the ordinary check (404: the answer has ended). While the person
+    cannot be read, the stream is held and then goes on."""
+    # The turn, the stream and the change each hold a connection of their own.
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    ws = await funded_workspace(factory)
+    turns = build_turns(factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    token = await signed_in(factory, ws.person)
+    halfway, changed, unread = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def wrote(part: bytes) -> None:
+        if b'"Half"' in part:
+            halfway.set()
+
+    async def asked(db: AsyncSession, **who: uuid.UUID) -> WebPersonRow | None:
+        try:
+            return await web_roles_rules.person_still_here(db, **who)
+        except SQLAlchemyError:
+            unread.set()
+            raise
+
+    monkeypatch.setattr(caller_module, "person_still_here", asked, raising=False)
+
+    async def run_in_halves(*_args: object, **kw: Any) -> SimpleNamespace:
+        await kw["lifecycle"].on_render(TurnState(content=[TextBlock(kind="text", text="Half")]))
+        await changed.wait()
+        state = TurnState(content=[TextBlock(kind="text", text="Half more")])
+        await kw["lifecycle"].on_render(state)
+        return SimpleNamespace(state=state)
+
+    with (
+        monkeypatch.context() as quick,
+        one_session(),
+        patch("daimon.adapters.web.turns.run_prepared_turn", run_in_halves),
+    ):
+        quick.setattr(stream_module, "VIEWER_ASKED_S", 0.0, raising=False)
+        quick.setattr(stream_module, "VIEWER_RETRY_S", 0.01, raising=False)
+        async with web_client(
+            web_settings(), sessionmaker=factory, turns=turns, wrote=wrote
+        ) as client:
+            _sign(client, token)
+            opened = await client.post("/api/chat/sessions", json={"agent_id": AGENT_ID})
+            url = f"/api/chat/sessions/{opened.json()['id']}"
+            body = {"id": str(uuid.uuid4()), "content": "hi"}
+            post = asyncio.create_task(client.post(f"{url}/messages", json=body))
+            async with hang_limit("the browser to get half the answer"):
+                await halfway.wait()
+            await person_becomes(factory, ws.person, change)
+            try:
+                if change == "unreadable":
+                    async with factory.begin() as db:
+                        await make_unreadable(db, "web_people")
+                changed.set()
+                await turns.drain(10)
+                if change == "unreadable":
+                    async with hang_limit("a read of the person to fail"):
+                        await unread.wait()
+                    assert not post.done(), "the turn is over and its stream still held"
+            finally:
+                async with factory.begin() as db:
+                    await make_readable(db, "web_people")
+            async with hang_limit("the stream to end"):
+                answer = await post
+            resumed = await client.get(f"{url}/stream")
+    events = [e for _, e in sse_frames(answer.text)]
+    assert [e.get("text", e["type"]) for e in events if e["type"] in ("delta", "done")] == shown
+    assert resumed.status_code == again, resumed.text
 
 
 async def test_deleting_a_chat_mid_turn_stops_the_turn_and_drops_its_files(

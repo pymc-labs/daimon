@@ -237,9 +237,10 @@ from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.slots import register_spend_recheck
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.core.web_identity import person_of
 from daimon.core.web_links import TenantLinks
 from daimon.core.web_roles_rules import is_admin as is_web_admin
-from daimon.core.web_roles_rules import role_of_account
+from daimon.core.web_roles_rules import person_still_here, role_of_account
 from mux.contracts.admission import Admission as BackendAdmission
 from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend, resolve_default
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
@@ -3259,6 +3260,12 @@ async def decide_who_may(
                 or tenant.archived_at is not None
                 or tenant.provision_status != "ready"
                 or not await dm_enabled(session, tenant_id=grant.tenant_id)
+            ):
+                raise AdmissionDenied(reason="invoker_not_allowed")
+        if grant.surface is Surface.WEB:
+            owner = person_of(grant.channel_id)
+            if owner is None or not await person_still_here(
+                session, tenant_id=grant.tenant_id, person_id=owner
             ):
                 raise AdmissionDenied(reason="invoker_not_allowed")
         grant, shared_channel, audience = await _tightened_hold(

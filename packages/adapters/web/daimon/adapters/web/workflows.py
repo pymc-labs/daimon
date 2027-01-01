@@ -20,7 +20,7 @@ import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.access import is_admin
-from daimon.adapters.web.caller import WebCaller, groups_of, requires
+from daimon.adapters.web.caller import WebCaller, groups_of, requires, viewer_of
 from daimon.adapters.web.chat import chattable_agents
 from daimon.adapters.web.chat_json import agent_json
 from daimon.adapters.web.directory import chattable
@@ -29,6 +29,7 @@ from daimon.adapters.web.paging import PageRequest, page_of, send
 from daimon.adapters.web.routines import reachable_channels_of
 from daimon.adapters.web.run_wakeups import RunWakeups
 from daimon.adapters.web.runtime import WebRuntime
+from daimon.adapters.web.stream import PING, StreamViewer
 from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.channel_audience import channels_with_outsiders
 from daimon.core.connections.declared import declared_policy
@@ -320,20 +321,34 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         return RunWakeups(runtime.sessionmaker.kw.get("bind"))
 
     async def frames(
-        env: Env, run_id: uuid.UUID, after: int, first: list[run_views.RunEvent], ended: bool
+        env: Env,
+        viewer: StreamViewer,
+        run_id: uuid.UUID,
+        after: int,
+        first: list[run_views.RunEvent],
+        ended: bool,
     ) -> AsyncIterator[str]:
         async with wakeups().watch(env.who.tenant_id, run_id) as woke:
             quiet = 0
             events = first
             while True:
                 for event in events:
+                    # The last of every batch: a run can finish after its status was read.
+                    async for ping in viewer.asked(final=event is events[-1]):
+                        yield ping
+                    if viewer.gone:
+                        return
                     after = event.seq
                     yield f"id: {event.seq}\ndata: {event.model_dump_json()}\n\n"
                 if ended and not events:
                     return
                 quiet = 0 if events else quiet + 1
                 if quiet and quiet % PING_EVERY == 0:
-                    yield ": ping\n\n"
+                    async for ping in viewer.asked():
+                        yield ping
+                    if viewer.gone:
+                        return
+                    yield PING
                 with suppress(TimeoutError):
                     await asyncio.wait_for(woke.wait(), timeout=POLL_S)
                 woke.clear()
@@ -353,7 +368,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         after = int(raw) if raw.isdigit() else 0
         first, ended = await service.run_events(env, run_id, after)
         return StreamingResponse(
-            frames(env, run_id, after, first, ended),
+            frames(env, viewer_of(runtime, caller), run_id, after, first, ended),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )

@@ -41,7 +41,7 @@ from daimon.core.stores.watches import (
 )
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.web_identity import WebPrincipal, principal_of, thread_key
-from daimon.core.web_roles_rules import chat_standings, has_left, roles_of
+from daimon.core.web_roles_rules import person_still_here, roles_of
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -187,12 +187,13 @@ async def _owner(db: AsyncSession, row: TaskContinuationRow) -> tuple[WebPersonR
     person = await web_people.get_person_for_account(
         db, tenant_id=row.tenant_id, account_id=row.requester_account_id
     )
-    if person is None or person.kind == "visitor" or person.status != "active":
+    if (
+        person is None
+        or person.kind == "visitor"
+        or not await person_still_here(db, tenant_id=row.tenant_id, person_id=person.id)
+    ):
         raise AdmissionDenied(reason="invoker_not_allowed")
-    standings = await chat_standings(db, [person])
-    if has_left(standings, person):
-        raise AdmissionDenied(reason="invoker_not_allowed")
-    role = (await roles_of(db, [person], standings))[person.id]
+    role = (await roles_of(db, [person]))[person.id]
     identities = await identities_store.list_for_person(db, person_id=person.id)
     groups = frozenset(g for identity in identities for g in identity.groups)
     return person, await principal_of(db, person, role, groups=groups)

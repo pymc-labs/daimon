@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -13,9 +14,14 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from daimon.adapters.web import caller as caller_module
+from daimon.adapters.web import stream as stream_module
+from daimon.adapters.web import workflows as workflows_module
+from daimon.adapters.web.run_wakeups import RunWakeups
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
 from daimon.adapters.web.workflows import workflows_router
+from daimon.core import web_roles_rules
 from daimon.core._models import WorkflowRun
 from daimon.core.config import Settings
 from daimon.core.features.service import set_workspace_feature
@@ -27,15 +33,24 @@ from daimon.core.stores.file_uploads import (
     stage_upload,
     workflow_output_title,
 )
+from daimon.core.workflows import service as workflow_service
 from daimon.testing import ma_agent
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from daimon.testing.workflows import ma_agents_with
 from fastapi.routing import APIRoute
 from mux.testing.drivers.anthropic.ma import MARouter
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from .chat_support import Workspace, build_turns, funded_workspace, one_session, signed_in
+from .chat_support import (
+    Workspace,
+    build_turns,
+    funded_workspace,
+    one_session,
+    person_becomes,
+    signed_in,
+)
 from .conftest import PUBLIC_URL, WebClientFactory, discord_settings, web_settings
 from .test_routines_routes import _member, _seed  # pyright: ignore[reportPrivateUsage]
 
@@ -405,6 +420,100 @@ async def test_run_stream_when_a_run_has_ended_replays_its_events_with_ledger_id
             body = "".join([chunk async for chunk in res.aiter_text()])
         ids = [line[4:] for line in body.splitlines() if line.startswith("id: ")]
         assert ids == [str(e["seq"]) for e in events], f"one frame per ledger event: {body}"
+
+
+@pytest.mark.usefixtures("db_clean")
+async def test_a_run_stream_ends_for_a_viewer_who_is_suspended(
+    web_client: WebClientFactory,
+    db_committing_engine: AsyncEngine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run waits for an approval, so nothing else ends its stream."""
+    # The stream reads while the suspension is written: each on a connection of its own.
+    rig = Rig(
+        async_sessionmaker(db_committing_engine, expire_on_commit=False), tmp_path, web_client
+    )
+    opened = asyncio.Event()
+
+    class Opened(RunWakeups):
+        def watch(self, tenant_id: uuid.UUID, run_id: uuid.UUID) -> Any:
+            opened.set()
+            return super().watch(tenant_id, run_id)
+
+    monkeypatch.setattr(workflows_module, "RunWakeups", Opened)
+    with monkeypatch.context() as quick:
+        quick.setattr(workflows_module, "POLL_S", 0.01)
+        quick.setattr(stream_module, "VIEWER_ASKED_S", 0.0, raising=False)
+        async with rig.open() as r:
+            made = await r.make()
+            base = f"/api/workflows/{made['id']}"
+            await r.client.put(f"{base}/draft", json={"base_revision": 1, "spec": _ASKS})
+            await r.client.post(f"{base}/draft/publish", json={})
+            started = await r.client.post(f"{base}/runs", json={"inputs": {}})
+            assert started.status_code == 201, started.text
+            await r.client.patch(f"/api/workflows/{made['id']}", json={"visibility": "shared"})
+            await r.sign_in("member")
+            url = f"/api/workflows/runs/{started.json()['id']}/stream"
+            reading = asyncio.create_task(r.client.get(url))
+            async with hang_limit("the stream to open"):
+                await opened.wait()
+            await person_becomes(r.factory, r.member, "suspended")
+            async with hang_limit("the stream to end"):
+                shown = await reading
+            again = await r.client.get(url)
+    assert (shown.status_code, again.status_code) == (200, 403), shown.text
+
+
+@pytest.mark.parametrize(
+    ("interval", "suspended_at", "finishes_late", "missing"),
+    [(0.0, 3, False, slice(2, None)), (15.0, 2, True, slice(-1, None))],
+    ids=["in_the_middle", "at_the_last_event"],
+)
+async def test_a_run_stream_stops_between_two_events_of_one_batch(
+    rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    interval: float,
+    suspended_at: int,
+    finishes_late: bool,
+    missing: slice,
+) -> None:
+    """The last event of a batch always asks. A run that finishes between the read of its
+    status and the read of its events (`finishes_late`) comes with its last event and without
+    its end."""
+    read = workflow_service.run_events
+
+    async def run_events(*args: Any) -> Any:
+        events, ended = await read(*args)
+        return events, ended and not (finishes_late and events)
+
+    monkeypatch.setattr(workflow_service, "run_events", run_events)
+    asked: list[uuid.UUID] = []
+
+    async def suspended_at_one(
+        db: AsyncSession, *, tenant_id: uuid.UUID, person_id: uuid.UUID
+    ) -> WebPersonRow | None:
+        asked.append(person_id)
+        if len(asked) == suspended_at:
+            await person_becomes(rig.factory, rig.ws.person, "suspended")
+        return await web_roles_rules.person_still_here(db, tenant_id=tenant_id, person_id=person_id)
+
+    monkeypatch.setattr(caller_module, "person_still_here", suspended_at_one, raising=False)
+    with monkeypatch.context() as quick:
+        quick.setattr(workflows_module, "POLL_S", 0.01)
+        quick.setattr(stream_module, "VIEWER_ASKED_S", interval, raising=False)
+        async with rig.open() as r:
+            made = await r.make()
+            await r.client.post(f"/api/workflows/{made['id']}/draft/publish", json={})
+            run = (
+                await r.client.post(f"/api/workflows/{made['id']}/runs", json={"inputs": {}})
+            ).json()
+            events = (await r.client.get(f"/api/workflows/runs/{run['id']}/events")).json()
+            shown = await r.client.get(f"/api/workflows/runs/{run['id']}/stream")
+    ids = [line[4:] for line in shown.text.splitlines() if line.startswith("id: ")]
+    assert len(events) > 3, events
+    del events[missing]
+    assert ids == [str(e["seq"]) for e in events], "nothing after the suspension"
 
 
 _ASKS = {

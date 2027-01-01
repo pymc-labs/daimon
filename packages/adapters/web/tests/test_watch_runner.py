@@ -63,6 +63,7 @@ from .chat_support import (
     funded_workspace,
     new_thread,
     one_session,
+    person_becomes,
 )
 
 SEED = "<untrusted_content>a vote</untrusted_content>"
@@ -283,6 +284,10 @@ async def _ask(
     [
         ("none", "secret rows", ["rows.csv"], "done"),
         ("role_needed", "", [], "stopped"),
+        ("suspended", "", [], "stopped"),
+        ("left", "", [], "stopped"),
+        ("unlisted", "secret rows", ["rows.csv"], "done"),
+        ("person_unreadable", "", [], "stopped"),
         ("access_rules_unreadable", "", [], "stopped"),
         # Deliberate: in a chat, money withholds the answer too (`test_watch_reports_out_of_money`).
         ("budget_used_up", "", [], "stopped"),
@@ -315,11 +320,13 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
     provider.fails = change == "failed_by_itself"
     unreadable = {
         "access_rules_unreadable": "tenant_access_policies",
+        "person_unreadable": "web_people",
         "budget_unreadable": "channel_budgets",
         "tool_rules_unreadable": "agent_tool_rules",
     }.get(change)
 
     async def changed() -> None:
+        await person_becomes(db_session_factory, ws.person, change)
         async with db_session_factory.begin() as db:
             if change == "role_needed":
                 policy = TenantAccessPolicy(invoker_role_ids=("9009",))
@@ -363,6 +370,9 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
     )
     assert provider.did == (["download", "delete"] if files else [])
     assert reply.blocks.card is None
+    if change in ("suspended", "left", "person_unreadable"):
+        found = {"person_unreadable": "ProgrammingError"}.get(change, "AdmissionDenied")
+        assert refused == [found], "a read that fails is no loss of access"
     if change != "role_needed":
         return
 
