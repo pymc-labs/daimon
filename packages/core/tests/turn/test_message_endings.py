@@ -1065,7 +1065,8 @@ async def test_a_visit_starts_again_only_as_long_as_its_time_lasts(
             if len(platform.order) > before:
                 tried.append(clock.now() - start)
         await clock.finish(round_)
-    assert tried == ([] if frozen else [1, 3, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52])
+    # Sums of float waits on the loop's clock: equal only within rounding.
+    assert tried == pytest.approx([] if frozen else [1, 3, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52])
     assert (platform.calls, platform.held.held(A)) == ([], False)
 
 
@@ -1872,7 +1873,7 @@ async def test_a_row_that_changes_before_every_step_is_not_looked_at_without_pau
             await clock.settle()
             await clock.advance(seconds)
         await clock.finish(round_)
-    assert changed == [0, 0, 1, 3, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52]
+    assert changed == pytest.approx([0, 0, 1, 3, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52])
     assert (platform.calls, platform.held.held(A)) == ([], False)
 
 
