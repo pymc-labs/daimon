@@ -169,6 +169,7 @@ from daimon.core.stores.turn_card_intents import (
     record_turn_card_message,
     retire_turn_card_intent,
 )
+from daimon.core.stores.worker_ownership import OWNER_REVIVAL_LIMIT_S
 from daimon.core.teams_graph import GraphMessage
 from daimon.core.teams_threads import conversation_of
 from daimon.core.turn import turn_deadline
@@ -578,6 +579,9 @@ class TeamsApp:
         # Built on first use: the classifier names the bot as the activity's recipient does.
         self._participation: TeamsParticipation | None = None
         self.draining = False
+        # A stop signal ends only the taking over of a dead process's messages; `draining`
+        # follows, once the open requests have ended.
+        self.taking_over_ended = False
         # One admission for each message, across deliveries and restarts (`admissions`).
         lost = runtime.heartbeat.lost.is_set
         self._admissions = TeamsAdmissions(
@@ -585,7 +589,7 @@ class TeamsApp:
             self._tenant_id,
             runtime.owner_key,
             lost=lost,
-            stopping=lambda: self.draining or lost(),
+            stopping=lambda: self.taking_over_ended or self.draining or lost(),
         )
         self._reclaimer: asyncio.Task[None] | None = None
         # A replayed message's (conversation, activity) -> set once it holds its
@@ -593,6 +597,14 @@ class TeamsApp:
         self._replay_queued: dict[tuple[str, str], asyncio.Event] = {}
         # Messages whose fence hit a database error: the reclaim loop runs them again.
         self._unfenced: list[TeamsInbound] = []
+
+    def lost(self) -> bool:
+        """Whether others may soon count this process as dead. Reads the last confirmed beat
+        too: a process that was paused has not set the flag yet."""
+        return not self.runtime.heartbeat.fresh(within_s=OWNER_REVIVAL_LIMIT_S)
+
+    def _may_offer(self) -> bool:
+        return not self.lost()
 
     @property
     def in_flight(self) -> int:
@@ -735,7 +747,7 @@ class TeamsApp:
         keep their order, but a message sent since may still run before them.
         A failed pass leaves the rows for the next one, and a stopping process takes none.
         """
-        if self.draining or await self._refused_now():
+        if self.taking_over_ended or self.draining or await self._refused_now():
             return
         try:
             reclaimed = await self._admissions.reclaim(now=datetime.now(UTC))
@@ -1554,6 +1566,7 @@ class TeamsApp:
                     inbound.activity_id,
                     answer=answer_name,
                     load=self._load(inbound),
+                    may_send=self._may_offer,
                 )
             await burst.mark(inbound, self._burst_mark(tenant_id))
             return
@@ -1584,6 +1597,7 @@ class TeamsApp:
                 inbound.activity_id,
                 answer=answer_name,
                 load=self._load(inbound),
+                may_send=self._may_offer,
             ):
                 # 👀 for ⌛ says the running reply took it.
                 self._reactions.clear_queued([inbound])

@@ -24,6 +24,7 @@ from daimon.core.observability import init_sentry
 from daimon.core.process_owner import stop_on_owner_loss
 from daimon.core.runtime_health import log_runtime_started
 from daimon.core.turn.runtimes import preload_channel_runtimes
+from microsoft_teams.common import Client
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
 
 log = structlog.get_logger()
@@ -31,17 +32,27 @@ log = structlog.get_logger()
 
 class _Server(uvicorn.Server):
     """`serve` returns after a signal: uvicorn's own handler would raise it again and end
-    the process before the runtime is closed."""
+    the process before the runtime is closed.
+
+    `on_stop` runs in the signal handler, so it may only set flags."""
+
+    def __init__(self, config: uvicorn.Config, on_stop: Callable[[], None] = lambda: None) -> None:
+        super().__init__(config)
+        self._on_stop = on_stop
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        self._on_stop()
         if self.should_exit and sig == signal.SIGINT:  # a second Ctrl+C
             self.force_exit = True
         self.should_exit = True
 
 
 async def main(
-    *, build: Callable[[Settings], AbstractAsyncContextManager[TeamsRuntime]] = build_runtime
+    *,
+    build: Callable[[Settings], AbstractAsyncContextManager[TeamsRuntime]] = build_runtime,
+    client: Client | None = None,
 ) -> None:
+    """Serve until told to stop; `client` is the Teams SDK's outbound HTTP, its own by default."""
     settings = load_settings()
     if settings.teams is None:
         log.info("teams adapter disabled", reason="no teams settings")
@@ -60,14 +71,19 @@ async def main(
         integrations=[AsyncioIntegration()],
     )
     async with build(settings) as runtime:
-        service = create_teams_http_service(settings=settings.teams, runtime=runtime)
+        service = create_teams_http_service(settings=settings.teams, runtime=runtime, client=client)
+
+        def end_taking_over() -> None:
+            service.turns.taking_over_ended = True
+
         server = _Server(
             uvicorn.Config(
                 service.app,
                 host="0.0.0.0",
                 port=settings.teams.port,
                 log_config=None,  # JSON chain already configured; uvicorn uses structlog.
-            )
+            ),
+            on_stop=end_taking_over,
         )
         log_runtime_started("teams")  # Teams has no health heartbeat to log it
         await preload_channel_runtimes()
@@ -76,6 +92,7 @@ async def main(
 
         def stop() -> None:
             # Intake ends here: what arrives until the socket closes is held, not run.
+            end_taking_over()
             service.turns.draining = True
             server.should_exit = True
 

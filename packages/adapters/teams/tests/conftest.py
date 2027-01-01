@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import itertools
 import json
+import math
 import os
 import re
 import uuid
@@ -38,6 +39,7 @@ from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.native_admins import GroupLookupFailed, GroupMembers
 from daimon.core.posted_controls.teams_card import ADAPTIVE_CARD_TYPE
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.scope import DeploymentDefault
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.deps import build_turn_deps
@@ -52,6 +54,7 @@ from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_schema as db_schema
 from daimon.testing.db import db_session as db_session
 from daimon.testing.db import db_session_factory as db_session_factory
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma import make_agent_env_echo_handler
 from daimon.testing.teams_claims import (
     teams_apps_register as teams_apps_register,
@@ -539,6 +542,7 @@ def build_teams_runtime(
         ),
         deployment_default=deployment_default,
         team_owners=admin_team(admins) if admins else None,
+        heartbeat=OwnerHeartbeat(confirmed_at=math.inf),  # alive until the test ends it
     )
 
 
@@ -598,7 +602,7 @@ async def running_service(
 
 async def settle(teams: TeamsApp) -> None:
     """Wait until every task `teams` spawned has ended."""
-    async with asyncio.timeout(10):
+    async with hang_limit("the Teams tasks to end"):
         while teams._tasks:
             await asyncio.gather(*list(teams._tasks))
             await asyncio.sleep(0)  # lets a finished task's done callback drop it

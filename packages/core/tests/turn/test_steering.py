@@ -2,19 +2,25 @@
 
 import asyncio
 import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from daimon.core.dm_debounce import DmAnswerIdentity, DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
-from daimon.core.turn import steering
+from daimon.core.turn import hosted_io, steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.stopped_clock import stopped_clock
+from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
+from mux.drivers.selfhosted import wire
+from mux.drivers.selfhosted.normalize import normalize
 from mux.errors import ProviderError, UnsupportedCapability
 
 ENDED = ProviderError("conflict", retryable=False, native_code="turn_not_running")
@@ -23,6 +29,19 @@ ENDED = ProviderError("conflict", retryable=False, native_code="turn_not_running
 FILES_REFUSED = ProviderError(
     "upstream", retryable=True, native_code="503", native_error_code="workspace_setup_failed"
 )
+# No harness sends this one; it must not read as this process's own refusal (`NotSent`).
+NAMED_LIKE_OURS = ProviderError(
+    "conflict", retryable=False, native_code="409", native_error_code="offer_not_sent"
+)
+SESSION = ResourceRef(
+    id="s",
+    kind="session",
+    provider="selfhosted",
+    account_scope_id="t",
+    tenant_id="t",
+    account_id="a",
+)
+NOW = datetime(2026, 1, 1, tzinfo=UTC)
 IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"}}
 
 
@@ -69,6 +88,7 @@ def running(harness: Harness, person: str = "ann") -> steering.Reply:
         ((ENDED,), False, False),
         ((UnsupportedCapability(("steer",), "selfhosted.loop"),), False, False),
         ((FILES_REFUSED,), False, False),  # nothing queued: the turn runs on
+        ((NAMED_LIKE_OURS, "processed"), False, True),  # the backend's word, so unknown
     ],
 )
 async def test_each_offer_is_taken_or_left_for_the_next_reply(answers, shown, taken):
@@ -692,6 +712,139 @@ async def test_a_reservation_is_made_before_the_files_are_read_and_the_offer_pos
     assert order == ["reserve:reserve-1", "load", "post"]
     await steering.settle(reply)
     assert await steering.took("reserve-1")
+
+
+async def test_an_offer_its_caller_may_no_longer_make_posts_nothing():
+    """Asked after the last wait: the caller may have stopped while the files were read."""
+    harness = Harness("processed")
+    reply = running(harness)
+    may_send = True
+
+    async def load() -> steering.Attached:
+        nonlocal may_send
+        may_send = False
+        return steering.Attached("also this")
+
+    assert not await steering.offer(
+        reply, "ann", "also this", "m1", load, may_send=lambda: may_send
+    )
+    await steering.settle(reply)
+    assert (harness.posts, harness.ends) == ([], 0)
+    assert not await steering.took("m1"), "the next reply answers it"
+
+
+async def test_what_the_backend_has_is_still_asked_about_once_its_caller_may_send_no_more():
+    harness = Harness("queued", "processed")
+    reply = running(harness)
+    answers = iter([True, True])  # at the offer and its first post, then no more
+    may_send = lambda: next(answers, False)  # noqa: E731
+    assert await steering.offer(reply, "ann", "also this", "m1", may_send=may_send)
+    await steering.settle(reply)
+    assert await steering.took("m1"), "the reply answers it: nobody else may"
+
+
+def hosted(
+    send: Any, *, shows: Sequence[Event] = (), record: Any = None
+) -> tuple[steering.Reply, SelfHostedTurnIO]:
+    """A reply over the real self-hosted steer: its harness answers with `send` and its history
+    `shows` these events; each is journaled with `record`."""
+
+    async def cancel(scope, session, *, turn_id, key): ...
+
+    async def history(scope, session, *, page):
+        return SimpleNamespace(data=[] if page.order == "desc" else shows, has_more=False)
+
+    async def reconcile(scope, session):
+        return SimpleNamespace(session=session)
+
+    backend = SimpleNamespace(
+        events=SimpleNamespace(send=send, cancel=cancel, list=history, reconcile=reconcile),
+        capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop"),
+    )
+    session = SESSION
+    scope = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z")
+    reply = steering.begin()
+    steering.bind("ann", "s", profile="selfhosted.loop")
+    io = SelfHostedTurnIO(
+        cast(Any, backend),
+        scope,
+        session,
+        persistence=cast(Any, SimpleNamespace(record=record)),
+        root_turn_id="r",
+    )
+    reply.open("s", io._steer, io._end)
+    return reply, io
+
+
+def harness_event(seq: int, type_: str, data: dict[str, Any]) -> Event:
+    return normalize(
+        wire.Event(seq=seq, session_id="s", turn_id="r", at=NOW, type=type_, data=data), SESSION
+    )
+
+
+@pytest.mark.parametrize("read", ["live", "in a page of history"])
+async def test_a_delivery_the_harness_showed_is_recorded_though_its_journal_write_failed(read):
+    """The post's answer was lost, the harness's own event shows the message, and the first
+    journal write fails; then the caller may send no more. In a page, the write that fails is
+    of an event before it."""
+    answers: list[Any] = [ConnectionError(), "processed"]
+    may_send = True
+
+    async def send(scope, session, events, *, key, expected_turn=None):
+        if isinstance(answer := answers.pop(0), Exception):
+            raise answer
+        return SendReceipt(operation_id=key, status=answer, input_ids=(key,))
+
+    async def record(session, event, *, source_key=None):
+        if may_send:
+            raise RuntimeError("the journal is down")
+
+    earlier = harness_event(
+        1, "agent_message", {"message_id": "a", "parts": [{"type": "text", "text": "So"}]}
+    )
+    shown = harness_event(2, "user_input", {"input_id": "m1"})
+    reply, io = hosted(send, shows=[earlier, shown], record=record)
+    assert not await steering.offer(reply, "ann", "also this", "m1", may_send=lambda: may_send)
+    with pytest.raises(RuntimeError, match="the journal is down"):
+        await (io.accept_record(shown) if read == "live" else io.replay(timeout_s=10))
+    may_send = False
+    await steering.settle(reply)
+    assert await steering.took("m1") and answers == []
+
+
+async def test_a_transports_own_retry_asks_again_whether_it_may_send():
+    """The first attempt's connection failed; what it delivered is unknown."""
+    attempts: list[str] = []
+
+    async def send(scope, session, events, *, key, expected_turn=None):
+        attempts.append(key)
+        raise ProviderError("upstream", retryable=True)
+
+    reply, _ = hosted(send)
+    with patch.object(hosted_io, "_RESEND_AFTER_S", (0, 0)):
+        assert not await steering.offer(
+            reply, "ann", "also this", "m1", may_send=lambda: not attempts
+        )
+        await steering.settle(reply)
+        assert await reply.resolve("m1") == "undecided", "it may have landed"
+    assert attempts == ["m1"]
+    assert not await steering.took("m1")
+
+
+async def test_an_offer_refused_while_its_input_was_built_was_never_sent():
+    """Each later check comes after work of its own: only the one at the send itself counts."""
+    attempts: list[str] = []
+
+    async def send(scope, session, events, *, key, expected_turn=None):
+        attempts.append(key)
+
+    reply, _ = hosted(send)
+    answers = iter([True, True])  # at the offer and before the input is built, then no more
+    may_send = lambda: next(answers, False)  # noqa: E731
+    assert not await steering.offer(reply, "ann", "also this", "m1", may_send=may_send)
+    await steering.settle(reply)
+    assert await reply.resolve("m1") == "not_taken"
+    assert attempts == [] and not await steering.took("m1"), "the next reply answers it"
 
 
 @pytest.mark.parametrize("refusal", [False, RuntimeError("the row is gone")])

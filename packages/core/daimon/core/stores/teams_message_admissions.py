@@ -25,9 +25,10 @@ from daimon.core.stores.domain import TeamsMessageAdmissionRow
 from daimon.core.stores.message_workers import pin_worker, register_stopped_worker
 from daimon.core.stores.worker_ownership import owner_is_alive
 from pydantic import JsonValue
-from sqlalchemy import CursorResult, delete, func, or_, select, update
+from sqlalchemy import CursorResult, delete, event, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 log = structlog.get_logger()
 
@@ -82,6 +83,21 @@ async def _may_own(
     return False
 
 
+class TakeOverStopped(Exception):
+    """The process was told to stop before its take-over was committed: nothing was taken."""
+
+
+def _stop_before_commit(session: AsyncSession, stopping: Callable[[], bool]) -> None:
+    """Ask `stopping` once more as the take-over is committed: a signal may have landed while
+    the rows were written. On a yes the commit raises `TakeOverStopped` and is rolled back."""
+
+    def check(_: Session) -> None:
+        if stopping():
+            raise TakeOverStopped
+
+    event.listen(session.sync_session, "before_commit", check, once=True)
+
+
 async def claim_teams_message(
     session: AsyncSession,
     *,
@@ -106,7 +122,8 @@ async def claim_teams_message(
     record against: True, and admission refuses the message. A process that no
     longer counts as alive gets False; a `message` it was the first to see stays as
     its unhandled row, which a live process reclaims like any a dead one left. A
-    `stopping` process still stores a new message, but takes none over.
+    `stopping` process still stores a new message, but takes none over; one that stops
+    before the commit gets `TakeOverStopped` from it.
     """
     if await session.scalar(select(Tenant.id).where(Tenant.id == tenant_id)) is None:
         return True
@@ -150,6 +167,7 @@ async def claim_teams_message(
     # A new owner's drain owes the chat its own notice.
     row.owner_key, row.notice_sent = owner_key, False
     await session.flush()
+    _stop_before_commit(session, stopping)
     return True
 
 
@@ -322,7 +340,7 @@ async def reclaim_teams_messages(
     Older ones are handled here, before anyone is told: a lost notice is never
     repeated. A row a live owner holds, or another reclaim has locked, is skipped.
     A taker that is `stopping`, or no longer counts as alive itself, takes nothing and
-    closes nothing.
+    closes nothing; one that stops before the commit gets `TakeOverStopped` from it.
     """
     rows = (
         await session.scalars(
@@ -353,6 +371,7 @@ async def reclaim_teams_messages(
             row.handled, row.message = True, None
         (taken.replay if fresh else taken.stale).append(before)
     await session.flush()
+    _stop_before_commit(session, stopping)
     return taken
 
 

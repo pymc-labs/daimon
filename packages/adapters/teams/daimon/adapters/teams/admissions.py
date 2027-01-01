@@ -23,6 +23,7 @@ import structlog
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.core.stores.domain import TeamsMessageAdmissionRow
 from daimon.core.stores.teams_message_admissions import (
+    TakeOverStopped,
     claim_teams_message,
     finish_teams_messages,
     list_unhandled_teams_messages,
@@ -100,34 +101,40 @@ class TeamsAdmissions:
         message: dict[str, JsonValue] | None = (
             _INBOUND.dump_python(inbound, mode="json") if asks else None
         )
-        async with self.sessionmaker.begin() as session:
-            return await claim_teams_message(
-                session,
-                tenant_id=self.tenant_id,
-                channel_id=admission_channel(inbound.conversation_id),
-                message_id=inbound.activity_id,
-                conversation_id=inbound.conversation_id,
-                owner_key=self.owner_key,
-                sent_at=_sent_at(inbound, now),
-                user_id=inbound.user_id,
-                message=message,
-                stopping=self.stopping,
-            )
+        try:
+            async with self.sessionmaker.begin() as session:
+                return await claim_teams_message(
+                    session,
+                    tenant_id=self.tenant_id,
+                    channel_id=admission_channel(inbound.conversation_id),
+                    message_id=inbound.activity_id,
+                    conversation_id=inbound.conversation_id,
+                    owner_key=self.owner_key,
+                    sent_at=_sent_at(inbound, now),
+                    user_id=inbound.user_id,
+                    message=message,
+                    stopping=self.stopping,
+                )
+        except TakeOverStopped:
+            return False
 
     async def claim_receipt(self, conversation_id: str, message_id: str, *, now: datetime) -> bool:
         """Permission to answer a message at once (a refusal), asked before the answer is
         sent; handled from the start. After the answer it is `record_settled`."""
-        async with self.sessionmaker.begin() as session:
-            return await claim_teams_message(
-                session,
-                tenant_id=self.tenant_id,
-                channel_id=admission_channel(conversation_id),
-                message_id=message_id,
-                conversation_id=conversation_id,
-                owner_key=self.owner_key,
-                sent_at=now,
-                stopping=self.stopping,
-            )
+        try:
+            async with self.sessionmaker.begin() as session:
+                return await claim_teams_message(
+                    session,
+                    tenant_id=self.tenant_id,
+                    channel_id=admission_channel(conversation_id),
+                    message_id=message_id,
+                    conversation_id=conversation_id,
+                    owner_key=self.owner_key,
+                    sent_at=now,
+                    stopping=self.stopping,
+                )
+        except TakeOverStopped:
+            return False
 
     async def record_settled(self, conversation_id: str, message_id: str, *, now: datetime) -> None:
         """Keep a receipt for a message already answered, even once this process counts as dead."""
@@ -194,15 +201,18 @@ class TeamsAdmissions:
     async def reclaim(self, *, now: datetime) -> Reclaimed:
         """Take what dead processes left, or nothing once this process counts as dead itself;
         stale rows are already handled when returned."""
-        async with self.sessionmaker.begin() as session:
-            rows = await reclaim_teams_messages(
-                session,
-                tenant_id=self.tenant_id,
-                owner_key=self.owner_key,
-                replay_after=now - REPLAY_MAX_AGE,
-                horizon=now - ADMISSION_HORIZON,
-                stopping=self.stopping,
-            )
+        try:
+            async with self.sessionmaker.begin() as session:
+                rows = await reclaim_teams_messages(
+                    session,
+                    tenant_id=self.tenant_id,
+                    owner_key=self.owner_key,
+                    replay_after=now - REPLAY_MAX_AGE,
+                    horizon=now - ADMISSION_HORIZON,
+                    stopping=self.stopping,
+                )
+        except TakeOverStopped:
+            return Reclaimed()
         replay: list[TeamsInbound] = []
         for row in rows.replay:
             inbound = self._decode(row)
