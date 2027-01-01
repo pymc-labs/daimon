@@ -296,6 +296,12 @@ async def test_an_admin_missing_from_the_member_list_stands_by_their_account(
     assert set_up == _ALL_DONE
 
 
+OWN_PROFILE = {
+    "name": "Test Person", "agents": [], "memory": [], "connections": [], "sign_ins": [],
+    "chat_accounts": [{"platform": "discord", "name": None}], "keys": [],
+}  # fmt: skip
+
+
 @pytest.mark.parametrize("admin", [False, True], ids=["member", "admin"])
 async def test_access_settings_nobody_can_read_close_set_up_and_nothing_else(
     web_client: WebClientFactory, db_session_factory: Factory, admin: bool
@@ -313,12 +319,14 @@ async def test_access_settings_nobody_can_read_close_set_up_and_nothing_else(
     async with web_client(sessionmaker=db_session_factory, now=lambda: NOW) as client:
         client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
         me = await client.get("/api/me")
+        profile = await client.get("/api/profile")
         created = await client.post("/api/agents", json={"name": "scout"}, headers=OWN)
         switched = await client.post(
             "/api/workspaces/switch", json={"id": str(healthy.tenant_id)}, headers=OWN
         )
         there = (await client.get("/api/me")).json()
     assert me.status_code == 200, me.text
+    assert (profile.status_code, profile.json()) == (200, OWN_PROFILE), profile.text
     shown = (me.json()["role"], me.json()["capabilities"], me.json().get("access_note"))
     if admin:
         assert shown == ("admin", ADMIN, None) and created.status_code != 403

@@ -17,7 +17,6 @@ from daimon.adapters.web.caller import WebCaller, current_caller, ttl_of
 from daimon.adapters.web.cookies import clear_cookie, session_cookie_name
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import coding_keys, profile
-from daimon.core.authz import Subject
 from daimon.core.connections import sign_in
 from daimon.core.connections.model import Person
 from daimon.core.errors import StoreError
@@ -41,6 +40,7 @@ from daimon.core.purge import (
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores import platform_names, tenants, web_people, web_sessions
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
+from daimon.core.web_identity import linked_identity
 from daimon.core.web_roles_rules import chat_standings, has_left
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -189,30 +189,21 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(status_code=503, detail=UNAVAILABLE)
         return found
 
-    async def acting(db: AsyncSession, caller: WebCaller) -> Subject:
-        return (await caller.principal(db)).subject
-
     def ref(names: dict[uuid.UUID, str], agent_id: uuid.UUID) -> AgentRef:
         return AgentRef(id=str(agent_id), name=names.get(agent_id, "Removed agent"))
 
     @router.get("")
     async def read(caller: Caller) -> ProfileOut:  # pyright: ignore[reportUnusedFunction]
         person = caller.person
+        subject = caller.subject()
         found = runtime.anthropic or (runtime.turns.deps.anthropic if runtime.turns else None)
         async with runtime.sessionmaker() as db:
-            subject = await acting(db, caller)
             accounts = await profile.list_connections(
                 db, subject=subject, tenant_id=person.tenant_id, account_id=person.account_id
             )
-            principal = await caller.principal(db)
             signed_in = await sign_in.held(
                 db,
-                Person(
-                    person.tenant_id,
-                    person.account_id,
-                    principal.platform,
-                    principal.external_id,
-                ),
+                Person(person.tenant_id, person.account_id, *await linked_identity(db, person)),
             )
             keys = await coding_keys.list_my_coding_keys(
                 db, tenant_id=person.tenant_id, account_id=person.account_id, now=runtime.now()
@@ -280,7 +271,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 removed = await profile.forget_personal_memory(
                     db,
                     client(),
-                    subject=await acting(db, caller),
+                    subject=caller.subject(),
                     tenant_id=person.tenant_id,
                     account_id=person.account_id,
                     agent_id=_uuid(agent_id),
@@ -297,7 +288,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             gone = (
                 await profile.disconnect_token(
                     db,
-                    subject=await acting(db, caller),
+                    subject=caller.subject(),
                     tenant_id=person.tenant_id,
                     account_id=person.account_id,
                     kind=body.kind,
@@ -316,7 +307,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             try:
                 done = await profile.unlink_web_sign_in(
                     db,
-                    subject=await acting(db, caller),
+                    subject=caller.subject(),
                     tenant_id=caller.person.tenant_id,
                     person_id=caller.person.id,
                     identity_id=_uuid(identity_id),
@@ -404,9 +395,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             )
         if body.confirm.strip().casefold() != caller.person.display_name.strip().casefold():
             raise HTTPException(status_code=422, detail=NAME_MISMATCH)
-        async with runtime.sessionmaker() as db:
-            subject = await acting(db, caller)
-        if subject.via_agent_key:
+        if caller.subject().via_agent_key:
             raise HTTPException(status_code=403, detail=GONE)
         try:
             result = await purge_account(
