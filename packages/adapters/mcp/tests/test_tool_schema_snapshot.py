@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.hub.app import build_hub_app
+from daimon.adapters.mcp.middleware.content_free_request import CLOSED_TOOL_NAMES, UNLISTED_TOOL
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import (
@@ -43,7 +44,9 @@ from daimon.core.config import (
 from daimon.core.connections.deps import build as build_deps
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.mcp_identity import generate_signing_key
+from daimon.core.own_tools import REPLACED_OWN_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
 from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from daimon.testing.crypto import make_fernet
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -214,6 +217,9 @@ async def test_every_daimon_tool_has_one_title(
     registered = {tool.name for tool in await mcp.local_provider.list_tools()}
     synthetic = {"search_tools", "call_tool"}  # added by the search transform, not registered
     assert registered | synthetic == DAIMON_TOOL_TITLES.keys(), "one title per tool, none stale"
+    # The label a closed step's other calls are recorded under is no tool's name, old or new.
+    names = registered | synthetic | RENAMED_DAIMON_TOOLS.keys() | REPLACED_OWN_TOOLS
+    assert UNLISTED_TOOL not in names | CLOSED_TOOL_NAMES and names >= CLOSED_TOOL_NAMES
 
 
 async def test_rendered_hub_tool_schema_matches_snapshot(
