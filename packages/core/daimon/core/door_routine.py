@@ -98,6 +98,7 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.place_decision import Operation
 from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.provider_routine import routine_scope_thread
+from daimon.core.provider_switch_rules import shared_job_hint
 from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.routine_hold import routine_hold
 from daimon.core.routine_provider import live_turn_ends
@@ -426,7 +427,11 @@ async def decide_private_read(
             and personal_google
             and not await proven_private_run(db, settings, credential)
         ):
-            if tool_name in PERSONAL_GOOGLE_READS and credential.hold is None:
+            if (
+                tool_name in PERSONAL_GOOGLE_READS
+                and credential.hold is None
+                and shared_job_hint(credential.provider, settings, rooms=False) is not None
+            ):
                 shared = await get_routine(db, claim[0], tenant_id=credential.tenant_id)
                 if shared is not None and shared_dm_read_hint(shared, tool_name, held=False):
                     try:

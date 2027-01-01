@@ -87,7 +87,7 @@ from daimon.core.turn.approvals import (
 )
 from daimon.core.turn.ceiling import ceiling_error, current_turn_deadline, remaining_s
 from daimon.core.turn.degraded import degraded_failure_message
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError
 from daimon.core.turn.host_tools import answer_host_tools, host_tools, only_host_calls
 from daimon.core.turn.io import (
     MuxTurnIO,
@@ -144,7 +144,7 @@ from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.usage import UsageObservation
 from mux.drivers.anthropic import single_attempt_mutation
-from mux.errors import ProviderError
+from mux.errors import ContainmentRefused, ProviderError
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type
 
 log = structlog.get_logger(__name__)
@@ -1083,6 +1083,12 @@ async def run_turn(
                 if _AWAITING_CONFIRMATIONS in str(err) and unwedge_attempts[0] == 0:
                     unwedge_attempts[0] += 1
                     raise _SessionAwaitingConfirmations() from err
+                raise
+            except ContainmentRefused as refused:
+                # A contained run asks the checks above again just before its request leaves:
+                # what one of them answers there ends the turn as it does here.
+                if isinstance(refused.__cause__, AdmissionDenied | DmSourceSealedError):
+                    raise refused.__cause__ from None
                 raise
             finally:
                 initial_send_check.reset(send_check_token)

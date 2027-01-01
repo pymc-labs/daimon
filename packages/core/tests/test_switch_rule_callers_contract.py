@@ -147,6 +147,9 @@ _CORE_RULES = {
         "raises",
         "The provider routine's built-in tool admission, shared with switch preflight.",
     ),
+    ("provider_switch_rules.py", "dm_fact_signed"): ProviderRule(
+        "static", "neither", "whether a DM routine's credential carries its signed facts"
+    ),
     ("provider_switch_rules.py", "dm_turn_profile_supported"): ProviderRule(
         "static", "false", "The existing DM profile check admits Managed Agents or a hosted turn."
     ),
@@ -158,8 +161,8 @@ _CORE_RULES = {
     ("provider_switch_rules.py", "provider_dm_binding_enabled"): ProviderRule(
         "static", "neither", "saved owner-DM binding on the proposed provider"
     ),
-    ("provider_switch_rules.py", "require_private_job_provider"): ProviderRule(
-        "static", "raises", "The private-job admission used by DM fire and switch preflight."
+    ("provider_switch_rules.py", "private_job_refusal"): ProviderRule(
+        "static", "neither", "why a private job may not run on the proposed provider"
     ),
     ("provider_switch_rules.py", "wake_profile_supported"): ProviderRule(
         "static",
@@ -1016,11 +1019,19 @@ _ADDED_RULES = {
     (CORE + "provider_switch_rules.py", "private_job_provider_allowed"): ProviderRule(
         "static", "false", "saved private job's agent provider"
     ),
-    (CORE + "stores/routines.py", "agent_may_hold_private_job"): ProviderRule(
-        "static", "false", "saved private job's agent provider"
+    (CORE + "stores/routines.py", "agent_private_job_refusal"): ProviderRule(
+        "static", "neither", "saved private job's agent provider"
     ),
-    (CORE + "stores/routines.py", "private_job_save_allowed"): ProviderRule(
-        "static", "false", "saved private job binding and agent provider"
+    (CORE + "stores/routines.py", "private_job_save_refusal"): ProviderRule(
+        "static", "neither", "saved private job binding and agent provider"
+    ),
+    (CORE + "provider_switch_rules.py", "private_jobs_hosted"): ProviderRule(
+        "unchanged",
+        "neither",
+        "deployment-state: whether private jobs run beside Managed Agents; no agent's switch sets it",
+    ),
+    (CORE + "provider_switch_rules.py", "shared_job_hint"): ProviderRule(
+        "static", "neither", "words for a shared job whose read is already refused"
     ),
     (CORE + "provider_switch_rules.py", "code_worker_available"): ProviderRule(
         "unchanged",
@@ -1307,6 +1318,12 @@ _EXTRA_RULES = {
         "packages/core/daimon/core/turn/run.py",
         "run_prepared_turn_impl.persisted._fenced_wake_gate",
     ): ProviderRule("runtime", "raises", "current turn or delivery state"),
+    (
+        "packages/core/daimon/core/turn/contained_dispatch.py",
+        "ContainedDispatch._deciding",
+    ): ProviderRule(
+        "runtime", "raises", "a private run that was not proven for its checked request"
+    ),
     ("packages/core/daimon/core/turn/unattended.py", "_note_private_tools"): ProviderRule(
         "runtime", "raises", "current unattended owner, session, or tool permission"
     ),
@@ -1483,7 +1500,6 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/neutral_resources.py", "NeutralResourceHost.retained"): (1, 0),
     ("packages/core/daimon/core/provider_routine.py", "admit_provider_routine"): (1, 0),
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"): (1, 0),
-    ("packages/core/daimon/core/provider_switch_rules.py", "require_private_job_provider"): (1, 0),
     ("packages/core/daimon/core/selfhosted_models.py", "load_turn_setup"): (3, 0),
     ("packages/core/daimon/core/shared_threads.py", "resolve_shared_thread"): (1, 0),
     ("packages/core/daimon/core/thread_models.py", "step_revision"): (1, 0),
@@ -1511,6 +1527,7 @@ _SITE_COUNTS = {
         1,
         0,
     ),
+    ("packages/core/daimon/core/turn/contained_dispatch.py", "ContainedDispatch._deciding"): (1, 0),
     ("packages/core/daimon/core/turn/daily_model_cap.py", "ProviderCeiling.check"): (1, 0),
     ("packages/core/daimon/core/turn/daily_model_cap.py", "check_daily_model_cap"): (2, 0),
     ("packages/core/daimon/core/turn/gemini.py", "GeminiTurnIO.__init__"): (1, 0),
@@ -2903,14 +2920,14 @@ def _call_has_fixed_arguments(
 
 
 LIVE_CALLERS = (
-    ("packages/core/daimon/core/direct_messages.py", "require_private_job_provider"),
+    ("packages/core/daimon/core/direct_messages.py", "private_job_refusal"),
     ("packages/core/daimon/core/direct_messages.py", "dm_turn_profile_supported"),
     ("packages/core/daimon/core/continuity/timers.py", "wake_profile_supported"),
     ("packages/core/daimon/core/routine_sandbox.py", "provider_pin_matches_provider"),
     ("packages/core/daimon/core/turn/unattended.py", "automatic_native_tools_refused"),
     ("packages/core/daimon/core/turn/unattended_capabilities.py", "session_skills_allowed"),
-    ("packages/core/daimon/core/stores/routines.py", "private_job_provider_allowed"),
-    ("packages/core/daimon/core/stores/routines.py", "private_job_save_allowed"),
+    ("packages/core/daimon/core/stores/routines.py", "private_job_refusal"),
+    ("packages/core/daimon/core/stores/routines.py", "private_job_save_refusal"),
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"),
     ("packages/core/daimon/core/turn/run.py", "require_unattended_work"),
     ("packages/core/daimon/core/turn/run.py", "wake_profile_supported"),
@@ -2939,20 +2956,28 @@ SWITCH_EXPORTS = {
         "_admit_gates",
     ),
     (CORE + "provider_switch_rules.py", "private_job_provider_allowed"): (
-        CORE + "stores/routines.py",
-        "agent_may_hold_private_job",
+        CORE + "provider_switch_rules.py",
+        "provider_dm_binding_enabled",
     ),
-    (CORE + "stores/routines.py", "agent_may_hold_private_job"): (
+    (CORE + "stores/routines.py", "agent_private_job_refusal"): (
         CORE + "stores/routines.py",
-        "private_job_save_allowed",
+        "private_job_save_refusal",
     ),
-    (CORE + "stores/routines.py", "private_job_save_allowed"): (
+    (CORE + "stores/routines.py", "private_job_save_refusal"): (
         CORE + "stores/routines.py",
         "_private_can_run",
     ),
-    (CORE + "provider_switch_rules.py", "require_private_job_provider"): (
+    (CORE + "provider_switch_rules.py", "private_job_refusal"): (
         CORE + "direct_messages.py",
         "_run_dm_fire",
+    ),
+    (CORE + "provider_switch_rules.py", "private_jobs_hosted"): (
+        CORE + "fire/run.py",
+        "_fire_dm",
+    ),
+    (CORE + "provider_switch_rules.py", "shared_job_hint"): (
+        CORE + "door_routine.py",
+        "decide_private_read",
     ),
     (CORE + "provider_switch_rules.py", "watch_report_supported"): (
         CORE + "provider_switch_rules.py",
@@ -2973,6 +2998,10 @@ SWITCH_EXPORTS = {
     (CORE + "provider_switch_rules.py", "code_worker_available"): (
         "packages/adapters/scheduler/daimon/adapters/scheduler/workflows/lane_turn.py",
         "_claude_agent",
+    ),
+    (CORE + "provider_switch_rules.py", "dm_fact_signed"): (
+        CORE + "mcp_auth.py",
+        "mint_agent_mcp_token",
     ),
     (CORE + "provider_switch_rules.py", "provider_dm_binding_enabled"): (
         CORE + "turn/prepare.py",

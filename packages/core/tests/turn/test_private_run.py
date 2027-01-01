@@ -44,6 +44,7 @@ from packages.adapters.mcp.tests.harness import auth_identity
 from ..test_agent_backend import owned as owned
 from ..test_private_job import attached_settings
 from .test_contained_preparation import (
+    CONTAINED_PARAMS,
     OWN,
     _credential,  # pyright: ignore[reportPrivateUsage]
     bound,
@@ -112,26 +113,29 @@ CHAT_APP = DiscordSettings(bot_token=SecretStr("offline"))
 EMPTY_ENVIRONMENT = {"sources": [], "network": "disabled"}
 
 PRODUCTION: dict[str, Any] = {
-    **PARAMS,
-    "keys": True,
+    **CONTAINED_PARAMS,
     "skills": [
         {"type": "custom", "skill_id": skill, "version": "latest" if n < 20 else "1"}
         for n, skill in enumerate(SKILLS)
     ],
-    "agent_id": "agent_contained",
     "tools": [PARAMS["tools"][0], toolset(**dict.fromkeys(NAMED, True))],
 }
 
 
-def skill_archive(name: str) -> bytes:
+def skill_archive(name: str, chapters: int = 0) -> bytes:
+    """`name`'s own file, and as many text files of 180,000 bytes as it has `chapters`."""
     found = io.BytesIO()
     with zipfile.ZipFile(found, "w") as archive:
         about = f"---\nname: {name}\ndescription: About {name}\n---\nThe text of {name}.\n"
         archive.writestr(f"{name}/SKILL.md", about)
+        for n in range(chapters):
+            archive.writestr(f"{name}/chapter_{n}.md", "word " * 36_000)
     return found.getvalue()
 
 
-def served_skills(router: Any, *, newest: str = "1", gone: frozenset[str] = frozenset()) -> None:
+def served_skills(
+    router: Any, *, newest: str = "1", gone: frozenset[str] = frozenset(), chapters: int = 0
+) -> None:
     """The provider's skills, each at version 1 and `newest`; one that is `gone` is not found."""
 
     def answer(request: httpx.Request, _match: object) -> httpx.Response:
@@ -140,7 +144,7 @@ def served_skills(router: Any, *, newest: str = "1", gone: frozenset[str] = froz
             error = {"type": "not_found_error", "message": "gone"}
             return httpx.Response(404, json={"type": "error", "error": error})
         if rest.endswith("/content"):
-            return httpx.Response(200, content=skill_archive(skill))
+            return httpx.Response(200, content=skill_archive(skill, chapters))
         if rest == "versions":
             about = {
                 "type": "skill_version", "skill_id": skill, "name": skill, "directory": skill,

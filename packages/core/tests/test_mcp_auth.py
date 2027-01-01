@@ -21,6 +21,7 @@ from typing import Any
 
 import jwt as pyjwt
 import pytest
+from daimon.core._models import McpToken
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
 from daimon.core.contained_run import (
@@ -30,7 +31,11 @@ from daimon.core.contained_run import (
     RunIdentity,
     verified_grant,
 )
-from daimon.core.execution_grant import WorkflowExecution
+from daimon.core.execution_grant import (
+    WorkflowExecution,
+    current_execution,
+    current_routine_start_private,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     CONTAINED_CLAIM,
@@ -52,6 +57,7 @@ from daimon.core.mcp_auth import (
 )
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.testing.legacy_mcp_tokens import mint_internal_mcp_token
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # Agent tokens are minted with a TTL, and the tests below mint them at a fixed
@@ -959,6 +965,30 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
                 routine_fire=fire,
                 workflow_execution=step,
             )
+    # So neither can carry the mark of a step that is kept from content: with a step it is
+    # refused as above, without one it is no step.
+    stored = await db_session.scalar(select(func.count()).select_from(McpToken))
+    fired = (uuid.uuid4(), contained.id)
+    fire_held = current_execution.set(fired)
+    private_held = current_routine_start_private.set(True)
+    try:
+        for kind, fire in (("watch_report", None), ("private_job", fired)):
+            for with_step, refusal in (
+                (step, "carries no workflow step"),
+                (None, "a content-free token needs its workflow step"),
+            ):
+                with pytest.raises(ValueError, match=refusal):
+                    await mint_agent_mcp_token(
+                        db_session,
+                        **{**arguments, "contained_grant": replace(grant, kind=kind)},
+                        routine_fire=fire,
+                        workflow_execution=with_step,
+                        content_free=True,
+                    )
+    finally:
+        current_routine_start_private.reset(private_held)
+        current_execution.reset(fire_held)
+    assert await db_session.scalar(select(func.count()).select_from(McpToken)) == stored
     with pytest.raises(ValueError, match="provider turn"):
         await mint_agent_mcp_token(db_session, **{**arguments, "chat_execution": False})
     empty = ContainedGrant(

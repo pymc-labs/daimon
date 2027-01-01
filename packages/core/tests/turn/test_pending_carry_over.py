@@ -133,6 +133,7 @@ async def _turn(
             observation=observation,
             account_id=account_id,
             agent=SimpleNamespace(id=agent_id, name="daimon"),
+            contained=None,
             backend_footer_profile=None,
             features=None,
             backend_revision=(

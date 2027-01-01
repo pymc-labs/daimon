@@ -3239,6 +3239,7 @@ async def private_run(
     own_tools: tuple[str, ...] = ("use_tool", "load_skill", "list_loadable_skills"),
     by_yes: bool = False,
     key: str = "tools",
+    signing: bool = True,
 ):
     """A private job's own turn, mounted as production does, that may use one signed server.
     `by_yes` has somebody else add it, so the owner reaches it through their Space and their yes."""
@@ -3284,7 +3285,7 @@ async def private_run(
     held = claim == "held"
     agent_id = AGENT if record == "agent_" else "dm_agent_example"
     settings = signed_call.settings
-    settings.features["provider_dm_signing"] = "on"
+    settings.features["provider_dm_signing"] = "on" if signing else "off"
     now = datetime.now(UTC)
     skills_api = AnthropicAPI(Script())
     skill_id = skills_api.add_skill("Guide", "A read guide", {"SKILL.md": b"Read the guide."})
@@ -3651,6 +3652,40 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
         done, said = await run.text(run.contained, "load_skill", {"name": secret})
         assert not done
         assert "Secret" not in said and "Never disclose." not in said
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("signing", "shows", "answer", "called"),
+    [
+        (True, True, (True, "28"), 1),
+        (False, False, (False, "use_tool isn't available here. Nothing was done."), 0),
+    ],
+    ids=["signed", "not-signed"],
+)
+async def test_a_private_run_uses_a_signed_connection_only_where_dm_facts_are_signed(
+    read_setup: ReadSetup,
+    signed_call,
+    wire,
+    call_log,
+    signing: bool,
+    shows: bool,
+    answer: tuple[bool, str],
+    called: int,
+):
+    """Its credential is accepted and its skill loads either way. With signing Off the granted
+    connection is not shown to it, and its server is never called."""
+    names = ("use_tool", "load_skill", "what_can_i_use")
+    async with private_run(
+        read_setup, signed_call, wire, call_log, own_tools=names, signing=signing
+    ) as run:
+        shown, about = await run.text(run.contained, "what_can_i_use", {})
+        assert shown and ("read on Tools (tools): reads" in about) is shows
+        read = {"connection": "tools", "tool": "read", "arguments": {}}
+        assert await run.text(run.contained, "use_tool", read) == answer
+        assert [call[0]["method"] for call in wire.calls].count("tools/call") == called
+        done, said = await run.text(run.contained, "load_skill", {"name": run.skills[0]})
+        assert done and "Read the guide." in said
 
 
 _ASKS_A_PERSON = {

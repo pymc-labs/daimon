@@ -674,7 +674,7 @@ _WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
             "attached_reads",
     }),
     ("mcp/door_relay.py", "handle_door_request"): (48, _STATE, {}),
-    ("core/door_routine.py", "decide_private_read"): (55, _STATE, {
+    ("core/door_routine.py", "decide_private_read"): (56, _STATE, {
         "declaration is None": "attached_reads",
         "declaration.channel_scoped is not False": "attached_reads",
         "unsupported_hosted_run_personal_google(declaration.door, tool_name, hosted_dm_run="

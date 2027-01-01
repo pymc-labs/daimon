@@ -56,6 +56,7 @@ from daimon.core.dm_access import DmGroups, sender_admits
 from daimon.core.executing_agent import executing_agent_ref
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
+from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS
 from daimon.core.permissions import (
     agent_permissions,
     any_agent_rules,
@@ -65,6 +66,8 @@ from daimon.core.permissions import (
     needs_executing_agent,
 )
 from daimon.core.platform_words import inside_meaning
+from daimon.core.private_job_words import SHARED_JOB_HINT
+from daimon.core.provider_switch_rules import shared_job_hint
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
@@ -675,6 +678,8 @@ class ChannelReadPolicy:
     private_run: bool = False
     #: Whether the calling run started as a private job, even without read proof.
     private_job: bool = False
+    #: What a shared job is told that asks for a closed room, if anything.
+    shared_job_hint: str | None = SHARED_JOB_HINT
     #: Targets this call read through own-DM reach; `record_reach` latches the turn.
     reached: set[str] = field(default_factory=set[str], compare=False)
 
@@ -831,10 +836,9 @@ class ChannelReadPolicy:
                 for i in (channel_id, parent_channel_id)
                 if i is not None
             )
+            and self.shared_job_hint is not None
         ):
-            from daimon.core.private_job import SHARED_JOB_HINT
-
-            raise ChannelReadRefused(SHARED_JOB_HINT)
+            raise ChannelReadRefused(self.shared_job_hint)
         raise ChannelReadRefused(_inside_msg(self.platform))
 
 
@@ -925,6 +929,9 @@ async def load_read_policy(
         platform=auth.platform or "",
         private_run=private_run,
         private_job=private_job,
+        shared_job_hint=shared_job_hint(
+            TEMPLATE_TURN_PROVIDERS.get(auth.token_label or ""), runtime.settings, rooms=True
+        ),
     )
 
 

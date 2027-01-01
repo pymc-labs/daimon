@@ -40,6 +40,7 @@ from daimon.core.contained_run import (
     authority,
     prove_checked,
 )
+from daimon.core.errors import DaimonError
 from daimon.core.execution_grant import current_execution, current_routine_start_private
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
@@ -59,10 +60,10 @@ from daimon.core.stores.routines import get_routine
 from daimon.core.turn import contained_dispatch
 from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
 from daimon.core.turn.contained_dispatch import ContainedDispatch, contained_environment
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError
 from daimon.core.turn.gemini import GeminiTurnIO
 from daimon.core.turn.gemini_state import PostgresGeminiStorage
-from daimon.core.turn.mutation_gate import SharedGate, unattended_gate
+from daimon.core.turn.mutation_gate import SharedGate, initial_send_check, unattended_gate
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.unattended import native_owner_gate
 from daimon.testing.access_policy import seed_access_policy
@@ -1532,6 +1533,50 @@ async def test_a_role_rule_tightened_during_the_membership_lookup_refuses_the_se
     assert row.request_posted_at is None
 
 
+@pytest.mark.parametrize("case", ["passes", "sealed", "not-allowed", "another-refusal"])
+async def test_all_that_the_first_send_asked_is_asked_again_before_the_request_leaves(
+    rig: Rig, case: str
+) -> None:
+    """It opens connections of its own, so it is asked before the run's row is held. The turn
+    gets back only a refusal with a fixed reason, and never what that one came from."""
+    check = rig.check()
+    await rig.start(check)
+    asked: list[int] = []
+    # Joined here, so that no line of this source that a traceback quotes holds it.
+    hidden = "-".join(("SECRET", "WORDS"))
+    answer: DaimonError | None = {
+        "sealed": DmSourceSealedError("dm_source_limited"),
+        "not-allowed": AdmissionDenied(reason="invoker_not_allowed"),
+        "another-refusal": DaimonError(hidden),
+    }.get(case)
+
+    async def admitted() -> None:
+        async with rig.sessions.begin() as db:
+            rows = await db.execute(text("SELECT session_id FROM contained_sessions FOR UPDATE"))
+            asked.append(len(rows.all()))
+        if answer is not None:
+            raise answer from ValueError(hidden)
+
+    token = initial_send_check.set(admitted)
+    try:
+        with capture_logs() as logs:
+            if answer is None:
+                await rig.send(check, rig.body())
+            else:
+                with pytest.raises(ContainmentRefused) as refused:
+                    await rig.send(check, rig.body())
+                kept = None if case == "another-refusal" else answer
+                assert refused.value.__cause__ is kept
+                assert (
+                    refused.value.reason == f"private_job: check failed ({type(answer).__name__})"
+                )
+                assert hidden not in "".join(traceback.format_exception(refused.value))
+    finally:
+        initial_send_check.reset(token)
+    assert hidden not in str(logs)
+    assert (len(asked), len(rig.posts)) == (1, 1 if answer is None else 0)
+
+
 async def test_sends_of_two_runs_fit_the_connections_they_are_budgeted(
     db_clean: None, db_schema: str
 ) -> None:
@@ -1629,6 +1674,8 @@ def test_what_can_change_is_checked_in_one_place_with_the_row_held() -> None:
         if isinstance(call, ast.Call) and call.args and ast.unparse(call.func) in live
     }
     assert handed == {(name, "db") for name in live if name != "unattended_gate.get"}
+    # The turn's own question opens connections, so it comes before the locks.
+    assert asks(methods["request"], "admitted", "self._deciding") == ["admitted", "self._deciding"]
     (held,) = [node for node in ast.walk(methods["request"]) if isinstance(node, ast.AsyncWith)]
     assert (
         ast.unparse(held.items[0].context_expr)

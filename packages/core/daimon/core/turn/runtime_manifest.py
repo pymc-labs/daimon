@@ -2768,13 +2768,13 @@ class RuntimePlace:
 
     @classmethod
     def of(cls, request: ProviderPreparationRequest) -> RuntimePlace:
-        admission = request.admission
+        return cls.admitted(request.scope, request.tenant_id, request.admission)
+
+    @classmethod
+    def admitted(cls, scope: Scope, tenant_id: UUID, admission: Admission) -> RuntimePlace:
         own = admission.backend_revision_origin == "agent"
-        return cls(
-            request.scope.tenant_id,
-            request.scope.account_id,
-            _source(request.tenant_id, admission.agent) if own else None,
-        )
+        source = _source(tenant_id, admission.agent) if own else None
+        return cls(scope.tenant_id, scope.account_id, source)
 
     @classmethod
     def agent_own(cls, tenant_id: UUID, agent: BetaManagedAgentsAgent) -> RuntimePlace:
@@ -2894,22 +2894,44 @@ def template_reaches_loader(
     refuses the turn itself (`select_runtime_manifest`). The code defaults are read as a
     capture reads them (`capture_template_rows`), before the tenant's OpenAI environment is
     known, so a capture, its turn and a skill add decide alike."""
-    from daimon.core.turn.runtime_defaults import capture_template_rows
     from daimon.core.turn.runtimes import hosted_backend
 
     backend = hosted_backend(revision.profile)
     if place.source is None or backend is None or not backend.reaches_loader:
         return False
+    row = _agent_row(revision, place, openai_project, key_checked=key_checked)
+    return row is not None and _is_template(row)
+
+
+def pinned_row(revision: ConfigRevision, place: RuntimePlace, openai_project: str | None) -> bool:
+    """Whether `place`'s agent runs on a deployment an operator pinned to it, not on its own
+    template copy. Without a row the turn itself says what is missing."""
+    row = _agent_row(revision, place, openai_project)
+    return row is not None and not _is_template(row)
+
+
+def _is_template(row: Mapping[str, JsonValue]) -> bool:
+    return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"
+
+
+def _agent_row(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    openai_project: str | None,
+    *,
+    key_checked: bool = True,
+) -> dict[str, JsonValue] | None:
+    from daimon.core.turn.runtime_defaults import capture_template_rows
+
     try:
-        row = runtime_row(
+        return runtime_row(
             revision,
             place,
             lambda: capture_template_rows(place.tenant_id, openai_project=openai_project),
             key_checked=key_checked,
         )
     except AdmissionDenied:
-        return False
-    return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"
+        return None
 
 
 def manifest_has_row(request: ProviderPreparationRequest) -> bool:

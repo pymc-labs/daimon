@@ -289,6 +289,9 @@ class DmRoutineRelay:
     execution: uuid.UUID | None
     revision: str | None
     channel: str | None = None
+    receiver: bool = True
+    """Whether a server here may be sent this binding. Without one, only a run that must be
+    bound to its owner (a private job on another provider) opens the DM."""
 
     @classmethod
     def watch_report(cls, owner: str) -> DmRoutineRelay:

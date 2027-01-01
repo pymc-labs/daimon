@@ -28,14 +28,17 @@ from daimon.core.contained_run import (
     RunIdentity,
     kind_rules,
 )
+from daimon.core.direct_messages import DirectMessageAccessRevoked
 from daimon.core.execution_grant import current_execution, current_routine_start_private
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import CONTAINED_CLAIM, NO_CONFIRMATION_LABEL, token_jti
+from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import contained_sessions
+from daimon.core.stores.domain import Role
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.routines import get_routine
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -55,7 +58,7 @@ from daimon.core.turn.template_mcp import (
     TemplateMCPCredential,
     consented_catalogue,
 )
-from daimon.core.turn_origin import execution_origin
+from daimon.core.turn_origin import execution_origin, turn_origin
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import mcp_session
 from daimon.testing.builders import (
@@ -91,7 +94,9 @@ from .test_gemini_template_mcp import template as template
 
 OWN = "https://mcp.invalid/mcp"
 # The server reads the agent it was made for, so its id is one the provider gives.
-CONTAINED_PARAMS = {**PARAMS, "keys": True, "agent_id": "agent_contained"}
+# Every run here is a private job's, whose place is its owner's chat on Discord.
+OWNERS_CHAT = {"platform": "discord", "place": ("dm:private", "dm:private")}
+CONTAINED_PARAMS = {**PARAMS, **OWNERS_CHAT, "keys": True, "agent_id": "agent_contained"}
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -131,8 +136,9 @@ async def source_mcp(switched_request):
     return deployed_server(switched_request)
 
 
-async def contained(request, *, tools=frozenset({"now"})):
-    """The request as a private job's fire, with its policy and live rows."""
+async def contained(request, *, tools=frozenset({"now"}), chat="456"):
+    """The request as a private job's fire, with its policy and live rows, and the chat with its
+    owner that Discord opened for it."""
     request = replace(request, external_user_id="555")
     async with request.deps.sessionmaker.begin() as db:
         owner = await _requester(db, request)
@@ -160,15 +166,44 @@ async def contained(request, *, tools=frozenset({"now"})):
         request.tenant_id,
         request.admission.account_id,
         request.admission.agent.id,
-        "dm:private",
+        request.thread_id,
         owner.platform,
     )
     policy = ContainedRun(
         "private_job", tools, frozenset(), (), (), agent_id=run.agent_id, own_url=OWN
     )
-    admission = replace(request.admission, contained=policy, contained_identity=run)
+    place = Place(channel_id=request.thread_id)
+    grant = AdmissionGrant(
+        tenant_id=request.tenant_id,
+        subject=Subject(platform_user_id=owner.external_id),
+        surface=Surface.DM,
+        turn_place=place,
+        agent=AgentRef.of(request.admission.agent.name),
+        run_place=place,
+        channel_id=request.thread_id,
+        thread_id=request.thread_id,
+        is_dm=True,
+        act_for_creator=True,
+        platform=request.platform,
+    )
+    relay = DmRoutineRelay(
+        routine.id, owner.external_id, execution, live.updated_at.isoformat(), chat
+    )
+    config = request.admission.config.model_copy(update={"responder_ma_agent_id": run.agent_id})
+    admission = replace(
+        request.admission,
+        config=config,
+        contained=policy,
+        contained_identity=run,
+        grant=grant,
+        origin_channel_id=request.thread_id,
+        origin_thread_id=request.thread_id,
+        private_dm_id=request.thread_id,
+        dm_routine_relay=None if chat is None else relay,
+    )
     # An unattended turn on this provider runs only where the host's call gate is on.
-    settings = bare_settings().model_copy(update={"features": {"host_call_gate": "on"}})
+    features = {"host_call_gate": "on", "provider_private_jobs": "on"}
+    settings = bare_settings().model_copy(update={"features": features})
     deps = replace(request.deps, settings=settings)
     return replace(request, deps=deps, admission=admission), (routine.id, execution)
 
@@ -210,12 +245,30 @@ async def pinned(request):
 
 
 async def sent(request, prepared, key="contained", *, attended=False, origin="routine"):
-    """The turn as a job's runner drives it: unattended."""
+    """The turn as a job's runner drives it: unattended, and a private job from the row that
+    places it in its owner's chat."""
+    admission, place = request.admission, nullcontext()
+    if admission.contained is not None:
+        place = turn_origin(
+            request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
+            account_id=admission.account_id,
+            platform=request.platform,
+            parent_channel_id=request.thread_id,
+            thread_id=request.thread_id,
+            responder_ma_agent_id=admission.agent.id,
+            responder_name=admission.agent.name,
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+            attended=attended,
+            own_dm_reach=True,
+        )
 
     async def no_recovery():
         pytest.fail("a contained run changed its admitted source or session")
 
-    return await run_prepared_turn(
+    run = run_prepared_turn(
         request.deps,
         prepared,
         tenant_id=request.tenant_id,
@@ -231,6 +284,8 @@ async def sent(request, prepared, key="contained", *, attended=False, origin="ro
         attended=attended,
         origin=origin,
     )
+    async with place:
+        return await run
 
 
 def posted(calls, suffix: str) -> list[dict]:
@@ -283,7 +338,15 @@ async def test_a_contained_credential_signs_the_grant_it_was_prepared_with(templ
 
 @pytest.mark.parametrize(
     "switched_request",
-    [{**PARAMS, "agent_id": "agent_contained", "isolated": True, "connections": "on"}],
+    [
+        {
+            **PARAMS,
+            **OWNERS_CHAT,
+            "agent_id": "agent_contained",
+            "isolated": True,
+            "connections": "on",
+        }
+    ],
     indirect=True,
 )
 async def test_an_isolated_agents_run_is_granted_what_its_policy_names(template) -> None:
@@ -1134,6 +1197,18 @@ async def test_a_refused_credential_is_out_of_use_before_it_is_revoked(
     assert await _live_tokens(request) == before
 
 
+async def test_a_private_job_without_its_owners_chat_posts_nothing(template) -> None:
+    """Its fire opens that chat first, so only a caller that left it out comes here."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request, chat=None)
+    with firing(fire):
+        prepared = await bound(request)
+        with pytest.raises(DirectMessageAccessRevoked) as refused:
+            await sent(request, prepared)
+    assert refused.value.reason == "private_job_chat_unavailable"
+    assert posted(calls, "/interactions") == []
+
+
 async def test_a_contained_turn_sends_exactly_its_grant(template) -> None:
     request, _, _, calls, _ = template
     request, fire = await contained(request)
@@ -1405,6 +1480,16 @@ async def test_half_of_a_contained_run_is_refused_at_the_entrance(
     assert (calls, switched_request[6]) == ([], [])
 
 
+async def test_admissions_of_two_runs_are_not_equal(template) -> None:
+    """Although nothing else tells them apart, as with two fires of one job."""
+    request, *_ = template
+    request, _ = await contained(request)
+    admission = request.admission
+    run = admission.contained_identity
+    assert replace(admission, contained_identity=replace(run)) == admission
+    assert replace(admission, contained_identity=replace(run, id=uuid4())) != admission
+
+
 async def test_a_provider_that_says_it_checks_a_kind_and_does_not_is_refused(
     template, monkeypatch
 ) -> None:
@@ -1441,24 +1526,10 @@ async def _gated(request):
     rule = TenantAccessPolicy(agent_rules={agent.name: AgentRule(invoker_role_ids=("71",))})
     async with request.deps.sessionmaker.begin() as db:
         await seed_access_policy(db, tenant_id=request.tenant_id, policy=rule)
-    channel = request.admission.backend_revision.channel.channel_id
-    place = Place(channel_id=channel)
-    grant = AdmissionGrant(
-        tenant_id=request.tenant_id,
-        subject=Subject(
-            platform_user_id="555",
-            role_ids=("71",),
-            verified_membership=True,
-            membership_fresh=True,
-        ),
-        surface=Surface.ROUTINE,
-        turn_place=place,
-        agent=AgentRef.of(agent.name),
-        run_place=place,
-        channel_id=channel,
-        thread_id=request.thread_id,
-        is_dm=False,
+    holds = Subject(
+        platform_user_id="555", role_ids=("71",), verified_membership=True, membership_fresh=True
     )
+    grant = replace(request.admission.grant, subject=holds)
     deps = replace(request.deps, membership_resolver=CachedMembershipResolver(fetch))
     return replace(request, deps=deps, admission=replace(request.admission, grant=grant)), roles
 
@@ -1575,7 +1646,8 @@ async def test_a_limit_that_comes_while_a_run_is_prepared_stops_it(
 
 
 async def test_a_send_asks_the_platform_about_the_owner_once_for_both_gates(template) -> None:
-    """The turn's gate and the request's check are one gate, with one memory."""
+    """The turn's gate and the request's check are one gate, with one memory. The question that
+    the turn itself asks before it sends, whether its owner still may, is always asked afresh."""
     request, _, _, calls, _ = template
     request, fire = await contained(request)
     request, _ = await _gated(request)
@@ -1592,20 +1664,21 @@ async def test_a_send_asks_the_platform_about_the_owner_once_for_both_gates(temp
         asked.clear()
         await sent(request, prepared)
     assert len(posted(calls, "/interactions")) == 1
-    # The turn's own admission, decided again before it runs. The gates go by the answer that
-    # the preparation had less than a minute ago.
-    assert asked == ["owner"]
+    # That question, asked by the turn and again just before the request leaves. The gates go by
+    # the answer that they then have.
+    assert asked == ["owner", "owner"]
 
 
 async def test_a_contained_run_sent_as_an_attended_turn_posts_nothing(template) -> None:
-    """Only the unattended invocation has the gate that each send must pass."""
+    """No fire runs it, so it is not bound to its owner's chat. That comes before the gate that
+    only the unattended invocation has."""
     request, _, _, calls, _ = template
     request, fire = await contained(request)
     with firing(fire):
         prepared = await bound(request)
-        with pytest.raises(ContainmentRefused) as refused:
+        with pytest.raises(DirectMessageAccessRevoked) as refused:
             await sent(request, prepared, attended=True, origin="chat")
-    assert refused.value.reason == "private_job: no gate"
+    assert refused.value.reason == "private_job_chat_unavailable"
     assert posted(calls, "/interactions") == []
 
 
@@ -2076,6 +2149,12 @@ async def _creation_keys(prepared, conversation) -> set[str]:
     return {key for key in keys if key.startswith(str(conversation))}
 
 
+@pytest.mark.parametrize(
+    "switched_request",
+    [{**PARAMS, "keys": True, "agent_id": "agent_contained"}],
+    indirect=True,
+    ids=["in-a-thread-of-a-channel"],
+)
 async def test_an_ordinary_turn_is_prepared_and_sent_as_without_a_check(template) -> None:
     """All that a contained run changes, pinned for an ordinary turn as it was before one
     could run: its session's extension, its environment, its files, its request, and the keys

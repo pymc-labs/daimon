@@ -32,6 +32,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._private_argument import private_boolean
+from daimon.adapters.mcp.tools._private_job_words import by_provider
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools.channels import resolve_place
 from daimon.adapters.mcp.tools.discord._client import (
@@ -58,6 +59,7 @@ from daimon.adapters.mcp.tools.routines import (
     _update_routine_impl,  # pyright: ignore[reportPrivateUsage]
     _viewed,  # pyright: ignore[reportPrivateUsage]
     _views,  # pyright: ignore[reportPrivateUsage]
+    saved_view,
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.adapters.mcp.tools.timers import (
@@ -95,7 +97,8 @@ from daimon.core.stores.domain import (
 from daimon.core.workflows.agent_step import AUTOMATION_REFUSAL, changes_automation
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, BeforeValidator, Field
+from fastmcp.tools.base import Tool
+from pydantic import BaseModel, BeforeValidator, Field, SerializeAsAny
 
 Action = Literal["list", "show", "change", "pause", "resume", "run", "remove"]
 Kind = Literal["routine", "reminder", "watch"]
@@ -165,7 +168,7 @@ class Changed(BaseModel):
 
     before: dict[str, str | bool | None]
     after: dict[str, str | bool | None]
-    routine: RoutineView
+    routine: SerializeAsAny[RoutineView]
 
 
 class Removed(BaseModel):
@@ -285,7 +288,7 @@ async def _schedule_impl(
         origin_context_id=origin_context_id,
         private=private,
     )
-    return await _viewed(runtime, auth, row)
+    return await saved_view(runtime, auth, row)
 
 
 async def _reminder(
@@ -558,7 +561,7 @@ async def _change(
     return Changed(
         before={name: old[name] for name in changes},
         after={name: new[name] for name in changes},
-        routine=await _viewed(runtime, auth, row),
+        routine=await saved_view(runtime, auth, row),
     )
 
 
@@ -789,7 +792,6 @@ async def _list(
 
 
 def register_schedule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    @mcp.tool(name="schedule", description=SCHEDULE_TEXT)
     async def schedule(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         do: Annotated[str, Field(description=SCHEDULE_INPUTS["do"])],
@@ -822,7 +824,6 @@ def register_schedule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             origin_context_id=origin_context_id,
         )
 
-    @mcp.tool(name="schedules", description=SCHEDULES_TEXT)
     async def schedules(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         action: Annotated[Action, Field(description=SCHEDULES_INPUTS["action"])],
@@ -842,6 +843,9 @@ def register_schedule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             scope=scope,
             kind=kind,
         )
+
+    for run, text in ((schedule, SCHEDULE_TEXT), (schedules, SCHEDULES_TEXT)):
+        mcp.add_tool(by_provider(Tool.from_function(run, description=text), runtime.settings))
 
 
 __all__ = ["register_schedule_tools"]

@@ -263,7 +263,7 @@ def test_every_replaced_name_is_a_registered_tool() -> None:
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "tool"
+                and node.func.attr in {"tool", "from_function"}
                 and node.args
                 and isinstance(node.args[0], ast.Name)
             ):

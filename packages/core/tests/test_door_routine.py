@@ -903,11 +903,13 @@ def _with_own_google(settings):
     return changed_declaration(settings, door=door)
 
 
-async def _ask(setup, monkeypatch, tool, credential):
+async def _ask(setup, monkeypatch, tool, credential, features=None):
     from daimon.core import door_decision, door_routine
 
     monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
     settings = _with_own_google(setup.request["settings"])
+    if features is not None:
+        settings = settings.model_copy(update={"features": features})
     (registration,) = eligible_door_registrations(settings)
     return await setup.read(
         door_decision, settings=settings, registration=registration, tool_name=tool,
@@ -1025,6 +1027,9 @@ async def test_private_run_read_signing(read_setup, monkeypatch, tool, case, exp
         ("shared", "google_mail_find", SHARED_JOB_HINT),
         ("shared", "google_doc_outline", SHARED_JOB_HINT),
         ("shared, list noted", "google_mail_find", SHARED_JOB_HINT),
+        # No private job reads it either where its agent runs on Gemini.
+        ("shared, on gemini", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
+        ("shared, on gemini, off", "google_mail_find", SHARED_JOB_HINT),
         ("shared", "new_file_read", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
         ("shared, expired", "google_mail_find", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE),
         ("shared, host clock ahead", "google_mail_find", SHARED_JOB_HINT),
@@ -1084,10 +1089,15 @@ async def test_every_other_run_is_refused_personal_tools(
         credential = replace(credential, routine_started_private=False)
     elif case == "older credential":
         credential = replace(credential, routine_started_private=None)
+    features = None
+    if "on gemini" in case:
+        credential = replace(credential, provider="gemini")
+        private_jobs = "off" if case.endswith("off") else "on"
+        features = {"provider_private_jobs": private_jobs}
     if case in emails:
         setup.queue()
     with pytest.raises(ReadRefused) as refused:
-        await _ask(setup, monkeypatch, tool, credential)
+        await _ask(setup, monkeypatch, tool, credential, features)
     assert (refused.value.reason, refused.value.message) == ("access", message)
 
 

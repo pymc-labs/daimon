@@ -62,13 +62,17 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.private_job import PRIVATE_PROVIDER_REFUSAL, private_destination_refusal
+from daimon.core.private_job import private_destination_refusal
+from daimon.core.private_job_words import (
+    PRIVATE_JOB_REFUSALS,
+)
 from daimon.core.provider_routine import (
     ProviderRoutineRun,
     admit_provider_routine,
     refusal_text,
     run_provider_routine,
 )
+from daimon.core.provider_switch_rules import private_jobs_hosted
 from daimon.core.room_space import routine_space_binding
 from daimon.core.routine_delivery import (
     DirectPost,
@@ -361,43 +365,52 @@ async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | No
     return not is_isolated(agent)
 
 
-async def _dm_routine_relay(
-    deps: FireDeps, subject: Subject, owner: str
-) -> tuple[DmRoutineRelay | None, Callable[[], Awaitable[str]] | None]:
-    """Bind the owner and execution when this fire can use a signed server."""
+async def _receives(deps: FireDeps, subject: Subject) -> bool:
+    """Whether a signed server here may take this fire's binding."""
     from daimon.core.db_transient import is_database_io_failure
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.door_selection import routine_read_receivers
     from daimon.core.stores.tenants import get_tenant
 
+    settings = deps.settings
+    if settings.mcp_identity.needs_signing_key:
+        return True
+    candidates = routine_read_receivers(settings, eligible_door_registrations(settings))
+    if not candidates:
+        return False
+    try:
+        async with deps.sm() as session:
+            tenant = await get_tenant(session, subject.tenant_id)
+    except Exception as error:
+        if not is_database_io_failure(error):
+            raise
+        log.warning("routine.receiver_workspace_unavailable")
+        return False
+    return tenant is not None and any(
+        door.workspaces and f"discord:{tenant.external_id}" in door.workspaces
+        for _, door in candidates
+    )
+
+
+async def _dm_routine_relay(
+    deps: FireDeps, subject: Subject, owner: str
+) -> tuple[DmRoutineRelay | None, Callable[[], Awaitable[str]] | None]:
+    """Bind the owner and execution when this fire can use a signed server, or is a private
+    job, whose run may have to be bound to its owner without one."""
     execution = current_execution.get()
     discord = deps.settings.discord
     held = execution is not None and execution[0] == subject.id
     if discord is None or execution is None or not held or subject.revision is None:
         return None, None
-    settings = deps.settings
-    if not settings.mcp_identity.needs_signing_key:
-        candidates = routine_read_receivers(settings, eligible_door_registrations(settings))
-        if not candidates:
-            return None, None
-        try:
-            async with deps.sm() as session:
-                tenant = await get_tenant(session, subject.tenant_id)
-        except Exception as error:
-            if not is_database_io_failure(error):
-                raise
-            log.warning("routine.receiver_workspace_unavailable")
-            return None, None
-        if tenant is None or not any(
-            door.workspaces and f"discord:{tenant.external_id}" in door.workspaces
-            for _, door in candidates
-        ):
-            return None, None
+    receiver = await _receives(deps, subject)
+    if not receiver and not subject.private:
+        return None, None
     relay = DmRoutineRelay(
         routine_id=subject.id,
         owner=owner,
         execution=execution[1],
         revision=subject.revision,
+        receiver=receiver,
     )
     token = discord.bot_token.get_secret_value()
     return relay, functools.partial(deps.open_discord_dm, token, owner)
@@ -555,14 +568,13 @@ async def _fire_dm(
             tenant_id=str(subject.tenant_id),
             reason=error.reason,
         )
-        if subject.private and error.reason == "backend_unsupported":
+        reason = error.reason
+        if reason == "backend_unsupported" and not private_jobs_hosted(settings):
+            # Where every private job is Claude's, this is all that it can mean.
+            reason = "private_job_agent_elsewhere"
+        if subject.private and (words := PRIVATE_JOB_REFUSALS.get(reason)):
             async with sm.begin() as session:
-                await store.refuse(
-                    session,
-                    "private_job_agent_elsewhere",
-                    error=PRIVATE_PROVIDER_REFUSAL,
-                    fence="destination",
-                )
+                await store.refuse(session, reason, error=words, fence="destination")
         else:
             await _refuse_turn(sm, store, error, fence="destination")
         return

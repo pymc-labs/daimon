@@ -15,9 +15,11 @@ from typing import Any, Final
 import httpx
 from daimon.core.capability_tools import SKILL_LOADER_TOOLS
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 GUIDE: Final = "skill_guide"
 """The skill that Daimon adds to its default agent on Discord, beside the agent's own."""
@@ -87,6 +89,21 @@ async def set_row_features(
             session, tenant_id=tenant_id, target=target, key=key, value=value, set_by=None,
             surface="cli",
         )  # fmt: skip
+
+
+async def record_saved_list(
+    sessions: async_sessionmaker[AsyncSession], row: ToolRow, tenant_id: uuid.UUID, agent_id: str
+) -> None:
+    """Record `row.saved` as an earlier session of the agent did, in place of any other list."""
+    if row.saved is None:
+        return
+    named: dict[str, Any] = dict.fromkeys(row.saved, True)
+    await record_enabled_daimon_tools(
+        sessions,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+        tools=[daimon_tools(**named)],
+    )
 
 
 CLOSED_HERE: Final = frozenset({"memory_view", "use_tool"})

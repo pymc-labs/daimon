@@ -7,8 +7,11 @@ required-field changes break every site that uses them.
 
 from __future__ import annotations
 
+import re
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -16,13 +19,15 @@ from daimon.core._models import Routine, Tenant
 from daimon.core.channel_backend import agent_native_provider
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import StoreError
+from daimon.core.features.deployment import env_features
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.provider_switch_rules import private_job_provider_allowed
+from daimon.core.private_job_words import PRIVATE_JOB_REFUSALS
+from daimon.core.provider_switch_rules import private_job_provider_allowed, private_job_refusal
 from daimon.core.stores.agent_backends import put_revision, revision_view
 from daimon.core.stores.domain import AgentBackendRevision, RoutineRow
 from daimon.core.stores.routines import (
     advance_stale,
-    agent_may_hold_private_job,
+    agent_private_job_refusal,
     claim_due_fireable,
     count_routines_for_principal,
     delete_for_principal,
@@ -32,7 +37,7 @@ from daimon.core.stores.routines import (
     list_routines_for_tenant,
     mark_due,
     pause_routine,
-    private_job_save_allowed,
+    private_job_save_refusal,
     record_result,
     release_claimed_slot,
     resume_routine,
@@ -40,6 +45,8 @@ from daimon.core.stores.routines import (
 )
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
+from daimon.testing.settings_mock import bare_settings
+from mux.profiles import backend_profile
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -166,7 +173,7 @@ async def test_private_job_save_reader_matches_the_inline_provider_check(
             agent_id=row.agent_id,
             agent_name=row.agent_name,
         )
-        return private_job_provider_allowed(native=provider is not None)
+        return private_job_provider_allowed(provider, None)
 
     # Current verdict, proposed backend, and proposed verdict. An explicit first-provider
     # or cleared id wins over the same name's OpenAI revision; a stale id falls back to name.
@@ -195,28 +202,89 @@ async def test_private_job_save_reader_matches_the_inline_provider_check(
         )
         for row in rows:
             assert await inline_answer(row) is before
-            assert await private_job_save_allowed(db_session, row) is before
+            assert (await private_job_save_refusal(db_session, row) is None) is before
             assert (
-                await agent_may_hold_private_job(
+                await agent_private_job_refusal(
                     db_session,
                     tenant_id=row.tenant_id,
                     agent_id=row.agent_id,
                     agent_name=row.agent_name,
                 )
-                is before
-            )
+                is None
+            ) is before
             async with revision_view(db_session, proposed):
                 assert await inline_answer(row) is after
-                assert await private_job_save_allowed(db_session, row) is after
+                assert (await private_job_save_refusal(db_session, row) is None) is after
                 assert (
-                    await agent_may_hold_private_job(
+                    await agent_private_job_refusal(
                         db_session,
                         tenant_id=row.tenant_id,
                         agent_id=row.agent_id,
                         agent_name=row.agent_name,
                     )
-                    is after
-                )
+                    is None
+                ) is after
+
+
+ELSEWHERE, UNCHECKED = "private_job_agent_elsewhere", "private_job_calls_unchecked"
+UNSUPPORTED = "private_job_provider_unsupported"
+_JOBS, _SIGNED = {"provider_private_jobs": "on"}, {"provider_dm_signing": "on"}
+
+
+@pytest.mark.parametrize(
+    ("backend", "features", "refused"),
+    [
+        ("anthropic", {}, None),
+        ("anthropic", {"host_call_gate": "off"}, None),
+        ("gemini", {}, ELSEWHERE),
+        ("gemini", _JOBS, None),
+        ("gemini", {**_JOBS, "host_call_gate": "off"}, UNCHECKED),
+        ("gemini", {"host_call_gate": "off"}, ELSEWHERE),
+        ("gemini", _SIGNED, ELSEWHERE),
+        ("gemini", {**_SIGNED, **_JOBS}, None),
+        ("openai", _SIGNED, ELSEWHERE),
+        ("openai", {**_SIGNED, **_JOBS}, UNSUPPORTED),
+        ("selfhosted", {**_SIGNED, **_JOBS}, UNSUPPORTED),
+    ],
+)
+async def test_a_private_job_is_saved_where_its_fire_would_run(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    backend: Any,
+    features: dict[str, str],
+    refused: str | None,
+) -> None:
+    """Saving it, the check before the agent is switched there, and the fire give one reason."""
+    for key, value in features.items():
+        monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", value)
+    env_features.cache_clear()  # a process reads its env once
+    request.addfinalizer(env_features.cache_clear)
+    tenant = await make_tenant(db_session, platform="discord")
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_selected")
+    row = Routine(
+        tenant_id=tenant.id, agent_id="agent_selected", agent_name="Selected",
+        destination_kind="dm", destination_id="123", created_by_user_id="123",
+    )  # fmt: skip
+    switched = AgentBackendRevision(
+        tenant_id=tenant.id, agent_id=agent_id, local=1, backend=backend, agent_name="Selected",
+        digest="0" * 64, previous_local=None, preview_digest="0" * 64, created_at=datetime.now(UTC),
+    )  # fmt: skip
+    async with revision_view(db_session, switched):
+        assert await private_job_save_refusal(db_session, row) == refused, "before the switch"
+    await put_revision(
+        db_session, tenant_id=tenant.id, local=1, backend=backend, agent_name="Selected",
+        agent_id=agent_id, digest="0" * 64, previous_local=None, preview_digest="0" * 64,
+    )  # fmt: skip
+    words = None if refused is None else re.escape(PRIVATE_JOB_REFUSALS[refused])
+    with nullcontext() if words is None else pytest.raises(StoreError, match=f"^{words}$"):
+        await new_routine(
+            db_session, tenant, created_by_user_id="123", destination_kind="dm",
+            destination_id="123", agent_id="agent_selected", agent_name="Selected", private=True,
+        )  # fmt: skip
+    settings = bare_settings().model_copy(update={"features": features})
+    profile = backend_profile(backend)
+    assert private_job_refusal(backend, settings, profile=profile) == refused, "at the fire"
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams"])

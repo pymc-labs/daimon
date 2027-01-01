@@ -355,8 +355,10 @@ def test_agent_spec_with_an_unknown_feature_still_fails() -> None:
         )
 
 
-def test_unknown_feature_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DAIMON_FEATURES__NOT_A_FEATURE", "on")
+@pytest.mark.parametrize("value", ["on", "off"])
+def test_unknown_feature_still_fails(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """An older release meets a newer key so: its rollback needs the key gone, not `off`."""
+    monkeypatch.setenv("DAIMON_FEATURES__NOT_A_FEATURE", value)
     with pytest.raises(ValidationError, match="unknown feature"):
         load_settings(_env_file=None)
 

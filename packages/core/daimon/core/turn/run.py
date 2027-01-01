@@ -76,6 +76,7 @@ from daimon.core.output_runtime import (
     ArtifactOutputRuntime,
     OutputRuntime,
 )
+from daimon.core.private_job_words import PRIVATE_CHAT_UNAVAILABLE
 from daimon.core.provider_switch_rules import wake_profile_supported
 from daimon.core.repo_memory import (
     MemoryState,
@@ -1947,6 +1948,9 @@ async def run_prepared_turn(
                 return with_session_loss(await original_reseed(), state, omitted_summary)
 
             reseed_user_message = reseed_with_loss
+    # A contained run has a thread of its own and one turn, so only this message can tell it
+    # which skills it loads and which it goes without.
+    if origin in _CHAT_RENDERED_ORIGINS or prepared.admission.contained is not None:
         user_message, reseed_user_message, taken_notices = await _with_agent_notices(
             deps,
             prepared,
@@ -3183,6 +3187,18 @@ async def run_prepared_turn_impl(
 
                             cleanup_started = True
                             await complete(finalize_stamped_binding(clear_before_commit()))
+                    if (
+                        stamped_binding is None
+                        and prepared.admission.contained is not None
+                        and prepared.admission.contained.kind == "private_job"
+                        and not (attempt_cancel.is_set() or cancel.is_set())
+                    ):
+                        # Its reads as its owner need this binding; nothing was sent yet.
+                        from daimon.core.direct_messages import DirectMessageAccessRevoked
+
+                        raise DirectMessageAccessRevoked(
+                            "private_job_chat_unavailable", message=PRIVATE_CHAT_UNAVAILABLE
+                        )
                     if stamped_binding is None or cleanup_started:
                         yield
                         return
@@ -3359,7 +3375,8 @@ async def run_prepared_turn_impl(
                         and admission.grant.is_dm
                     )
                     private = dm_private_run.get()
-                    if private and not dm_turn:
+                    held = admission.contained
+                    if private and not dm_turn and (held is None or held.kind != "private_job"):
                         # Only this path limits the session to a private job's tools.
                         raise AdmissionDenied(reason="backend_unsupported")
                     if dm_turn:

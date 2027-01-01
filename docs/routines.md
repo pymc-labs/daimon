@@ -63,11 +63,11 @@ owner's own.
 | Task | What happens |
 | --- | --- |
 | Make one | In a Discord chat you started, ask to "make it a private job", or set `private=true` on `schedule` with `every` or on `create_routine`. Only the owner can do this. |
-| Read | A private job can read the owner's mail, calendar, tasks, closed rooms, named document outlines, sheets and slide outlines. Shared jobs cannot use those personal reads. A shared job reporting to its owner's private chat can still read a room limited automatically if the owner can open it. A room an admin restricted needs a private job. |
+| Read | A private job can read the owner's mail, calendar, tasks, closed rooms, named document outlines, sheets and slide outlines. On Gemini it cannot read the owner's mail, calendar, tasks or documents. Shared jobs cannot use those personal reads. A shared job reporting to its owner's private chat can still read a room limited automatically if the owner can open it. A room an admin restricted needs a private job. |
 | Deliver | A private job reports only to its owner's private chat. `schedule(private=true)` defaults there when `deliver` is omitted. |
 | Switch | Use `schedules` with `action=change` and `set.private=true` or `false`, or ask to "make it a shared job" to restore shared delivery. |
 | Limits | A private job cannot message others, change data or search the web. Slack, Teams and CLI create shared jobs only. |
-| Problem | A private run explains a problem to its owner. Issues use `private_job_agent_elsewhere` or `private_job_reports_elsewhere` when its agent or delivery prevents a run, and `private_job_unconfirmed` when Daimon could not confirm the run (run it again); the panel shows a plain sentence. Choose an agent that can run it or restore delivery to its owner's private chat. |
+| Problem | A private run explains a problem to its owner. Issues use `private_job_agent_elsewhere`, `private_job_provider_unsupported`, `private_job_agent_pinned`, `private_job_calls_unchecked`, `private_job_reports_elsewhere`, `private_job_chat_closed` or `private_job_chat_unavailable` (temporary) when its agent, the deployment, its delivery or its owner's chat prevents a run, and `private_job_unconfirmed` when Daimon could not confirm the run (run it again); the panel shows a plain sentence. Choose an agent that can run it or restore delivery to its owner's private chat. |
 
 `schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
 token), a bad timezone or cron expression, and an agent outside the tenant.

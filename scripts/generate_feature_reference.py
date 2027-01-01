@@ -133,7 +133,7 @@ def _table(specs: list[FeatureSpec]) -> list[str]:
 
 
 def summary() -> str:
-    intro = "## All features\n\nWhere each feature can be set, and its default.\n\n"
+    intro = "## All features\n\nEach feature's levels and default.\n\n"
     every = list(FEATURES.values())
     web = [spec for spec in every if _is_web(spec)]
     lines = _table([spec for spec in every if not _is_web(spec)])

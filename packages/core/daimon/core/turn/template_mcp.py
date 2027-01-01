@@ -262,7 +262,6 @@ class TemplateMCPCredential:
 
     async def _mint(self, destination: str, *, agent_id: UUID) -> str:
         from daimon.core.connector_relay import daimon_destination
-        from daimon.core.features.snapshot import deployment_on
         from daimon.core.mcp_auth import (
             TEMPLATE_TURN_LABELS,
             TEMPLATE_TURN_PROVIDERS,
@@ -272,6 +271,7 @@ class TemplateMCPCredential:
         )
         from daimon.core.mcp_hold import held_catalogue, step_tools_for
         from daimon.core.mcp_oauth.discovery import list_mcp_tools
+        from daimon.core.provider_switch_rules import dm_fact_signed
         from daimon.core.stores.accounts import get_account_with_tenant
         from daimon.core.turn.prepare import hosted_dm_fire_receiver, session_kind
 
@@ -332,7 +332,7 @@ class TemplateMCPCredential:
             fire is not None
             and provider is not None
             and admission.hold is None
-            and deployment_on(request.deps.settings, "provider_dm_signing", "*")
+            and dm_fact_signed(request.deps.settings, "*")
             and relay is not None
             and relay.routine_id is not None
             and relay.channel is not None

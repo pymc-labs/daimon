@@ -13,7 +13,12 @@ from daimon.core.door_selection import PERSONAL_GOOGLE_READS, PERSONAL_GOOGLE_TO
 from daimon.core.mcp_identity import routine_revision
 from daimon.core.ops_catalog import reason_label
 from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_tools, tools_digest
-from daimon.core.private_job_words import SHARED_JOB_HINT, private_destination_refusal
+from daimon.core.private_job_words import (
+    SHARED_JOB_HINT,
+    SHARED_JOB_ROOMS_HINT,
+    private_destination_refusal,
+)
+from daimon.core.provider_switch_rules import shared_job_hint
 from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import get_routine, update_routine
@@ -22,7 +27,9 @@ from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.unattended_capabilities import capability_posture
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_tenant
+from daimon.testing.settings_mock import bare_settings
 from daimon.testing.shared_helpers import door_settings
+from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncSession
 
 OWNER = "42"
@@ -41,6 +48,29 @@ def test_shared_job_hint_promises_only_the_private_reads() -> None:
     assert "closed rooms" in SHARED_JOB_HINT
     assert "read what you can read" not in SHARED_JOB_HINT
     assert "Drive" not in SHARED_JOB_HINT
+
+
+@pytest.mark.parametrize(
+    ("provider", "features", "rooms", "told"),
+    [
+        (None, {"provider_private_jobs": "on"}, True, SHARED_JOB_HINT),
+        ("anthropic", {"provider_private_jobs": "on"}, False, SHARED_JOB_HINT),
+        ("gemini", {}, True, SHARED_JOB_HINT),
+        ("gemini", {"provider_private_jobs": "on"}, True, SHARED_JOB_ROOMS_HINT),
+        ("gemini", {"provider_private_jobs": "on"}, False, None),
+        ("gemini", {"provider_private_jobs": "on", "host_call_gate": "off"}, True, None),
+        ("openai", {"provider_private_jobs": "on"}, True, None),
+    ],
+)
+def test_a_shared_job_is_told_of_a_private_one_where_that_opens_the_read(
+    provider: Provider | None, features: dict[str, str], rooms: bool, told: str | None
+) -> None:
+    settings = bare_settings().model_copy(update={"features": features})
+    assert shared_job_hint(provider, settings, rooms=rooms) == told
+    assert SHARED_JOB_ROOMS_HINT == (
+        "This shared job can message other people, so it cannot read closed rooms. "
+        "Say 'make it a private job' to let it read those and report only to you."
+    )
 
 
 def test_private_run_refusals_have_plain_panel_words() -> None:

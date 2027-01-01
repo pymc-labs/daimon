@@ -61,9 +61,14 @@ from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.permissions import limited_among, limited_ids
 from daimon.core.platform_words import words_for
+from daimon.core.private_job_words import (
+    PRIVATE_CHAT_REFUSAL,
+    PRIVATE_CHAT_UNAVAILABLE,
+    PRIVATE_JOB_REFUSALS,
+)
 from daimon.core.provider_switch_rules import (
     dm_turn_profile_supported,
-    require_private_job_provider,
+    private_job_refusal,
 )
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
@@ -109,6 +114,7 @@ from daimon.core.turn.admission import (
     AdmissionGrant,
     DmSource,
     admit,
+    counterpart_pin,
     decide_who_may,
     reauthorize,
 )
@@ -124,9 +130,15 @@ from daimon.core.turn.errors import (
 )
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_binding_enabled
+from daimon.core.turn.prepare import (
+    PreparedTurn,
+    admitted_session_scope,
+    bind_session,
+    owner_dm_binding_enabled,
+)
 from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn.runtime_manifest import RuntimePlace, pinned_row
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import STOPPED_ENDS, TerminationReason
 from daimon.core.turn.unattended import dm_private_run, dm_routine_sandbox, is_provider_turn
@@ -1429,10 +1441,11 @@ async def run_dm_routine(
     bills. `requester_org` is the owner's standing at this fire, so an owner who lost the
     internal role starts no private turn. Nothing is posted here: the caller queues the
     final output. Built-ins stay off unless `sandbox` is an operator's agent-level opt-in
-    the session matches. A `private` job runs only on Managed Agents, and its session keeps
-    only `private_job.private_tools`. With `relay` and `open_dm` (a deployment with a signed
-    server), the owner's DM is opened, sending nothing, and bound into the turn's relay
-    credential (`_with_owner_dm`).
+    the session matches. A `private` job's session keeps only
+    `private_job.private_tools`; on another provider its run is contained
+    (`_contained_fire`). With `relay` and `open_dm` (a deployment with a signed server, or a
+    contained run), the owner's DM is opened, sending nothing, and bound into the turn's
+    relay credential (`_with_owner_dm`).
     """
     token = dm_routine_sandbox.set(sandbox)
     private_token = dm_private_run.set(private)
@@ -1687,9 +1700,28 @@ async def _run_dm_fire(
             # gated at the host (`run_prepared_turn`); a watch's read-only turn needs
             # Managed Agents or a self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
-            if dm_private_run.get():
-                require_private_job_provider(native=provider)
             revision = admission.backend_revision
+            private = dm_private_run.get()
+            if private and (
+                refused := private_job_refusal(
+                    revision.backend if revision is not None else None,
+                    deps.settings,
+                    profile=revision.profile if revision is not None else None,
+                    pinned=revision is not None
+                    and pinned_row(
+                        revision,
+                        RuntimePlace.admitted(
+                            admitted_session_scope(
+                                admission, tenant_id=tenant_id, session_id="preparation"
+                            ),
+                            tenant_id,
+                            admission,
+                        ),
+                        deps.openai_project,
+                    ),
+                )
+            ):
+                raise DirectMessageAccessRevoked(refused, message=PRIVATE_JOB_REFUSALS[refused])
             hosted = provider or (
                 watch_row is not None
                 and revision is not None
@@ -1699,7 +1731,8 @@ async def _run_dm_fire(
                 revision.profile, hosted=hosted
             ):
                 raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
-            if provider:
+            # A private job has no built-in, so its run asks for no sandbox.
+            if provider and not private:
                 from daimon.core.provider_routine import (
                     SHELL_NEEDS_SANDBOX,
                     TIMER_NEEDS_NO_SHELL,
@@ -1740,8 +1773,13 @@ async def _run_dm_fire(
                         MANAGED_AGENTS_ONLY,
                         message="DM routines require a gateable Managed Agents runtime.",
                     ) from error
-            if (
+            if private and provider:
+                admission = await _contained_fire(
+                    deps, admission, relay, open_dm, tenant_id=tenant_id, scope_id=scope_id
+                )
+            elif (
                 relay is not None
+                and relay.receiver
                 and open_dm is not None
                 and owner_dm_binding_enabled(admission, deps.settings)
             ):
@@ -1808,6 +1846,67 @@ async def _run_dm_fire(
         )
 
 
+async def _contained_fire(
+    deps: TurnDeps,
+    admission: Admission,
+    relay: DmRoutineRelay | None,
+    open_dm: Callable[[], Awaitable[str]] | None,
+    *,
+    tenant_id: uuid.UUID,
+    scope_id: str,
+) -> Admission:
+    """A private job's admission on another provider: bound to its owner's DM, and held to
+    the policy of this one fire. Without either nothing is made at the provider."""
+    from daimon.core.channel_skills import new_session_skills
+    from daimon.core.private_run import private_run_policy
+    from daimon.core.skill_loading import session_identity
+
+    if (
+        deps.settings is None
+        or relay is None
+        or relay.routine_id is None
+        or relay.execution is None
+        or open_dm is None
+    ):
+        raise DirectMessageAccessRevoked(
+            "authorization_missing", message="Private authority unavailable."
+        )
+    admission = await _with_owner_dm(
+        deps, admission, relay, open_dm, tenant_id=tenant_id, required=True
+    )
+    # All a session of the agent would have here. Nothing mounts, so the loader has them all.
+    held = new_session_skills(session_identity(admission, deps.mcp), admission)
+    policy, run = await private_run_policy(
+        deps.sessionmaker,
+        deps.settings,
+        deps.anthropic,
+        tenant_id=tenant_id,
+        account_id=admission.account_id,
+        agent=admission.agent,
+        skills=(*held.attached, *held.loadable),
+        toolset=admission.toolset,
+        routine_id=relay.routine_id,
+        execution_id=relay.execution,
+        platform="discord",
+        scope_id=scope_id,
+    )
+    admission = replace(admission, contained=policy, contained_identity=run)
+    if admission.backend_counterpart is None:
+        return admission
+    # The policy narrows what the pinned copy was read for.
+    pinned = await counterpart_pin(
+        deps,
+        admission,
+        tenant_id=tenant_id,
+        platform="discord",
+        external_user_id=relay.owner,
+        thread_id=scope_id,
+        now=datetime.now(UTC),
+        reuse_existing=False,
+    )
+    return replace(admission, backend_counterpart=pinned)
+
+
 async def _with_owner_dm(
     deps: TurnDeps,
     admission: Admission,
@@ -1815,12 +1914,14 @@ async def _with_owner_dm(
     open_dm: Callable[[], Awaitable[str]],
     *,
     tenant_id: uuid.UUID,
+    required: bool = False,
 ) -> Admission:
     """`admission` carrying a DM routine's relay binding with its owner's DM.
 
     The DM is opened only once the owner is admitted again now (`reauthorize` raises
     for an owner refused since), and opening sends nothing. An open that fails is
-    reported and the turn runs with today's binding: never another destination.
+    reported and the turn runs with today's binding: never another destination. With
+    `required` that run is refused instead, before anything is made for it.
     """
     admission = await reauthorize(deps, admission)
     try:
@@ -1849,6 +1950,15 @@ async def _with_owner_dm(
             ),
             logged=False,
         )
+        if required:
+            # Only this answer is the owner's own setting; any other is for Discord or Daimon.
+            if reason == "403":
+                raise DirectMessageAccessRevoked(
+                    "private_job_chat_closed", message=PRIVATE_CHAT_REFUSAL
+                ) from error
+            raise DirectMessageAccessRevoked(
+                "private_job_chat_unavailable", message=PRIVATE_CHAT_UNAVAILABLE
+            ) from error
         return admission
     return replace(admission, dm_routine_relay=replace(relay, channel=channel))
 

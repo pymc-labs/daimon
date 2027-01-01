@@ -524,7 +524,8 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
 
 
 def owner_dm_binding_enabled(admission: Admission, settings: Settings | None) -> bool:
-    """Whether this fire opens its owner's DM for a signed relay."""
+    """Whether this fire is bound to its owner's DM. Whether its credential also carries the
+    signed fact is another question (`dm_fact_signed`)."""
     from daimon.core.provider_switch_rules import provider_dm_binding_enabled
 
     revision = admission.backend_revision
@@ -532,6 +533,7 @@ def owner_dm_binding_enabled(admission: Admission, settings: Settings | None) ->
         revision.backend if revision is not None else None,
         settings,
         profile=revision.profile if revision is not None else None,
+        private_job=admission.contained is not None and admission.contained.kind == "private_job",
     )
 
 

@@ -66,11 +66,16 @@ def _uses(module: str, tree: ast.Module) -> tuple[dict[Defined, set[Defined]], d
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "tool"
+                and node.func.attr in {"tool", "from_function"}
                 and node.args
                 and isinstance(node.args[0], ast.Name)
             ):
                 tools[(module, node.args[0].id)] = node.args[0].id
+            elif isinstance(node, ast.For) and "Tool.from_function(" in ast.unparse(node):
+                # Registered in a loop: the functions that the loop goes over.
+                for name in ast.walk(node.iter):
+                    if isinstance(name, ast.Name) and name.id.islower():
+                        tools[(module, name.id)] = name.id
     return uses, tools
 
 
@@ -92,4 +97,6 @@ def test_the_gate_lists_every_tool_that_asks_whether_a_person_calls() -> None:
     asking = {tools[name] for name in asks & tools.keys()}
 
     assert len(tools) > 100, "the tools were found in the code"
+    saves_jobs = {"create_routine", "update_routine", "schedule", "schedules"}
+    assert saves_jobs <= set(tools.values()), "and those that are registered as a made `Tool`"
     assert asking == PERSON_CALL_TOOLS | CONDITIONAL_PERSON_CALL_TOOLS.keys(), sorted(by_file)
