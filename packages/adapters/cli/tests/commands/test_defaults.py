@@ -567,6 +567,44 @@ def test_defaults_verify_fails_on_an_agent_only_while_an_apply_would_archive_it(
     }
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_defaults_apply_keeps_a_report_reader_a_file_names(
+    tmp_path: Path, schema_sessionmaker: async_sessionmaker[AsyncSession], dry_run: bool
+) -> None:
+    root = _default_tree(tmp_path)
+    (root / "agents" / "alpha-reader.yaml").write_text(
+        "name: alpha-reader\nmodel: claude-sonnet-4-6\nsystem: Mine.\n"
+    )
+    state = FakeMAState()
+    state.agents["ag_reader"] = ma_agent(
+        id="ag_reader",
+        name="alpha-reader",
+        tenant_id=_CLI_LOCAL,
+        system="Answer only from the report.",
+        metadata={"daimon_reader_of": "src-hash-1", "daimon_isolated": "true"},
+    ).model_dump(mode="json")
+
+    async def run() -> list[dict[str, str]]:
+        async with schema_sessionmaker() as s, s.begin():
+            await make_tenant(s, platform="cli", workspace_id="local")
+        rt = _keyed_runtime(schema_sessionmaker, state)
+        return await _agent_outcomes(rt, root, dry_run=dry_run)
+
+    outcomes = asyncio.run(run())  # a failure would raise typer.Exit
+
+    assert [o for o in outcomes if o["name"] == "alpha-reader"] == [
+        {
+            "kind": "agent",
+            "name": "alpha-reader",
+            "action": "deferred",
+            "anthropic_id": None,
+            "error": "Kept alpha-reader: it is a report reader that Daimon keeps itself.",
+        }
+    ]
+    reader = state.agents["ag_reader"]
+    assert (reader["version"], reader["system"]) == (1, "Answer only from the report.")
+
+
 def test_defaults_apply_when_dry_run_then_each_tenant_reports_one_rename(
     tmp_path: Path, schema_sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
