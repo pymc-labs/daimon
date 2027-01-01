@@ -393,7 +393,7 @@ async def test_a_failed_facts_read_in_shadow_falls_back_to_the_registry(
     async def broken(*_a: object, **_k: object) -> object:
         raise RuntimeError("facts table is down")
 
-    monkeypatch.setattr("daimon.core.channel_audience.read_channel_facts", broken)
+    monkeypatch.setattr("daimon.core.channel_audience.read_place_facts", broken)
 
     shadow = await channel_has_outsiders(
         db_session, tenant_id=tenant.id, platform="discord", channel_id=ROOM, mode="shadow"

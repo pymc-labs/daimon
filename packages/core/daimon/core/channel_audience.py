@@ -33,7 +33,7 @@ from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import internal_role_ids, load_access_policy
-from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
+from daimon.core.stores.audience_facts import read_place_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
 from daimon.core.stores.platform_names import get_channel_row
@@ -75,6 +75,9 @@ class ChannelAudience:
     source: AudienceSource
     #: People with no internal role read it, and an admin's mark makes them team there.
     team_by_mark: bool = False
+    #: The place is in a room an admin marked, as `read_place_facts` says: also a private thread
+    #: of it, which is never `team_by_mark`. Only recorded facts say so.
+    marked: bool = False
     #: In mode `shadow` on Discord: what the stored facts say. Nothing enforces it.
     shadow: ChannelAudience | None = None
 
@@ -263,7 +266,7 @@ async def _facts_audience(
 ) -> ChannelAudience:
     """The stored facts of a room, a thread falling back to its parent channel."""
     room = thread_id if thread_id is not None and thread_id != channel_id else channel_id
-    facts = await read_channel_facts(
+    facts, marked = await read_place_facts(
         session,
         tenant_id=tenant_id,
         channel_id=room,
@@ -277,6 +280,7 @@ async def _facts_audience(
         narrow=facts.narrow,
         source="facts",
         team_by_mark=facts.team_by_mark,
+        marked=marked,
     )
 
 
