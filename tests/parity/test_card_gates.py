@@ -190,6 +190,10 @@ class World:
     steps: list[str] = field(default_factory=list[str])
     #: The text of each card Slack was given.
     said: list[str] = field(default_factory=list[str])
+    #: Everything Slack was sent, as it was sent.
+    sent: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    #: Who Slack says is an admin of the workspace.
+    admins: set[str] = field(default_factory=lambda: {ADMIN})
 
     @property
     def workspace(self) -> str:
@@ -336,6 +340,7 @@ class _platform:
             bad = self.world.bad
             self.world.tried.append(str(url).rpartition("/")[2])
             fields = sent.get("json") or {}
+            self.world.sent.append(fields)
             for card in (fields, *fields.get("attachments", ())):
                 self.world.said += [card[key] for key in ("text", "fallback") if card.get(key)]
                 sections = [
@@ -348,11 +353,13 @@ class _platform:
                 return CallbackResult(body=bad, content_type="application/gzip")
             return CallbackResult(payload=bad)
 
-        person = {"id": ADMIN, "team_id": TEAM, "is_admin": True, "deleted": False, "is_bot": False}
-        mock.get(
-            re.compile(r"https://slack\.com/api/users\.info.*"),
-            payload={"ok": True, "user": person}, repeat=True,
-        )  # fmt: skip
+        def person(url: Any, **sent: Any) -> CallbackResult:
+            asked = (sent.get("params") or url.query)["user"]
+            facts = {"team_id": TEAM, "deleted": False, "is_bot": False}
+            user = {"id": asked, "is_admin": asked in self.world.admins, **facts}
+            return CallbackResult(payload={"ok": True, "user": user})
+
+        mock.get(re.compile(r"https://slack\.com/api/users\.info.*"), callback=person, repeat=True)
         for method in (mock.post, mock.get):
             method(re.compile(r"https://slack\.com/api/.*"), callback=answer, repeat=True)
 
