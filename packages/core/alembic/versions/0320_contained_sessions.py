@@ -41,9 +41,12 @@ def upgrade() -> None:
         unique=True,
         postgresql_nulls_not_distinct=True,
     )
+    # A deleted account finds its rows by it.
+    op.create_index("ix_contained_sessions_account_id", "contained_sessions", ["account_id"])
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.drop_index("ix_contained_sessions_account_id", table_name="contained_sessions")
     op.drop_index("uq_contained_sessions_run", table_name="contained_sessions")
     op.drop_table("contained_sessions")

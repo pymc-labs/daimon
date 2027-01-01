@@ -26,14 +26,20 @@ def _run(step: str) -> Callable[[Connection], None]:
 @pytest.mark.fresh_schema
 async def test_contained_sessions_migration_up_and_down(db_session: AsyncSession) -> None:
     connection = await db_session.connection()
-    exists = text(
-        "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema() "
-        "AND tablename = 'contained_sessions')"
+    indexes = text(
+        "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
+        "AND tablename = 'contained_sessions' ORDER BY indexname"
     )
+    made = [
+        "contained_sessions_pkey",
+        "ix_contained_sessions_account_id",
+        "uq_contained_sessions_run",
+    ]
+    assert (await db_session.scalars(indexes)).all() == made
     await connection.run_sync(_run("downgrade"))
-    assert not await db_session.scalar(exists)
+    assert (await db_session.scalars(indexes)).all() == []
     await connection.run_sync(_run("upgrade"))
-    assert await db_session.scalar(exists)
+    assert (await db_session.scalars(indexes)).all() == made
     tenant, other = await make_tenant(db_session), await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     add = text(
@@ -63,5 +69,5 @@ async def test_contained_sessions_migration_up_and_down(db_session: AsyncSession
     await db_session.execute(delete(Account).where(Account.id == account.id))
     assert (await db_session.scalars(ids)).all() == []
     await connection.run_sync(_run("downgrade"))
-    assert not await db_session.scalar(exists)
+    assert (await db_session.scalars(indexes)).all() == []
     await connection.run_sync(_run("upgrade"))

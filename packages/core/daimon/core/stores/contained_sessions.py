@@ -41,7 +41,7 @@ async def register(
 ) -> bool:
     """Bind a session to its run once; False when it is already bound differently, the run
     has a session and none is announced as replaced, `replaces` is not its own, or its
-    account is gone.
+    account is gone. The run is held when it is True, a repeated call included.
 
     A successor follows the run's newest session: one made before it and never used, as when
     its worker stopped, stays in the chain and keeps nobody from replacing `replaces`."""
@@ -69,6 +69,8 @@ async def register(
         )
         .on_conflict_do_nothing()
     )
+    if replaces is None and not await hold(session, run):
+        return False
     row = await get(session, run, session_id=session_id)
     return row is not None and row.replaces == replaces
 
@@ -95,22 +97,22 @@ def _predecessors(before: dict[str, str | None], session_id: str) -> list[str]:
 
 
 async def hold(session: AsyncSession, run: RunIdentity) -> bool:
-    """Hold the run until the caller commits: its sessions, the first one first, after its
-    workspace and account. False when one of the three is gone. Whoever adds a session or
-    notes a request holds the run, so nothing the caller then does to its rows waits."""
+    """Hold the run until the caller commits: its workspace and account, its first session,
+    then all its sessions. False when one of the first three is gone. Whoever adds a session or
+    notes a request holds the run, so nothing the caller then does to its rows waits.
+
+    The first session is locked by itself: a statement locks only the rows committed before it
+    began, and one that waited here would miss the session it waited for."""
     if not await actor_exists(session, run.tenant_id, run.account_id):
         return False
-    held = await session.scalars(
-        select(ContainedSession.session_id)
-        .where(_of(run))
-        .order_by(
-            ContainedSession.replaces.is_not(None),
-            ContainedSession.created_at,
-            ContainedSession.session_id,
-        )
-        .with_for_update()
+    sessions = select(ContainedSession.session_id).where(_of(run)).with_for_update()
+    first = await session.scalars(sessions.where(ContainedSession.replaces.is_(None)))
+    if first.one_or_none() is None:
+        return False
+    await session.execute(
+        sessions.order_by(ContainedSession.created_at, ContainedSession.session_id)
     )
-    return len(held.all()) > 0
+    return True
 
 
 async def is_current(

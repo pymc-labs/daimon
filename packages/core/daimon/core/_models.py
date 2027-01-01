@@ -5928,6 +5928,7 @@ class ContainedSession(Base):
             unique=True,
             postgresql_nulls_not_distinct=True,
         ),
+        Index("ix_contained_sessions_account_id", "account_id"),
     )
 
     tenant_id: Mapped[uuid.UUID] = _tenant_fk()

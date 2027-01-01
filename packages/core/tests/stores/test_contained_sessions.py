@@ -212,22 +212,75 @@ async def test_a_session_registered_while_a_request_waited_counts(
     assert posted == {"a": None, "b": FIRST}
 
 
-async def test_a_run_is_held_with_all_its_sessions(
+async def _pid(session: AsyncSession) -> int:
+    return (await session.scalars(text("SELECT pg_backend_pid()"))).one()
+
+
+async def _locked(sessions: async_sessionmaker[AsyncSession]) -> list[str]:
+    """Those of `a` and `b` that another connection has locked."""
+    locked: list[str] = []
+    for name in ("a", "b"):
+        async with sessions() as db:
+            row = select(ContainedSession).where(ContainedSession.session_id == name)
+            try:
+                await db.execute(row.with_for_update(nowait=True))
+            except DBAPIError as error:
+                assert "could not obtain lock" in str(error)
+                locked.append(name)
+    return locked
+
+
+async def test_a_run_is_held_with_a_session_added_while_it_waited(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as db:
+        run = await _run(db)
+        assert await register(db, run, session_id="a")
+    async with sessions() as adding, sessions() as holder:
+        blocker, waiter = await _pid(adding), await _pid(holder)
+        assert await hold(adding, run) is True
+        assert await register(adding, run, session_id="b", replaces="a") is True
+        waiting = asyncio.create_task(hold(holder, run))
+        await wait_for_pg_blocker(
+            sessions, blocker=blocker, waiter=waiter, work=waiting, boundary="the run is held"
+        )
+        await adding.commit()
+        assert await waiting is True
+        assert await _locked(sessions) == ["a", "b"]
+    assert await _locked(sessions) == []
+
+
+async def test_a_first_session_registered_again_holds_the_run(
     db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sessions.begin() as db:
         run = await _two_sessions(db)
-    async with sessions.begin() as holder:
-        assert await hold(holder, run) is True
-        for name in ("a", "b"):
-            async with sessions() as db:
-                with pytest.raises(DBAPIError, match="could not obtain lock"):
-                    await db.scalar(
-                        select(ContainedSession.session_id)
-                        .where(ContainedSession.session_id == name)
-                        .with_for_update(nowait=True)
-                    )
+    async with sessions.begin() as db:
+        assert await register(db, run, session_id="a") is True
+        assert await _locked(sessions) == ["a", "b"]
+
+
+async def test_two_workers_register_the_same_first_session_at_once(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as db:
+        run = await _run(db)
+    async with sessions() as one, sessions() as other:
+        blocker, waiter = await _pid(one), await _pid(other)
+        assert await register(one, run, session_id="a") is True
+        waiting = asyncio.create_task(register(other, run, session_id="a"))
+        await wait_for_pg_blocker(
+            sessions, blocker=blocker, waiter=waiter, work=waiting, boundary="the same session"
+        )
+        await one.commit()
+        assert await waiting is True
+        assert await _locked(sessions) == ["a"]
+        await other.commit()
+    async with sessions() as db:
+        assert [row.session_id for row in await of_run(db, run)] == ["a"]
 
 
 class _Interrupted(AsyncSession):
@@ -290,10 +343,6 @@ async def test_an_account_of_another_workspace_gets_no_session(db_session: Async
     assert await register(db_session, mixed, session_id="a") is False
     assert await hold(db_session, mixed) is False
     assert await of_run(db_session, mixed) == []
-
-
-async def _pid(session: AsyncSession) -> int:
-    return (await session.scalars(text("SELECT pg_backend_pid()"))).one()
 
 
 @pytest.mark.parametrize("step", ["replace", "note"])
