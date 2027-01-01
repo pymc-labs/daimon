@@ -311,14 +311,7 @@ async def test_a_reposted_requester_card_binds_its_new_message(
     )
     delivery = SimpleNamespace(message_id="123.456", dismissed_at=None)
     client = SimpleNamespace(chat_postEphemeral=AsyncMock(return_value={"message_ts": "123.789"}))
-    monkeypatch.setattr(module, "derive_tenant_uuid", lambda **_kw: tenant_id)
-    monkeypatch.setattr(module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(module, "lookup_request", AsyncMock(return_value=request))
-    monkeypatch.setattr(
-        module,
-        "find_platform_principal",
-        AsyncMock(return_value=SimpleNamespace(account_id=account_id)),
-    )
     monkeypatch.setattr(module, "get_delivery", AsyncMock(return_value=delivery))
     monkeypatch.setattr(module, "lock_delivery_slot", AsyncMock())
     record = AsyncMock(return_value=True)

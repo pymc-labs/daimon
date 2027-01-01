@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -21,6 +23,7 @@ from daimon.core.stores.github_access_requests import (
     AccessRequest,
     cancel_request,
     lock_delivery_slot,
+    ready_and_continue,
 )
 from daimon.core.stores.github_app_installations import upsert
 from daimon.core.stores.github_request_actions import (
@@ -32,7 +35,7 @@ from daimon.testing.factories import make_tenant_github_repo
 from daimon.testing.hang_limit import hang_limit
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 from structlog.testing import capture_logs
 
@@ -220,25 +223,20 @@ async def _write_card(w: World, request: AccessRequest) -> None:
 
 
 @both
-async def test_the_card_ends_on_the_last_of_three_changes_that_come_while_it_is_written(
+async def test_the_card_ends_on_the_last_of_two_changes_that_come_while_it_is_written(
     world: World,
 ) -> None:
-    """GitHub confirms without the repo, so the request opens again. Sam declines. Maya cancels."""
+    """Sam declines. Maya cancels."""
     request = await saved_request(world, repo="acme/new")
     await second_admin(world)
     adas = await review(world, request)
-    changes = iter(["reopens", "declines", "cancels"])
+    changes = iter(["declines", "cancels"])
 
     async def happens(_card: str) -> None:
         change = next(changes, None)
         async with world.sessions.begin() as session:
             asked = {"tenant_id": world.tenant_id, "request_id": request.id}
-            if change == "reopens":
-                finished = await finish_confirmed_requests(
-                    session, tenant_id=world.tenant_id, approved_by_account_id=world.accounts[ADMIN]
-                )
-                assert finished == 0
-            elif change == "declines":
+            if change == "declines":
                 assert await decline_admin_request(session, **asked)
             elif change == "cancels":
                 assert await cancel_request(session, **asked, account_id=world.accounts[MAYA])
@@ -248,11 +246,50 @@ async def test_the_card_ends_on_the_last_of_three_changes_that_come_while_it_is_
     cancel = [cancel_button(world, request)]
     assert _cards(world) == [
         Screen([WAITING], cancel),
-        Screen(["No admin is available. Ask an admin to run /github."], cancel),
         Screen([DECLINED], cancel),
         Screen([CANCELLED]),
     ]
     assert await world.status(request) == "cancelled"
+
+
+@both
+@pytest.mark.parametrize("asker", ["admins told", "admins not told", "an admin"])
+async def test_a_request_that_opens_again_while_its_card_is_written_is_left_alone(
+    world: World, asker: str
+) -> None:
+    """GitHub confirms another repo than the one asked for. Who was told of the request, and
+    whether its asker is an admin, only the first card knew."""
+    told = "now()" if asker == "admins told" else "NULL"
+
+    async def reopens(*_: object, **__: object) -> None:
+        world.while_written = None
+        async with world.sessions.begin() as session:
+            finished = await finish_confirmed_requests(
+                session, tenant_id=world.tenant_id, approved_by_account_id=world.accounts[ADMIN]
+            )
+            assert finished == 0
+
+    if asker == "an admin":
+        request, connect = await _own_request(world, "connect", "acme/new")
+        if world.platform == "slack":
+            world.while_written = reopens
+        shown = await press(world, request, connect, own=True, while_answered=reopens)
+        link = world.sent[1:] if world.platform == "slack" else [shown]
+        assert len(link) == 1 and "/oauth/github/connect/" in str(link)
+        cards = _cards(world, ADMIN)[:1] if world.platform == "slack" else _edits(world)
+        cancel = [] if world.platform == "slack" else [cancel_button(world, request)]
+    else:
+        request = await saved_request(world, repo="acme/new")
+        async with world.sessions.begin() as session:
+            await session.execute(
+                text(f"UPDATE github_access_requests SET admin_notified_at = {told}")
+            )
+        adas = await review(world, request)
+        world.while_written = reopens
+        await press(world, request, adas.button("Connect and add"))
+        cards, cancel = _cards(world), [cancel_button(world, request)]
+    assert cards == [Screen([WAITING], cancel)]
+    assert await world.status(request) == "open"
 
 
 @both
@@ -316,7 +353,7 @@ async def test_more_writers_than_database_connections_all_finish(
 
 
 @discord_only
-@pytest.mark.parametrize("gone", ["card deleted", "channel lost", "no access"])
+@pytest.mark.parametrize("gone", ["card deleted", "channel lost", "no access", "no card id"])
 async def test_a_card_that_cannot_be_changed_is_tried_once_and_the_decision_stands(
     world: World, gone: str
 ) -> None:
@@ -326,13 +363,18 @@ async def test_a_card_that_cannot_be_changed_is_tried_once_and_the_decision_stan
         world.bad = discord.NotFound(MISSING, {"code": 10008, "message": "Unknown Message"})
     elif gone == "channel lost":
         world.lost = discord.NotFound(MISSING, {"code": 10003, "message": "Unknown Channel"})
-    else:
+    elif gone == "no access":
         world.lost = discord.Forbidden(DENIED, {"code": 50001, "message": "Missing Access"})
+    else:
+        async with world.sessions.begin() as session:
+            await session.execute(
+                text("UPDATE github_access_request_deliveries SET message_id = 'none'")
+            )
     world.tried.clear()
     with capture_logs() as logs:
         done = await press(world, request, adas.button("Decline"))
     assert done == Screen(["Declined."])
-    assert len(world.tried) == 1 and world.shown == []
+    assert len(world.tried) == (gone != "no card id") and world.shown == []
     assert [line["event"] for line in logs if line["log_level"] != "debug"] == [
         "discord.github_request.card_not_changed"
     ]
@@ -363,6 +405,103 @@ async def test_an_admins_own_card_says_how_the_request_stands(world: World, know
     request, approve = await _own_request(world, "approve", "acme/site")
     assert await press(world, request, approve, own=True) == Screen([READY])
     assert await world.status(request) == "ready"
+
+
+class _Meanwhile:
+    """Database sessions between whose steps `happens` comes, once: before the first transaction,
+    or with `after_read` right after that transaction has read the request."""
+
+    def __init__(
+        self, real: async_sessionmaker[AsyncSession], happens: str, *, after_read: bool = False
+    ) -> None:
+        self.real, self.happens, self.after_read = real, happens, after_read
+
+    def __call__(self) -> AsyncSession:
+        return self.real()
+
+    async def change(self) -> None:
+        statement, self.happens = self.happens, ""
+        if statement:
+            async with self.real.begin() as session:
+                await session.execute(text(statement))
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[AsyncSession]:
+        if not self.after_read:
+            await self.change()
+        async with self.real.begin() as session:
+            read = session.get
+
+            async def get(*args: Any, **options: Any) -> Any:
+                row = await read(*args, **options)
+                await self.change()
+                return row
+
+            session.get = get  # type: ignore[method-assign]
+            yield session
+
+
+def _edits(w: World) -> list[Screen]:
+    """What the pressed card of a Discord thread was changed into."""
+    calls = [
+        *w.pressed.edit_original_response.await_args_list,
+        *w.pressed.response.edit_message.await_args_list,
+    ]
+    cards = [call.kwargs["view"].to_components() for call in calls]
+    return [
+        Screen(
+            "\n".join(component_text(parts)).removeprefix("### ").splitlines(), buttons_of(parts)
+        )
+        for parts in cards
+    ]
+
+
+@discord_only
+@pytest.mark.parametrize(
+    ("decision", "meanwhile"),
+    [
+        ("cancel", "DELETE FROM github_access_requests"),
+        ("approve", "DELETE FROM github_access_requests"),
+        ("approve", "UPDATE github_access_requests SET ma_agent_id = 'agent_y'"),
+    ],
+    ids=["cancel, erased", "approve, erased", "approve, agent moved"],
+)
+@pytest.mark.parametrize("known", [True, False])
+async def test_an_own_press_without_an_outcome_gets_one_answer_and_the_card_stays(
+    world: World, decision: str, meanwhile: str, known: bool
+) -> None:
+    world.members_known = known
+    request, button = await _own_request(world, decision, "acme/site")
+    real = world.sessions
+    sessions: Any = _Meanwhile(real, meanwhile, after_read="agent_y" in meanwhile)
+    world.sessions = sessions
+    said = await press(world, request, button, own=True)
+    world.sessions = real
+    assert sessions.happens == "" and said == Screen(["This request is unavailable."])
+    answers = [world.pressed.response.send_message, world.pressed.followup.send]
+    assert sum(answer.await_count for answer in answers) == 1
+    assert _edits(world) == [], "the card keeps its words and buttons"
+
+
+@discord_only
+async def test_a_cancel_that_comes_after_the_sign_in_says_that_the_agent_goes_on(
+    world: World,
+) -> None:
+    request, cancel = await _own_request(world, "cancel", "acme/site")
+    async with world.sessions.begin() as session:
+        await session.execute(text("UPDATE github_access_requests SET waits_for = 'person'"))
+        assert await ready_and_continue(session, tenant_id=world.tenant_id, request_id=request.id)
+    assert await press(world, request, cancel, own=True) == Screen(
+        ["\u2713 Researcher is continuing."]
+    )
+
+
+@discord_only
+async def test_a_second_press_leaves_added_on_the_card(world: World) -> None:
+    request, approve = await _own_request(world, "approve", "acme/site")
+    for _ in range(2):
+        assert await press(world, request, approve, own=True) == Screen([READY])
+        assert _edits(world) == [Screen([READY])]
 
 
 @both

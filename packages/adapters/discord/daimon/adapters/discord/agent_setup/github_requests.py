@@ -90,14 +90,14 @@ async def update_requester_card(
     thread_id = real_thread_id(request.thread_id)
     if delivery is None or delivery.message_id is None or thread_id is None:
         return
-    message_id = int(delivery.message_id)
+    message_id = delivery.message_id
 
     async def write(update: RequesterUpdate) -> bool:
         try:
             thread = await client.fetch_channel(int(thread_id))
             if not isinstance(thread, discord.Thread):
                 return False
-            await thread.get_partial_message(message_id).edit(
+            await thread.get_partial_message(int(message_id)).edit(
                 **card_edit(_requester_view(request_id, update)),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -368,7 +368,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
 
     async def show_result(view: discord.ui.LayoutView) -> None:
         """After a decision: a private card says what was pressed, the requester's own card how
-        the request stands."""
+        the request stands. Without an outcome that card stays, and the presser gets a notice."""
         if not own_card:
             await edit_card(view)
             return
@@ -379,7 +379,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             deferred = True
             return True
 
-        await write_requester_card(runtime.sessionmaker, request_id, write)
+        written = await write_requester_card(runtime.sessionmaker, request_id, write)
+        if not written and action != "connect":  # The link answers a Connect.
+            await reply("This request is unavailable.")
 
     async def update_other_card() -> None:
         if not own_card:

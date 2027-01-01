@@ -611,10 +611,13 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         await respond(WAITING.text, url=url)
     else:
         server: str | None = None
+        asked = False
 
         async def workspace_name() -> str | None:
-            nonlocal server
-            server = await _workspace_name(client)
+            nonlocal server, asked
+            if not asked:
+                server = await _workspace_name(client)
+                asked = True
             return server
 
         # The link the presser waits for comes after this card, with the name it found.

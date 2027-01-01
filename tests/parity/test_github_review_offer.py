@@ -201,8 +201,10 @@ async def _press_discord(
     pressed.followup.send = AsyncMock(side_effect=while_sent)
     w.shown.clear()
     assert await discord_cards.handle_request_card(pressed, w.adapter)
-    pressed.response.send_message.assert_not_awaited()
+    if not own:
+        pressed.response.send_message.assert_not_awaited()
     [screen, *_] = [
+        *pressed.response.send_message.await_args_list,
         *pressed.followup.send.await_args_list,
         *pressed.edit_original_response.await_args_list,
         *pressed.response.edit_message.await_args_list,

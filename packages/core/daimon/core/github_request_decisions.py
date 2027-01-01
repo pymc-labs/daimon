@@ -16,7 +16,7 @@ import structlog
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
 from daimon.core.github_panel import connect_link, sync_connect_admin
-from daimon.core.github_request_cards import requester_card
+from daimon.core.github_request_cards import continuation_card_text
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     lookup_request,
@@ -70,8 +70,11 @@ class RequesterUpdate:
     text: str
     can_cancel: bool
     link_url: str | None = None
+    #: Nobody has decided yet, so there is nothing to say.
+    is_open: bool = False
 
 
+OPEN = RequesterUpdate("", can_cancel=True, is_open=True)
 WAITING = RequesterUpdate(WAITING_TEXT, can_cancel=True)
 DECLINED = RequesterUpdate(DECLINED_TEXT, can_cancel=True)
 
@@ -79,7 +82,10 @@ DECLINED = RequesterUpdate(DECLINED_TEXT, can_cancel=True)
 def requester_update(request: AccessRequest, *, now: datetime) -> RequesterUpdate:
     """What the requester's card says about the request as it is stored."""
     if request.status == "ready":
-        return RequesterUpdate(added_text(request.agent_name), can_cancel=False)
+        text = added_text(request.agent_name)
+        if request.approved_by_account_id is None:  # The asker signed in; nobody added a repo.
+            text = continuation_card_text(request, added_by_admin=False)
+        return RequesterUpdate(text, can_cancel=False)
     if request.status == "cancelled":
         return RequesterUpdate("Request cancelled.", can_cancel=False)
     if request.status == "declined":
@@ -88,35 +94,39 @@ def requester_update(request: AccessRequest, *, now: datetime) -> RequesterUpdat
         return RequesterUpdate(EXPIRED_TEXT, can_cancel=False)
     if request.status == "waiting_github":
         return WAITING
-    asked = requester_card(request, connected_names=(), asker_is_admin=False, ability="write")
-    return RequesterUpdate(asked.text, can_cancel=True)
+    return OPEN
 
 
 async def write_requester_card(
     sessionmaker: async_sessionmaker[AsyncSession],
     request_id: uuid.UUID,
     write: Callable[[RequesterUpdate], Awaitable[bool]],
-) -> None:
+) -> bool:
     """Let `write` put on the requester's card how the request stands, until that is what is saved.
 
     Every decision commits before its card is written. Each writer checks the request again after
     writing and corrects its own late update. Writers cannot keep one another running. Stop after
     ten writes and log any remaining mismatch. This helper releases its database connection before
-    calling `write`. A failed write is not retried."""
+    calling `write`. A failed write is not retried.
+
+    An open request has no outcome, and only its first card knows who was asked: its card is left
+    alone. Answers whether anything was written."""
     shown: RequesterUpdate | None = None
     for left in range(CARD_WRITES, -1, -1):
         async with sessionmaker() as session:
             request = await lookup_request(session, request_id=request_id)
         if request is None:
-            return
+            break
         update = requester_update(request, now=datetime.now(UTC))
-        if update == shown:
-            return
+        if update.is_open or update == shown:
+            break
         if not left:
             log.info("github_request.card_keeps_changing", status=request.status)
         elif not await write(update):
-            return
-        shown = update
+            break
+        else:
+            shown = update
+    return shown is not None
 
 
 async def decline(
