@@ -898,6 +898,8 @@ def compile_agent(
         # The API rejects it ("Unknown parameter 'thinking_level' at 'agent_config'",
         # measured 2026-11-15); generation_config is refused beside `agent`.
         refuse("agent_thinking_level")
+    # A run of a named agent may override its model here and nothing else: a token limit gives
+    # HTTP 400 there and is taken on the base agent (probe: named agent limits, 1 Jan).
     config: Object = {"type": "antigravity", "model": spec.model.id}
     result = {
         "agent": BASE_AGENT,
