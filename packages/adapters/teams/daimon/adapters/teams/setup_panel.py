@@ -924,7 +924,11 @@ class SetupPanel:
                     account_id=derive_guild_account_uuid(actor.tenant_id),
                     public_url=str(mcp_url) if mcp_url is not None else None,
                     sessionmaker=self._runtime.sessionmaker,
-                    creator_account_id=await get_or_create_account(self._runtime, actor),
+                    creator_account_id=(
+                        None
+                        if actor.foreign  # refused, so no account is made for them
+                        else await get_or_create_account(self._runtime, actor)
+                    ),
                 )
                 created_id = outcome.anthropic_id
                 if created_id is None:

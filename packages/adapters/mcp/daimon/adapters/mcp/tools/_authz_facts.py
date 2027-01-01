@@ -75,6 +75,8 @@ async def creator_subject(runtime: McpRuntime, auth: AuthIdentity) -> Subject:
     subject = mcp_subject(auth, is_admin=auth.is_admin)
     if auth.platform_user_id is None or auth.platform is None or subject.is_admin or subject.client:
         return subject
+    if auth.not_a_member:  # proved just now, whatever the stored member list still says
+        return replace(subject, client=True)
     try:
         async with runtime.session_factory() as session:
             asking = await resolve_asking_person(

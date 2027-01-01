@@ -46,7 +46,7 @@ from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -428,6 +428,11 @@ async def test_create_rejects_a_bad_name_then_creates_an_unrouted_agent(
     assert queued == [(TENANT, "scout")], "the new agent's face renders when it is created"
 
 
+async def _people(sessions: async_sessionmaker[AsyncSession]) -> int:
+    async with sessions() as session:
+        return await session.scalar(text("SELECT count(*) FROM platform_principals")) or 0
+
+
 @pytest.mark.parametrize(
     ("who", "answer"),
     [
@@ -477,9 +482,12 @@ async def test_the_create_form_itself_makes_an_agent_only_for_the_organisations_
             await mark_principal_foreign(session, principal_id=person.id, home_id="another")
     admins = (AAD_OBJECT_ID,) if who == "admin" else ()
     async with _running(service_session_factory, teams_api_fake, admins, state) as (service, _):
+        known = await _people(service_session_factory)
         with structlog.testing.capture_logs() as logs:
             answers = [json.dumps(await post_activity(service, submit)) for submit in submits]
 
+    if answer == CREATE_REFUSED:
+        assert await _people(service_session_factory) == known, "nothing is kept about them"
     assert [answer in told for told in answers] == [True, True], answers
     refusals = [log for log in logs if log["event"] == "teams.agent_setup.new_agent_refused"]
     assert [log["log_level"] for log in refusals] == (

@@ -569,6 +569,7 @@ class IdentityMiddleware(Middleware):
         is_admin = (role == Role.ADMIN) or (is_admin_claim and internal_claim)
         is_platform_admin = False
         verified_role_ids: tuple[str, ...] = ()
+        not_a_member = False
         # Platform callers never inherit authority from a baked internal claim.
         # Bind to a current principal before the live attestation, also for agent keys.
         async with self._sessionmaker() as session:
@@ -592,6 +593,7 @@ class IdentityMiddleware(Middleware):
                 )
                 is_admin, is_platform_admin = authority.daimon_admin, authority.platform_admin
                 verified_role_ids = authority.role_ids
+                not_a_member = authority.not_a_member
             role = Role.ADMIN if is_admin else Role.USER
         elif platform in {"discord", "slack", "teams"}:
             is_admin = False
@@ -694,6 +696,7 @@ class IdentityMiddleware(Middleware):
             foreign_home_id=foreign_home_id,
             is_platform_admin=is_platform_admin,
             verified_role_ids=verified_role_ids,
+            not_a_member=not_a_member,
             # Set by the verifier from the token's row; an agent key's only.
             bound_channel_id=(
                 raw_bound_channel
@@ -723,6 +726,7 @@ class IdentityMiddleware(Middleware):
                 is_admin=identity.is_admin,
                 is_platform_admin=identity.is_platform_admin,
                 verified_role_ids=identity.verified_role_ids,
+                not_a_member=identity.not_a_member,
                 platform_user_id=identity.platform_user_id,
                 external_id=identity.external_id,
                 anthropic_disabled=identity.anthropic_disabled,

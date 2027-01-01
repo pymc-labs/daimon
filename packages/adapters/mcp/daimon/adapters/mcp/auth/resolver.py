@@ -81,6 +81,8 @@ class AuthIdentity:
     is_platform_admin: bool = False
     # Live membership evidence, never copied from token claims or account role ids.
     verified_role_ids: tuple[str, ...] = ()
+    # Discord said the person is no member of the server now. Read only to make an agent.
+    not_a_member: bool = False
     # An empty tuple is the verifier's default and does not prove a role check ran.
     # against the token row; None for every unheld credential.
     hold: TurnHold | None = None

@@ -24,6 +24,7 @@ import pytest
 import structlog.testing
 from cryptography.fernet import Fernet
 from daimon.adapters.discord import agent_setup
+from daimon.adapters.discord.agent_setup.expiry import ExpiringView
 from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView
 from daimon.adapters.discord.agent_setup.github_new_repo import NewRepoCard
 from daimon.adapters.discord.agent_setup.mcp_access import (
@@ -768,6 +769,116 @@ async def test_a_form_sent_once_done_is_pressed_makes_nothing(
     assert _told(sent) == [MOVED_ON] and form.is_finished()
     assert here.made() == []
     assert _told(done) == [] and done.delete_original_response.await_count == 1
+
+
+@pytest.mark.parametrize("fails", ["the-read-of-who-pressed", "the-defer", "the-delete"])
+async def test_a_done_that_fails_leaves_the_panel_working(server: Build, fails: str) -> None:
+    """Its buttons and a form that was open work, and it still expires."""
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.store_role(TEAM_ROLE)
+    panel = await here.open(staff)
+    form = await _new_agent_form(here, panel, staff)
+    done = _button(panel, "Done")
+
+    lost = discord.DiscordServerError(MagicMock(status=503, reason="lost"), "lost")
+    if fails == "the-read-of-who-pressed":  # a click without roles reads the stored ones
+        with here.failing(MEMBERSHIP):
+            failed = await here.press(panel, done, _member(None))
+        [told] = _told(failed)
+        assert told.startswith(UNREAD)
+    else:
+        failed = here.click(staff)
+        failed.data["custom_id"] = done.custom_id
+        losing = failed.response.defer if fails == "the-defer" else failed.delete_original_response
+        losing.side_effect = lost
+        await panel._scheduled_task(done, failed)  # pyright: ignore[reportPrivateUsage]
+
+    sent = here.click(staff)
+    await form._scheduled_task(sent, [], {})
+    assert here.made() == ["scout"]
+    assert _told(sent) == [
+        "Created **scout**. The setup panel has moved on; run `/agent-setup` again to view it."
+    ]
+    opened = await here.press(panel, _button(panel, "➕ New agent"), staff)
+    assert _told(opened) == [] and opened.response.send_modal.await_count == 1
+    await panel.on_timeout()
+    shown: Any = panel._render_interaction  # pyright: ignore[reportPrivateUsage]
+    assert _text(_shown(shown)).splitlines()[0] == "## ⏳ Panel expired"
+
+
+async def test_done_works_the_second_time_once_the_first_failed(server: Build) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.store_role(TEAM_ROLE)
+    panel = await here.open(staff)
+
+    with here.failing(MEMBERSHIP):
+        await here.press(panel, _button(panel, "Done"), _member(None))
+    again = await here.press(panel, _button(panel, "Done"), staff)
+
+    assert _told(again) == [] and again.delete_original_response.await_count == 1
+    assert panel.is_finished()
+
+
+async def test_done_on_a_panel_that_has_moved_on_leaves_the_newer_one(server: Build) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.make_daimon_admin()
+    old = await here.open(staff)
+    await here.make_daimon_admin(revoke=True)
+    newer = _shown(await here.press(old, _button(old, "🔍 Details"), staff))
+
+    stale = await here.press(old, _button(old, "Done"), staff)
+
+    assert _told(stale) == [MOVED_ON] and stale.delete_original_response.await_count == 0
+    opened = await here.press(newer, _button(newer, "➕ New agent"), staff)
+    assert _told(opened) == [] and opened.response.send_modal.await_count == 1
+
+
+@pytest.mark.parametrize("meanwhile", ["another-screen", "the-expiry"])
+async def test_what_happens_while_a_done_fails_is_kept(server: Build, meanwhile: str) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    opened: Any = panel._render_interaction  # pyright: ignore[reportPrivateUsage]
+    opened.edit_original_response.reset_mock()
+    button, done = _button(panel, "Done"), here.click(staff)
+    done.data["custom_id"] = button.custom_id
+
+    async def lost() -> None:
+        if meanwhile == "another-screen":
+            ExpiringView().bind_render_interaction(here.click(staff), panel=panel.state)
+        else:  # as discord.py ends a view whose time is up
+            panel.stop()
+            await panel.on_timeout()
+            opened.edit_original_response.assert_not_awaited()
+        raise discord.DiscordServerError(MagicMock(status=503, reason="lost"), "lost")
+
+    done.delete_original_response.side_effect = lost
+    await panel._scheduled_task(button, done)  # pyright: ignore[reportPrivateUsage]
+
+    pressed = await here.press(panel, _button(panel, "🔍 Details"), staff)
+    if meanwhile == "another-screen":
+        assert _told(pressed) == [MOVED_ON]
+        opened.edit_original_response.assert_not_awaited()
+    else:
+        assert _text(_shown(opened)).splitlines()[0] == "## ⏳ Panel expired"
+
+
+async def test_a_press_without_an_id_is_done_only_on_no_screen(server: Build) -> None:
+    """A screen without Done has no Done press, whatever the press calls itself."""
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    github = _shown(await here.press(panel, _button(panel, "🐙 GitHub"), staff))
+    assert "Done" not in _labels(github)
+    before = github.state.render_seq
+    press = here.click(staff)
+    press.data["custom_id"] = ""
+
+    assert await github.interaction_check(press) is True
+    assert github.state.render_seq == before
 
 
 @pytest.mark.parametrize("roster", ["not-yet-drawn-again", "drawn-again-by-another-press"])

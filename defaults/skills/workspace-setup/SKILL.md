@@ -133,8 +133,9 @@ their snapshots. Selecting a target does not change who answers or routing.
 
 Use `list_agents` and `get_agent` to find and inspect agents. `create_agent`
 creates one; `fork_agent` makes an editable copy, including a copy of Daimon.
-`fork_agent` is for a saved, named copy someone asked to keep. Anyone may copy
-the agent answering their own turn and owns the copy; copying another agent is
+Only the team here can make an agent, a copy included. `fork_agent` is for a
+saved, named copy someone asked to keep. Anyone on the team may copy the agent
+answering their own turn and owns the copy; copying another agent is
 admin-only. A copy starts with no repo access or keys, and an agent with a rule
 (`set_agent_rule`) can't be copied. Use `update_agent` for Prompt & model or
 skill additions. Use `remove_skill` for removal, rather than replacing the list

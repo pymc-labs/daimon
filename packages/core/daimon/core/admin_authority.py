@@ -34,6 +34,8 @@ class AdminAuthority:
     platform_admin: bool = False
     daimon_admin: bool = False
     role_ids: tuple[str, ...] = ()
+    #: Discord said that the user is no member of the server; False also where nobody asked.
+    not_a_member: bool = False
 
 
 #: How long an answered platform lookup stands in for a fresh one. A platform
@@ -45,6 +47,7 @@ AUTHORITY_TTL_S = 30.0
 class _Attestation:
     platform_admin: bool = False
     role_ids: tuple[str, ...] = ()
+    not_a_member: bool = False
 
 
 type AuthorityKey = tuple[uuid.UUID, str, str]
@@ -148,8 +151,9 @@ async def attested_authority(
         # This is an authorization boundary: malformed responses, unavailable
         # credentials and platform outages must never become admin evidence.
         return None
-    if attestation is None:
-        return AdminAuthority()
+    if attestation is None or attestation.not_a_member:
+        # No grant left from before outlives the membership.
+        return AdminAuthority(not_a_member=attestation is not None)
     async with sessionmaker() as session:
         admin = await is_daimon_admin(
             session,
@@ -191,7 +195,8 @@ async def _attest(
     tenant: TenantRow,
     platform_user_id: str,
 ) -> _Attestation | None:
-    """The platform's answer for this user, None when it refuses; raises when it can't answer."""
+    """The platform's answer for this user, None when it refuses otherwise; raises when it
+    can't answer."""
     if tenant.platform == "discord" and settings.discord is not None:
         facts = await DiscordRestMembershipResolver(
             settings.discord.bot_token.get_secret_value()
@@ -199,7 +204,7 @@ async def _attest(
         if facts.is_member is None:
             raise LookupError("membership unavailable")
         if facts.is_member is not True:
-            return None
+            return _Attestation(not_a_member=True)
         return _Attestation(facts.is_admin, (*facts.role_ids, tenant.external_id))
     if tenant.platform == "slack":
         async with sessionmaker() as session:

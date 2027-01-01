@@ -279,7 +279,7 @@ async def copy_agent(
     `owner` is who owns the copy: the person who made it, or `"source"` to keep
     the source agent's owner (a channel's copy); None leaves it admin-only.
     `answering`: `source` is the agent answering the subject's own chat turn
-    (host-verified), which any person may copy; any other agent needs an admin.
+    (host-verified), which anyone on the team may copy; any other agent needs an admin.
     `hold` is the calling turn's hold, if any. `hide_setup` marks a copy whose
     inherited setup its non-admin owner may not read (`MA_METADATA_KEY_SETUP_HIDDEN`).
     The copy gets every tool rule its source has, so it runs no looser.

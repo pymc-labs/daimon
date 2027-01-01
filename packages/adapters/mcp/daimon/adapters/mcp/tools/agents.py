@@ -1384,8 +1384,8 @@ async def _fork_agent_impl(
                 "for the copy. Nothing was created."
             )
     # Forking another agent is an admin's call: a fork routes nowhere and has no
-    # channel pin of its own, so it is free to run anywhere the source can't. Anyone
-    # may copy the agent answering their own chat turn (it is theirs to own; TARGET-V2
+    # channel pin of its own, so it is free to run anywhere the source can't. Anyone on
+    # the team here may copy the agent answering their own chat turn (it is theirs to own; TARGET-V2
     # J10), so only a person's own turn credential gets that far.
     if not auth.admin_for(DelegatedAction.AGENT_LIFECYCLE) and (
         auth.chat_agent_id is None or not may_own(auth)
@@ -2496,10 +2496,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         as_helper: bool = False,
     ) -> AgentInfo:
         """Make a copy of Daimon or another agent that you can edit under a new name.
-        Anyone may copy you (the agent answering them), and owns that copy; copying
-        any other agent is admin-only. Only for a saved, named copy someone asked
-        to keep. The copy keeps its source's tool rules (copied once, at the fork:
-        later changes to the source's rules don't follow).
+        Anyone on the team here may copy you (the agent answering them), and owns
+        that copy; copying any other agent is admin-only. Only for a saved, named
+        copy someone asked to keep. The copy keeps its source's tool rules (copied
+        once, at the fork: later changes to the source's rules don't follow).
         Copies its prompt, model, skills and the MCP servers that need
         no stored token. The copy starts with no credentials: no repo binding or
         GitHub access, no API/service keys and no connector tokens; attach its own
@@ -2591,8 +2591,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
             Use when an admin or the agent's owner asks to switch it to Anthropic, OpenAI,
             Gemini or a self-hosted model. It stays the same agent on a new model: say
-            "Researcher now uses Gemini 4 Carbon", never a version, copy or variant. A member
-            can make a copy they own with fork_agent and switch that copy.
+            "Researcher now uses Gemini 4 Carbon", never a version, copy or variant. Anyone
+            on the team here can make a copy they own with fork_agent and switch that copy.
             If the named model isn't available, say that with the allowed list.
             A person may name a model naturally: "switch Researcher to carbon" or
             "switch Researcher to luna". For an Anthropic model change such as
