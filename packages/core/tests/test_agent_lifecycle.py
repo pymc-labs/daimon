@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -26,10 +28,13 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
+    build_metadata,
 )
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import find_agent_id_cached, new_resolver_cache
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
@@ -47,9 +52,13 @@ from daimon.core.stores.agent_owners import owner_of
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.room_spaces import record_steps, save_space_agents, save_unreadable_policy
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec as RecordSpec
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -832,3 +841,391 @@ async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(
         assert set((await load_access_policy(session, tenant_id=tenant.id)).agent_rules) == {
             "helper"
         }
+
+
+class _Provider:
+    """Anthropic's live agent list and archive, with every request it was sent."""
+
+    def __init__(self, *agents: BetaManagedAgentsAgent) -> None:
+        self.agents = agents
+        self.calls: list[tuple[str, str]] = []
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            return list_response(
+                [a.model_dump(mode="json") for a in self.agents if a.id not in self.archived]
+            )
+        return make_archive_agent_handler()(request)
+
+    @property
+    def archived(self) -> list[str]:
+        return [path.split("/")[3] for method, path in self.calls if method == "POST"]
+
+
+_LISTED = ("GET", "/v1/agents")
+
+
+async def _archive(
+    sessions: async_sessionmaker[AsyncSession],
+    provider: _Provider,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    agent: BetaManagedAgentsAgent,
+    keyless: bool = False,
+) -> None:
+    async with build_fake_anthropic(provider.respond) as client:
+        if keyless:
+            client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+        await archive_agent_and_cleanup(
+            client,
+            sessions,
+            tenant_id=tenant_id,
+            name=name,
+            agent=agent,
+            scope=owned_scope(tenant_id, None),
+        )
+
+
+async def _record(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, name: str
+) -> BetaManagedAgentsAgent:
+    """An agent Daimon stores itself, as a listing shows it."""
+    made = await SelfHostedAgents(sessions).create(
+        owned_scope(tenant_id, None),
+        RecordSpec(
+            name=name,
+            model=ModelRef(provider="selfhosted", id="z-ai/glm-5.2"),
+            metadata=build_metadata(tenant_id=tenant_id, name=name),
+        ),
+        key=name,
+    )
+    return ma_agent(id=made.ref.id, name=name, tenant_id=tenant_id)
+
+
+def _namesakes(tenant_id: uuid.UUID) -> tuple[BetaManagedAgentsAgent, BetaManagedAgentsAgent]:
+    old, new = (
+        ma_agent(
+            id=id_, name="support", tenant_id=tenant_id, created_at=datetime(year, 1, 1, tzinfo=UTC)
+        )
+        for id_, year in (("ag_old", 2025), ("ag_new", 2026))
+    )
+    return old, new
+
+
+@pytest.mark.parametrize(
+    ("agents", "said", "asked"),
+    [
+        (
+            {"Acme": "support", "Beta": "other"},
+            "This agent can't be archived yet. It answers for the Space 'Acme'. Change the "
+            "Space's agent first. Whoever runs Daimon can do that.",
+            2,
+        ),
+        (
+            {"Acme": "support", "Beta": "support"},
+            "This agent can't be archived yet. It answers for the Spaces 'Acme' and 'Beta'. "
+            "Change the agent of these Spaces first. Whoever runs Daimon can do that.",
+            2,
+        ),
+        (
+            {"Acme": "support", "Beta": "support", "Core": "support"},
+            "This agent can't be archived yet. It answers for the Spaces 'Acme', 'Beta' and "
+            "'Core'. Change the agent of these Spaces first. Whoever runs Daimon can do that.",
+            2,
+        ),
+        (
+            None,
+            "The access settings here could not be read, so nothing was archived. Ask an admin to "
+            "check them.",
+            0,
+        ),
+    ],
+    ids=["one", "two", "three", "unreadable settings"],
+)
+async def test_an_agent_that_answers_a_saved_space_is_not_archived(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    agents: dict[str, str | None] | None,
+    said: str,
+    asked: int,
+) -> None:
+    """Archived, the Space's people would get no answer. The spaces switch is off here:
+    a saved Space counts before it is turned on. Settings that can't be read may hold one."""
+    tenant = await make_tenant(db_session)
+    room = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
+    await set_fields(db_session, scope=room, tenant_id=tenant.id, agent_name="support")
+    if agents is None:
+        await save_unreadable_policy(db_session, tenant_id=tenant.id)
+    else:
+        await save_space_agents(db_session, tenant_id=tenant.id, agents=agents)
+    await db_session.commit()
+    support = ma_agent(id="ag_support", name="support", tenant_id=tenant.id)
+    provider = _Provider(support, ma_agent(id="ag_other", name="other", tenant_id=tenant.id))
+
+    with pytest.raises(UserFacingError) as refused:
+        await _archive(
+            db_session_factory, provider, tenant_id=tenant.id, name="support", agent=support
+        )
+
+    assert str(refused.value) == said
+    assert provider.calls == [_LISTED] * asked, "nothing was archived"
+    async with db_session_factory() as s:
+        kept = await get_scope(s, scope=room)
+    assert kept is not None and kept.agent_name == "support", "its channel keeps it"
+
+
+@pytest.mark.parametrize(
+    ("spaces", "looked_up"),
+    [
+        ({}, []),
+        ({"Acme": None}, []),
+        ({"Acme": "other"}, ["record read", "list"]),
+        ({"Acme": "other", "Beta": "other"}, ["record read", "list"]),
+        # The shared listing holds every name it found; a name it lacks is listed for again.
+        ({"Acme": "other", "Beta": "gone"}, ["record read", "list"] * 2),
+        ({"Acme": "gone", "Beta": "other"}, ["record read", "list", "record read"]),
+    ],
+    ids=[
+        "no Space",
+        "a Space without an agent",
+        "another agent",
+        "another agent twice",
+        "another agent, then a missing one",
+        "a missing agent, then another one",
+    ],
+)
+async def test_an_agent_that_answers_no_space_is_archived_right_after_the_lookups(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    spaces: dict[str, str | None],
+    looked_up: list[str],
+) -> None:
+    """With no Space naming an agent nothing is looked up. Otherwise the lookups follow the
+    last read of the settings, and only their own savepoint ends before the archive."""
+    tenant = await make_tenant(db_session)
+    room = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
+    await set_fields(db_session, scope=room, tenant_id=tenant.id, agent_name="support")
+    await save_space_agents(db_session, tenant_id=tenant.id, agents=spaces)
+    await db_session.commit()
+    support = ma_agent(id="ag_support", name="support", tenant_id=tenant.id)
+    steps: list[str] = []
+
+    class Stepping(_Provider):
+        def respond(self, request: httpx.Request) -> httpx.Response:
+            steps.append("list" if request.method == "GET" else "archive")
+            return super().respond(request)
+
+    provider = Stepping(support, ma_agent(id="ag_other", name="other", tenant_id=tenant.id))
+    with record_steps(db_session_factory, steps):
+        await _archive(
+            db_session_factory, provider, tenant_id=tenant.id, name="support", agent=support
+        )
+
+    until_archive = steps[: steps.index("archive") + 1]
+    assert until_archive == [
+        "name lock",
+        "policy read",
+        "list",
+        "record read",
+        *looked_up,
+        "archive",
+    ], "the listing and its records are the archive's own"
+    assert provider.calls == [
+        *[_LISTED] * (1 + looked_up.count("list")),
+        ("POST", "/v1/agents/ag_support/archive"),
+    ]
+    async with db_session_factory() as s:
+        assert await get_scope(s, scope=room) is None, "its channel falls back"
+
+
+async def test_nothing_waits_between_the_last_lookup_and_the_archive(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Every statement counts here, not only the named ones."""
+    tenant = await make_tenant(db_session)
+    await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "other"})
+    await db_session.commit()
+    support = ma_agent(id="ag_support", name="support", tenant_id=tenant.id)
+    steps: list[str] = []
+
+    class Stepping(_Provider):
+        def respond(self, request: httpx.Request) -> httpx.Response:
+            steps.append("list" if request.method == "GET" else "archive")
+            return super().respond(request)
+
+    provider = Stepping(support, ma_agent(id="ag_other", name="other", tenant_id=tenant.id))
+    with record_steps(db_session_factory, steps, other="another statement"):
+        await _archive(
+            db_session_factory, provider, tenant_id=tenant.id, name="support", agent=support
+        )
+
+    archive = steps.index("archive")
+    assert steps[archive - 1] == "list"
+    assert "policy read" not in steps[steps.index("list") : archive]
+
+
+@pytest.mark.parametrize("newer", ["gone", "just made"])
+async def test_an_archive_is_decided_on_the_lookup_and_not_on_the_first_listing(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], newer: str
+) -> None:
+    """A newer namesake that is gone by the lookup leaves the older one answering, so it
+    stays; one made by then answers instead, so the older one may go."""
+    tenant = await make_tenant(db_session)
+    await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "support"})
+    await db_session.commit()
+    old, new = _namesakes(tenant.id)
+
+    class Changing(_Provider):
+        def respond(self, request: httpx.Request) -> httpx.Response:
+            looking_up = len(self.calls) > 0
+            self.agents = (old, new) if looking_up == (newer == "just made") else (old,)
+            return super().respond(request)
+
+    provider = Changing()
+    archive = _archive(db_session_factory, provider, tenant_id=tenant.id, name="support", agent=old)
+    if newer == "gone":
+        with pytest.raises(UserFacingError, match="It answers for the Space 'Acme'"):
+            await archive
+        assert provider.archived == []
+    else:
+        await archive
+        assert provider.archived == ["ag_old"]
+
+
+async def test_a_daimon_records_archive_waits_for_its_store_after_the_lookup(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The accepted limit: the store takes its own lock, and reads its rows, after the check.
+    An archive or a save in that moment can slip past."""
+    tenant = await make_tenant(db_session)
+    await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "other"})
+    await db_session.commit()
+    doomed = await _record(db_session_factory, tenant.id, "doomed")
+    await _record(db_session_factory, tenant.id, "other")
+    steps: list[str] = []
+
+    with record_steps(db_session_factory, steps):
+        await _archive(
+            db_session_factory,
+            _Provider(),
+            tenant_id=tenant.id,
+            name="doomed",
+            agent=doomed,
+            keyless=True,
+        )
+
+    assert steps[: steps.index("record archived") + 1] == [
+        "name lock",
+        "policy read",
+        "record read",  # the archive's own listing
+        "record read",  # the lookup: `other` answers
+        "record read",  # is it this tenant's
+        "record store lock",
+        "record read",
+        "record archived",
+    ]
+
+
+async def test_an_archive_that_only_changes_which_agent_answers_is_not_refused(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The accepted limit: `Default` reaches Anthropic's agent of that spelling while both
+    `default` and `daimon` are stored here. Without `default` it reaches `daimon`."""
+    tenant = await make_tenant(db_session)
+    await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "Default"})
+    await db_session.commit()
+    default = await _record(db_session_factory, tenant.id, "default")
+    daimon = await _record(db_session_factory, tenant.id, "daimon")
+    provider = _Provider(ma_agent(id="ag_spelled", name="Default", tenant_id=tenant.id))
+
+    async def answer() -> str | None:
+        async with build_fake_anthropic(provider.respond) as client:
+            return await find_agent_id_cached(
+                client,
+                new_resolver_cache(),
+                tenant_id=tenant.id,
+                name="Default",
+                records=db_session_factory,
+            )
+
+    assert await answer() == "ag_spelled"
+    await _archive(db_session_factory, provider, tenant_id=tenant.id, name="default", agent=default)
+    assert await answer() == daimon.id, "the Space still gets an agent"
+
+
+_SPACE_CHECK = "refuse_archive_of_a_spaces_agent"
+_ARCHIVE_WITHOUT_THE_SPACE_CHECK = {
+    ("agent_convert.py", "convert_agent_to_daimon"): "owed before Spaces are turned on",
+    ("agent_convert.py", "convert_agent_to_anthropic"): "owed before Spaces are turned on",
+    ("agent_lifecycle.py", "_discard_created"): "owed before Spaces are turned on",
+    ("agent_rename.py", "_archive_retired"): "owed before Spaces are turned on",
+    ("defaults/preflight.py", "check_model_accepted"): "a throwaway agent",
+    ("defaults/reconcile_agents.py", "reconcile_agent"): "Daimon's own clean-up, not checked yet",
+    ("defaults/sweep.py", "sweep_removed_agents"): "Daimon's own clean-up, not checked yet",
+    ("evals/runner/turns.py", "_opened"): "an eval's own fork",
+    ("evals/runner/turns.py", "_own"): "an eval's own fork",
+    ("ma.py", "delete_entire_workspace_for_testing"): "empties a test workspace",
+    ("mux_compat.py", "archive_agent"): "the provider call itself",
+    ("neutral_resources.py", "_delete_native"): "another provider's catalog agent, which no "
+    "Space name reaches",
+    ("tenant_retirement.py", "deleters"): "the workspace is erased with its Spaces",
+    ("workspace_move_copy.py", "archive_agent"): "the provider call itself",
+    ("workspace_move_copy.py", "retire_dropped_copies"): "a copy whose source is gone",
+}
+
+
+def _agent_archive_lines(function: ast.AST) -> list[int]:
+    """Where `function` archives or deletes an agent, or hands on the call that does."""
+    return [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Name)
+        and node.id == "archive_agent"
+        or isinstance(node, ast.Attribute)
+        and (
+            node.attr == "archive_agent"
+            or node.attr in {"archive", "delete"}
+            and ast.unparse(node.value).split(".")[-1] in {"agents", "records"}
+        )
+    ]
+
+
+def _asks_right_before(function: ast.AST, archive: int) -> bool:
+    """Whether the check is the last explicit await written before line `archive`."""
+    waits = [
+        (node.lineno, ast.unparse(node.value))
+        for node in ast.walk(function)
+        if isinstance(node, ast.Await) and node.lineno < archive
+    ]
+    return bool(waits) and max(waits)[1].startswith(f"{_SPACE_CHECK}(")
+
+
+def test_every_agent_archive_asks_the_spaces_first_or_says_why_not() -> None:
+    """Reads the source order only, not whether a line is reached or what a callee waits
+    for; the tests above prove that each archive is guarded."""
+    root = Path(agent_lifecycle.__file__).parent
+    adapters = root.parents[2] / "adapters"
+    unchecked: set[tuple[str, str]] = set()
+    checked: set[tuple[str, str]] = set()
+    for path in (*root.rglob("*.py"), *adapters.glob("*/daimon/**/*.py")):
+        source = path.read_text()
+        if not any(each in source for each in ("archive_agent", ".archive", ".delete")):
+            continue
+        base = root if path.is_relative_to(root) else adapters
+        for node in ast.parse(source).body:
+            functions = node.body if isinstance(node, ast.ClassDef) else [node]
+            for function in functions:
+                if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or not (
+                    archives := _agent_archive_lines(function)
+                ):
+                    continue
+                key = (path.relative_to(base).as_posix(), function.name)
+                asks = all(_asks_right_before(function, line) for line in archives)
+                (checked if asks else unchecked).add(key)
+    assert checked == {
+        ("agent_lifecycle.py", "archive_agent_and_cleanup"),
+        ("channel_copies.py", "archive_channel_copy"),
+    }
+    assert unchecked == set(_ARCHIVE_WITHOUT_THE_SPACE_CHECK)

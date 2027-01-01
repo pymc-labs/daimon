@@ -73,6 +73,7 @@ from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
+from daimon.core.space_agents import AgentNamedBySpace
 from daimon.core.specs import (
     IGNORED_ALWAYS_ASK_NOTICE,
     AgentSpec,
@@ -1463,14 +1464,22 @@ async def agents_archive(
     )
     if agent is None:
         raise StoreError(f"no agent named {name!r} in your account or system defaults.")
-    await archive_agent_and_cleanup(
-        rt.anthropic,
-        rt.sessionmaker,
-        tenant_id=tenant_id,
-        name=name,
-        agent=agent,
-        scope=owned_scope(tenant_id, None),
-    )
+    try:
+        await archive_agent_and_cleanup(
+            rt.anthropic,
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            name=name,
+            agent=agent,
+            scope=owned_scope(tenant_id, None),
+        )
+    except AgentNamedBySpace as err:
+        raise StoreError(
+            f"{name} can't be archived yet. {err.answers_for}. Save the Spaces with "
+            f"`daimon spaces export-yaml -o FILE --tenant {tenant_id}`. Change the agent and add "
+            f"`why` and `approved_by`. Run `daimon spaces check FILE --tenant {tenant_id}`. "
+            "If it passes, run the command it prints."
+        ) from err
 
     console.print(f"[green]✓ archived agent {name!r}[/green]")
 

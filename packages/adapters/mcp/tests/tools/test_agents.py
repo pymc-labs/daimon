@@ -54,6 +54,11 @@ from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
+from daimon.testing.room_spaces import (
+    save_space_agents,
+    save_unreadable_policy,
+    unreadable_after,
+)
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -66,6 +71,7 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     json_body,
     list_response,
+    make_archive_agent_handler,
     make_fake_ma_handler,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1833,6 +1839,88 @@ async def test_archive_agent_impl_calls_ma_archive(
     await _archive_agent_impl(_runtime(client, session_factory=db_session_factory), auth, "doomed")
 
     assert archived == ["ag_d"], "should archive the correct MA agent"
+
+
+@pytest.mark.parametrize(
+    ("readable", "said"),
+    [
+        (
+            True,
+            "This agent can't be archived yet. It answers for the Space 'Acme'. Change "
+            "the Space's agent first. Whoever runs Daimon can do that.",
+        ),
+        (
+            False,
+            "The access settings here could not be read, so daimon can't tell which agents "
+            "this conversation may reach. Nothing was changed.",
+        ),
+    ],
+    ids=["a Space names it", "unreadable settings"],
+)
+async def test_archive_agent_impl_refuses_an_agent_a_space_may_use(
+    db_session_factory: async_sessionmaker[AsyncSession], readable: bool, said: str
+) -> None:
+    async with db_session_factory() as s, s.begin():
+        tenant_id = (await make_tenant(s)).id
+        if readable:
+            await save_space_agents(s, tenant_id=tenant_id, agents={"Acme": "doomed"})
+        else:
+            await save_unreadable_policy(s, tenant_id=tenant_id)
+    account_id = uuid.uuid4()
+    listed = ma_agent(
+        id="ag_d",
+        name="doomed",
+        tenant_id=tenant_id,
+        metadata={"daimon_account": str(account_id)},
+    ).model_dump(mode="json")
+    archived: list[str] = []
+
+    def on_archive(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
+        archived.append(m.group(1))
+        return make_archive_agent_handler()(_req)
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _req, _m: list_response([listed]))
+    router.add("POST", r"/v1/agents/([^/]+)/archive", on_archive)
+    runtime = _runtime(build_fake_anthropic(router.dispatch), session_factory=db_session_factory)
+
+    with pytest.raises(ToolError) as refused:
+        await _archive_agent_impl(runtime, auth_identity(account_id, tenant_id), "doomed")
+
+    assert str(refused.value) == said
+    assert archived == []
+
+
+@pytest.mark.parametrize("readable_reads", [1, 2, 3])
+async def test_archive_agent_impl_says_so_when_the_settings_stop_being_readable_on_the_way(
+    db_session_factory: async_sessionmaker[AsyncSession], readable_reads: int
+) -> None:
+    """The tool reads the settings to find the agent, for a private channel's own agent, for
+    the channels that pick it and for the Spaces. Whichever read fails, the words are the same."""
+    async with db_session_factory() as s, s.begin():
+        tenant_id = (await make_tenant(s)).id
+        await save_space_agents(s, tenant_id=tenant_id, agents={})
+    account_id = uuid.uuid4()
+    listed = ma_agent(
+        id="ag_d",
+        name="doomed",
+        tenant_id=tenant_id,
+        metadata={"daimon_account": str(account_id)},
+    ).model_dump(mode="json")
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _req, _m: list_response([listed]))
+    runtime = _runtime(build_fake_anthropic(router.dispatch), session_factory=db_session_factory)
+
+    with (
+        unreadable_after(db_session_factory, tenant_id=tenant_id, reads=readable_reads),
+        pytest.raises(ToolError) as refused,
+    ):
+        await _archive_agent_impl(runtime, auth_identity(account_id, tenant_id), "doomed")
+
+    assert str(refused.value) == (
+        "The access settings here could not be read, so daimon can't tell which agents "
+        "this conversation may reach. Nothing was changed."
+    ), "and no archive was sent: the router serves none"
 
 
 async def test_archive_agent_impl_succeeds_when_store_archive_fails(

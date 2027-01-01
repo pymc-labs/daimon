@@ -43,6 +43,7 @@ from daimon.adapters.cli.commands.agents import (
     agents_update,
 )
 from daimon.adapters.cli.runtime import FACE_WAIT_S, CliRuntime
+from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core import agent_fork, agent_identity, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import AgentDiscardFailedError
@@ -65,9 +66,15 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_routine, make_tenant
+from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
-from mux.testing.drivers.anthropic.ma import MARouter, build_stub_anthropic, list_response
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_stub_anthropic,
+    list_response,
+    make_archive_agent_handler,
+)
 from rich.console import Console
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1182,6 +1189,59 @@ async def test_agents_archive_calls_sdk_archive(
     assert archive_paths[0].endswith("/ag_doomed/archive"), (
         f"archive must use MA agent id in URL, got {archive_paths[0]!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("readable", "said"),
+    [
+        (
+            True,
+            "doomed can't be archived yet. It answers for the Space 'Acme'. Save "
+            "the Spaces with `daimon spaces export-yaml -o FILE --tenant {tenant}`. Change the "
+            "agent and add `why` and `approved_by`. Run `daimon spaces check FILE --tenant "
+            "{tenant}`. If it passes, run the command it prints.",
+        ),
+        (
+            False,
+            "The access settings here could not be read, so nothing was archived. Ask an admin to "
+            "check them.",
+        ),
+    ],
+    ids=["a Space names it", "unreadable settings"],
+)
+async def test_agents_archive_says_why_it_keeps_an_agent_a_space_may_use(
+    db_session_factory: async_sessionmaker[AsyncSession], readable: bool, said: str
+) -> None:
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="discord", workspace_id="guild-1")
+        if readable:
+            await save_space_agents(s, tenant_id=tenant.id, agents={"Acme": "doomed"})
+        else:
+            await save_unreadable_policy(s, tenant_id=tenant.id)
+    agent_data = _agent_json(agent_id="ag_doomed", name="doomed", tenant_id=tenant.id)
+    archived: list[str] = []
+
+    def on_archive(req: httpx.Request, _m: object) -> httpx.Response:
+        archived.append(req.url.path)
+        return make_archive_agent_handler()(req)
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([agent_data]))
+    router.add("POST", r"/v1/agents/ag_doomed/archive", on_archive)
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
+
+    with pytest.raises(DaimonError) as refused:
+        await agents_archive(
+            rt=rt,
+            console=console,
+            name="doomed",
+            yes=True,
+            selector=TenantSelector(tenant_id=str(tenant.id)),
+        )
+
+    assert str(refused.value) == said.format(tenant=tenant.id)
+    assert archived == []
 
 
 async def test_agents_archive_archives_an_agent_daimon_stores_itself(

@@ -14,6 +14,7 @@ ROOT = Path(__file__).parents[3]
 # An exception identifies an authorization or migration comparison whose semantics
 # are fixed elsewhere, rather than silently dropping it from the scan.
 NAME_READERS = (
+    "packages/core/daimon/core/space_agents.py",
     "packages/core/daimon/core/who_answers.py",
     "packages/core/daimon/core/turn/prepare.py",
     "packages/core/daimon/core/answering_map.py",
@@ -287,6 +288,12 @@ REFERENCE_ROWS = (
         "packages/core/daimon/core/answering_map.py",
         "agent_name=space.agent,",
         "The answer map carries the Space's configured name.",
+    ),
+    (
+        1,
+        "packages/core/daimon/core/space_agents.py",
+        "async def spaces_this_agent_answers",
+        "Archiving asks a turn's own lookup which agent a Space's name reaches.",
     ),
     (
         1,

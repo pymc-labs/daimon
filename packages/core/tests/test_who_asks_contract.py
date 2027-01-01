@@ -31,8 +31,14 @@ NAMES = frozenset(
         "is_agent_reachable",
         "is_agent_reachable_in_tenant",
         "is_agent_shared_for_key_changes",
-        # What archiving leaves in a Space, owed before the rollout.
+        # What archiving leaves in a Space: the archive is refused while the agent answers one.
         "_forget_archived_agent",
+        # Replacing a seeded agent and converting one can leave a Space's name reaching
+        # nothing, owed before the rollout.
+        "_archive_retired",
+        "_move_rows",
+        # A failed create archives an agent that a Space may name by then, owed too.
+        "_discard_created",
     }
 )
 Key = tuple[str, str, str, int]
