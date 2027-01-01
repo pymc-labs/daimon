@@ -92,6 +92,8 @@ An event has a type, session and turn identity, local sequence, timestamp, paylo
 
 Message deltas are previews. They do not complete a turn or establish billable usage. A corrected outcome is recorded as a reconciliation event for the same root turn.
 
+The self-hosted driver remembers which turn requests asked the harness for their events while they are open and got an answer that was no error. `SelfHostedEvents.sent_open_events` says so without a request. It is evidence that the request was made, not that the turn was accepted.
+
 The contract separates provider events from host actions. A driver reports a `RequiredAction`; the host decides whether to approve it and sends an action such as `UserToolConfirmation` or `UserToolResult`. The driver executes only the action the host supplies. Provider approval behavior belongs in the relevant driver contract; host policy stays in the host.
 
 ## Errors and usage

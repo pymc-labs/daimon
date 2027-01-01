@@ -20,7 +20,7 @@ import contextvars
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
@@ -97,10 +97,17 @@ class Reply:
         self._end: End | None = None
         self._closed = False
         self._ended = False
+        self._ending = asyncio.Lock()
         self._offers: dict[str, asyncio.Task[str | None]] = {}
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
         self._may_send: dict[str, MaySend] = {}
         self._received: set[str] = set()
+        # Offers the backend showed delivered, whatever failed here afterwards.
+        self._delivered: set[str] = set()
+        # Offers that an attempt was made for: the only ones the backend can have.
+        self._tried: set[str] = set()
+        # Offers whose keeper settled them without this reply's answer.
+        self._revoked: set[str] = set()
         self.reserve: Reserve | None = None
         self.on_taken: OnTaken | None = None
         # Its caller records each offer's outcome itself and reads it with `resolve`:
@@ -110,11 +117,46 @@ class Reply:
         self._confirmed: set[str] = set()
         self._refused: set[str] = set()
         self._resolving: dict[str, asyncio.Task[None]] = {}
+        # Whether the backend reports each delivered input as an event of this turn.
+        self.reports_inputs = False
+        self._turn_over: Callable[[], bool] = lambda: False
+        self._cut = False
 
-    def open(self, session: str, steer: Steer, end: End) -> None:
+    @property
+    def closed(self) -> bool:
+        """Whether it takes no new offer."""
+        return self._closed
+
+    @property
+    def settled(self) -> bool:
+        return self._settled
+
+    def shut(self) -> None:
+        """Take no new offer, although the turn may go on: an offer that is still reserving
+        or reading its files is then not posted."""
+        self._closed = True
+
+    def cut(self) -> list[asyncio.Task[Any]]:
+        """Ask the backend nothing from now on, for a process that is about to close its
+        clients. Returns the posts and questions still under way, which the caller cancels
+        and waits for."""
+        self._closed = self._cut = True
+        return [t for t in (*self._offers.values(), *self._resolving.values()) if not t.done()]
+
+    def open(
+        self,
+        session: str,
+        steer: Steer,
+        end: End,
+        *,
+        reports_inputs: bool = False,
+        turn_over: Callable[[], bool] = lambda: False,
+    ) -> None:
         """The backend can take steered messages from now on; only the session of the turn
-        that bound this reply opens it, never a helper's turn running inside it."""
+        that bound this reply opens it, never a helper's turn running inside it. `turn_over`:
+        the backend proved that this turn ended, so it takes no message it has not seen."""
         if self._steer is None and not self._closed and session == self.session:
+            self.reports_inputs, self._turn_over = reports_inputs, turn_over
             # Offers and settling come from other tasks' contexts; both calls run in the turn's.
             turn = contextvars.copy_context()
 
@@ -128,9 +170,16 @@ class Reply:
                 async def attempt() -> str:
                     if not self.may_attempt(key):
                         raise NotSent
-                    status = await steer(text, key, media)
+                    first = key not in self._tried
+                    self._tried.add(key)
+                    try:
+                        status = await steer(text, key, media)
+                    except NotSent:  # refused on its way, before it reached the backend
+                        if first:
+                            self._tried.discard(key)
+                        raise
                     if status in ("queued", "processed"):
-                        self.received(key)
+                        self.received(key, delivered=status == "processed")
                     return status
 
                 return await run_in_turn(attempt)
@@ -142,15 +191,39 @@ class Reply:
 
     def may_attempt(self, key: str) -> bool:
         """Asked right before each attempt that can deliver an offer, a transport's own retry
-        included. What the backend has already is only asked about, which delivers nothing."""
-        may_send = self._may_send.get(key)
-        return may_send is None or key in self._received or key in self._confirmed or may_send()
+        included. What the backend has already is only asked about, which delivers nothing.
 
-    def received(self, key: str) -> None:
+        Asking is posting again, and a turn that runs takes a message it has not seen. So
+        once a reply that keeps its record is closed, an offer with a `may_send` that is not
+        known to be received is posted again only when the turn is proved over."""
+        if self._cut:
+            return False
+        if key in self._received or key in self._confirmed:
+            return True
+        may_send = self._may_send.get(key)
+        if key in self._revoked or (may_send is not None and not may_send()):
+            return False
+        if not (self.keeps_record and self._closed):
+            return True
+        return key in self._tried and (may_send is None or self._turn_over())
+
+    @property
+    def needs_proof(self) -> bool:
+        """Whether its turn counts as over only once the backend proved it (`may_attempt`)."""
+        return self.keeps_record and bool(self._may_send)
+
+    def revoke(self, key: str) -> None:
+        """Whoever keeps this offer settled it without an answer: nothing may deliver it now,
+        nor may a question that is under way."""
+        self._revoked.add(key)
+
+    def received(self, key: str, *, delivered: bool = False) -> None:
         """The backend showed, by an answer or an event, that it has this offer. Told before
         anything else is awaited: a local write that fails next must not hide it."""
         if key in self._may_send:  # nobody else's offers are ever held back
             self._received.add(key)
+            if delivered:
+                self._delivered.add(key)
 
     def offer(
         self,
@@ -242,22 +315,32 @@ class Reply:
     async def _ask(self, key: str, state: str | None) -> str | None:
         def recorded() -> bool:
             # A delivery this reply's own events already showed needs no further ask.
-            return self.keeps_record and key in self._confirmed
+            return self.keeps_record and (key in self._confirmed or key in self._delivered)
 
+        asked_to_end = False
         for _ in range(_ASKS):
             if (
                 state not in ("queued", "unknown")
                 or self._steer is None
                 or (post := self._posts.get(key)) is None
                 or recorded()
+                or self._cut
             ):
                 break
-            if not self._ended and self._end is not None:
-                self._ended = True
-                try:
-                    await self._end()
-                except Exception:
-                    log.warning("steering.end_failed", exc_info=True)
+            if not (self._ended or asked_to_end) and self._end is not None:
+                # An end that failed proves nothing: where proof is needed, the next question
+                # asks for it again. It delivers nothing.
+                asked_to_end = True
+                async with self._ending:  # Whoever else asks waits for this end.
+                    if mine := not self._ended:
+                        self._ended = not self.needs_proof
+                        try:
+                            await self._end()
+                        except Exception:
+                            log.warning("steering.end_failed", exc_info=True)
+                        self._ended = self._ended or self._turn_over()
+                if not mine and self.may_attempt(key):
+                    await asyncio.sleep(_ASK_GAP_S)
             elif self.may_attempt(key):
                 await asyncio.sleep(_ASK_GAP_S)
             if recorded():
@@ -266,7 +349,8 @@ class Reply:
                 state = await _status(self._steer, key, *post)
             except NotSent:
                 break  # what an earlier attempt did stays as it was known
-        return state
+        # Shown, but not confirmed yet: what failed here after it must not hide it.
+        return "processed" if self.keeps_record and key in self._delivered else state
 
     async def confirm(self, key: str) -> None:
         """The backend took this offer: tell whoever records it (`on_taken`), once. The call
@@ -286,7 +370,7 @@ class Reply:
         nothing. After that it asks the backend about an offer settling left undecided,
         within settling's bound; callers share one ask, and a cancelled caller does not
         cancel it."""
-        if (known := self._known(key)) is not None:
+        if (known := self.known(key)) is not None:
             return known
         if not self._settled:
             return "undecided"
@@ -296,12 +380,22 @@ class Reply:
             self._resolving[key] = task
             task.add_done_callback(lambda _: self._resolving.pop(key, None))
         await asyncio.shield(task)
-        return self._known(key) or "undecided"
+        return self.known(key) or "undecided"
 
-    def _known(self, key: str) -> Status | None:
+    def was_received(self, key: str) -> bool:
+        """Whether the backend showed that it has this offer, taken or still waiting."""
+        return key in self._received
+
+    def was_posted(self, key: str) -> bool:
+        """Whether the backend may have been sent this offer, whatever came of it."""
+        return key in self._tried
+
+    def known(self, key: str) -> Status | None:
+        """What is already certain about an offer; None while it is not. Asks nobody."""
         if key not in self._offers:
             return "not_taken"
-        if key in self._confirmed:  # a delivery outranks a later refusal
+        # A delivery outranks a later refusal, and a failure to note it here.
+        if key in self._confirmed or (self.keeps_record and key in self._delivered):
             return "taken"
         if key in self._refused:
             return "not_taken"
@@ -312,7 +406,7 @@ class Reply:
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(SETTLE_S):
                 await asyncio.wait({offer})
-                if key not in self._posts:  # it ended before anything was posted
+                if key not in self._tried:  # it ended before anything was posted
                     self._refused.add(key)
                     return
                 failed = offer.cancelled() or offer.exception() is not None

@@ -215,6 +215,9 @@ class SelfHostedEvents:
         self._observed: dict[ResourceRef, dict[str, UsageObservation]] = {}
         self._metered: dict[ResourceRef, set[str]] = {}
         self._sends: dict[tuple[ResourceRef, str], tuple[str, SendReceipt]] = {}
+        #: The turn requests that asked for open events and that the harness answered other than
+        #: with an error: evidence of a request, also when its answer could not be read.
+        self._sent_open_events: set[tuple[ResourceRef, str]] = set()
         self._locks: dict[ResourceRef, asyncio.Lock] = {}
         self._intents: dict[tuple[ResourceRef, str], str] = {}
         self._approvals: dict[tuple[ResourceRef, str, str], tuple[str, SendReceipt]] = {}
@@ -233,6 +236,12 @@ class SelfHostedEvents:
             ),
             None,
         )
+
+    def sent_open_events(self, session: ResourceRef, key: str) -> bool:
+        """Whether a turn request under `key` asked the harness for its events while they are
+        open, and got an answer that was no error. It does not say that the turn was accepted.
+        Makes no request."""
+        return (session, key) in self._sent_open_events
 
     async def capabilities(self, session: ResourceRef) -> frozenset[str]:
         """What the session's harness lists, read once per session (a harness that predates
@@ -314,6 +323,11 @@ class SelfHostedEvents:
                 error = raw.data.get("error")
                 return isinstance(error, dict) and error.get("kind") == wire.SANDBOX_LOST
         return None
+
+    def end_is_assumed(self, session: ResourceRef, turn_id: str) -> bool:
+        """Whether only this driver says that the turn is over (`_lost_end`), not its harness,
+        which can still hold it. Makes no request."""
+        return turn_id in self._lost.get(session, ()) and self._ended_lost(session, turn_id) is None
 
     def _lost_end(self, ref: ResourceRef, turn_id: str, sequence: int) -> Event:
         """The end a lost turn never got from its harness. It shares the last event's sequence,
@@ -865,6 +879,8 @@ class SelfHostedEvents:
                 if error.native_code != "malformed_response":
                     raise
                 raw = None
+            if request.open_events:
+                self._sent_open_events.add((session, key))
             if (
                 not isinstance(raw, dict)
                 or raw.get("accepted") is not True

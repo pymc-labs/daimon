@@ -200,6 +200,9 @@ packages/core/daimon/core/turn/admission.py|_helper_reach|resolve_config|1|place
 packages/core/daimon/core/turn/admission.py|capture_agent_source|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/turn/gemini_deployment.py|GeminiPlan._configuration_authorization|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/turn/gemini_deployment.py|GeminiPlan._configuration_authorization|resolve|2|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/message_queue.py|Lease._round|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/turn/message_queue.py|Leaving._resolve|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/turn/message_queue.py|_Shared.read|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/turn/prepare.py|_shared_thread|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/turn/prepare.py|_shared_thread|resolve_config|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/turn/selfhosted_host.py|_pin_planned_agent|resolve|1|place||this reads the place for setup, an operator, or a system task

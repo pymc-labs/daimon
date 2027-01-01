@@ -34,12 +34,14 @@ from daimon.core.stores.message_endings import (
     fail_dead,
     live_failure,
     record_taken,
+    release_offer,
     reserve_offer,
     restore_stamp,
     scan,
     silence,
     stamp,
     standing,
+    still_offered,
     still_owed,
     still_waiting,
     take_over,
@@ -1844,3 +1846,48 @@ async def test_a_turn_that_lost_a_message_keeps_the_callers_pending_objects(
         assert lost == {A}
     async with sessions() as session:
         assert await session.get(MessageWorker, NEWCOMER) is not None
+
+
+@pytest.mark.parametrize(
+    ("start", "answer", "offered"),
+    [
+        (MARKED, "cleared", True),
+        (WAITING, "unmarked", False),
+        ({**MARKED, "offered_intent_id": OTHER}, "gone", False),
+        ({**MARKED, "owner_key": LIVE_WRITER}, "gone", True),
+        ({**WAITING, "owner_key": LIVE_WRITER}, "gone", False),
+        ({**MARKED, "handled": True, "ending": "taken"}, "gone", False),
+        (None, "gone", False),
+    ],
+    ids=["marked", "unmarked", "another offer", "theirs, marked", "theirs", "taken", "no row"],
+)
+async def test_an_offer_is_withdrawn_or_said_to_be_gone(
+    db: AsyncSession, start: Mapping[str, Any] | None, answer: str, offered: bool
+) -> None:
+    if start is not None:
+        await _put(db, A, start)
+    assert await still_offered(db, ROWS, A, intent_id=OFFER) is offered
+    assert await release_offer(db, ROWS, A, me=ME, intent_id=OFFER) == answer
+    if start is not None:
+        after = {**WAITING, "pass_seen_at": None} if answer == "cleared" else start
+        assert await _row(db, A) == after
+
+
+@pytest.mark.parametrize("name", ["release_offer", "still_offered"])
+async def test_reading_an_offer_waits_for_a_mark_that_is_committing(
+    sessions: async_sessionmaker[AsyncSession], name: str
+) -> None:
+    async with sessions.begin() as session:
+        await _put(session, A, WAITING, SHARED)
+
+    async def read(session: AsyncSession) -> object:
+        if name == "release_offer":
+            return await release_offer(session, SHARED_ROWS, A, me=ME, intent_id=OFFER)
+        return await still_offered(session, SHARED_ROWS, A, intent_id=OFFER)
+
+    result = await run_behind(
+        sessions,
+        hold=lambda session: reserve_offer(session, SHARED_ROWS, A, me=ME, intent_id=OFFER),
+        run=read,
+    )
+    assert result == ("cleared" if name == "release_offer" else True)

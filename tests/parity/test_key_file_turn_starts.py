@@ -1136,6 +1136,9 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ("core/daimon/core/turn/io.py", "MuxTurnIO.send", "send"): Row(
         1, frozenset(["forwarding"]), "Forwards a provider event or owns the provider boundary."
     ),
+    ("core/daimon/core/turn/message_queue.py", "MessageQueue.offer_for_answer", "offer"): Row(
+        1, frozenset(["same turn, already running"]), "Fences an offer to a running reply."
+    ),
     ("core/daimon/core/turn/openai_host.py", "<module>", "EnvFile"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
     ),

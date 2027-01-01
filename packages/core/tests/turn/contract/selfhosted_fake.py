@@ -10,6 +10,8 @@ both a poll with nothing new, and a withheld `turn_ended` is the stuck case.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -196,8 +198,11 @@ def _ref(kind: str) -> ResourceRef:
     )
 
 
-async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
-    wire = HarnessWire(script)
+@asynccontextmanager
+async def connected(
+    handle: Callable[[httpx.Request], httpx.Response],
+) -> AsyncIterator[SelfHostedDriver]:
+    """The real driver, as one process has it, over a harness that answers with `handle`."""
     agent = Agent(
         ref=_ref("agent"),
         revision=Revision(local=1),
@@ -210,8 +215,8 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
         created_at=datetime.now(UTC),
         spec=EnvironmentSpec(name="contract", execution="self_hosted"),
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as client:
-        backend = SelfHostedDriver(
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        yield SelfHostedDriver(
             DirectTransport(client, base_url="https://harness", token="offline"),
             account_scope_id="tenant",
             agents=cast(Agents, _Resources(agent)),
@@ -219,20 +224,30 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
             authorization=lambda scope, kind, id_: scope == SCOPE,
             model="gpt-6-luna",
         )
-        created = await backend.sessions.create(
-            SCOPE,
-            SessionSpec(
-                agent=agent.ref,
-                agent_revision=agent.revision,
-                environment=environment.ref,
-                config_revision=1,
-            ),
-            key="session",
-        )
-        wire.session_id = created.ref.id
-        io = SelfHostedTurnIO(backend, SCOPE, created.ref, persistence=Persistence())
+
+
+async def create_session(backend: SelfHostedDriver) -> ResourceRef:
+    created = await backend.sessions.create(
+        SCOPE,
+        SessionSpec(
+            agent=_ref("agent"),
+            agent_revision=Revision(local=1),
+            environment=_ref("environment"),
+            config_revision=1,
+        ),
+        key="session",
+    )
+    return created.ref
+
+
+async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
+    wire = HarnessWire(script)
+    async with connected(wire.handle) as backend:
+        session = await create_session(backend)
+        wire.session_id = session.id
+        io = SelfHostedTurnIO(backend, SCOPE, session, persistence=Persistence())
         state, lifecycle = await drive(
-            monkeypatch, io, wire.progress, deadline_s=script.deadline_s, session_id=created.ref.id
+            monkeypatch, io, wire.progress, deadline_s=script.deadline_s, session_id=session.id
         )
     return Result(
         state,
