@@ -24,7 +24,7 @@ from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.connections.declared import declared_policy
 from daimon.core.content_free_logs import marked
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.execution_grant import lane_grant
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (

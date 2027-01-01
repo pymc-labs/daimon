@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from daimon.core._models import (
-    LeadIntakeExecution,
+    ExecutionGrant,
     TaskContinuation,
 )
 from daimon.core.stores.domain import TaskContinuationRow
@@ -17,9 +17,9 @@ async def private_fire_routine_id(
     session: AsyncSession, *, tenant_id: uuid.UUID, fire_id: uuid.UUID
 ) -> uuid.UUID | None:
     return await session.scalar(
-        select(LeadIntakeExecution.routine_id).where(
-            LeadIntakeExecution.id == fire_id,
-            LeadIntakeExecution.tenant_id == tenant_id,
+        select(ExecutionGrant.routine_id).where(
+            ExecutionGrant.id == fire_id,
+            ExecutionGrant.tenant_id == tenant_id,
         )
     )
 

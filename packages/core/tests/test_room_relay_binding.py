@@ -9,8 +9,8 @@ import httpx
 import jwt
 import pytest
 from daimon.core.config import DatabaseSettings, McpIdentitySettings, McpSettings, Settings
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.headless_runner import StepTurn, run_turn
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RELAY_CLAIM, RelayBinding, parse_relay_claim
 from daimon.core.rule_views import RoutineOrigin
@@ -121,7 +121,7 @@ async def test_discord_room_run_mounts_a_locatable_relay_credential(
         if workflow
         else None
     )
-    fire = current_intake_execution.set(
+    fire = current_execution.set(
         WorkflowExecution(run, execution) if workflow else (run, execution)
     )
     try:
@@ -152,7 +152,7 @@ async def test_discord_room_run_mounts_a_locatable_relay_credential(
                 ),
             )
     finally:
-        current_intake_execution.reset(fire)
+        current_execution.reset(fire)
 
     [opened] = requests
     [slot] = [

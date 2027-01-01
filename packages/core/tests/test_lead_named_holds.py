@@ -23,6 +23,7 @@ from daimon.core._models import (
     LeadMailboxMessageRecord,
     LeadNamedHold,
 )
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     IntakeConfig,
@@ -36,7 +37,6 @@ from daimon.core.lead_intake import (
     NamedHoldReceipt,
 )
 from daimon.core.lead_intake_access import LeadReadTarget
-from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_notices import due_lead_notices
 from daimon.core.lead_intake_service import (
     IntakeAccess,

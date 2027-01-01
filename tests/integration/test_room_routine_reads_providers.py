@@ -14,7 +14,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
 from daimon.core.connections.agent_use import TRY_AGAIN
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, OPENAI_TEMPLATE_MCP_LABEL
 from daimon.core.provider_routine import routine_scope_thread, run_provider_routine
 from daimon.core.stores.domain import RoutineRow

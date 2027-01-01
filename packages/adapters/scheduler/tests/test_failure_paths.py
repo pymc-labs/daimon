@@ -347,10 +347,10 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
         SignedIdentityServer,
     )
     from daimon.core.discord_membership import open_discord_dm
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.stores.direct_messages import set_dm_enabled
-    from daimon.core.stores.lead_intake import routine_execution
+    from daimon.core.stores.execution_grants import routine_execution
     from pydantic import SecretStr
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="424244")
@@ -406,7 +406,7 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
     seen: list[dict[str, Any]] = []
 
     async def dm_turn(*args: Any, **kwargs: Any) -> DmRoutineReply:
-        live = current_intake_execution.get()
+        live = current_execution.get()
         opened = await kwargs["open_dm"]() if kwargs["open_dm"] is not None else None
         seen.append({**kwargs, "live": live, "opened": opened})
         return DmRoutineReply(text="ok", session_id="ses", producing_agent_id="old_agent")
@@ -435,11 +435,11 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
             if case == "no_execution":
                 await fire(row)
             elif case == "other_routine":
-                token = current_intake_execution.set((uuid.uuid4(), uuid.uuid4()))
+                token = current_execution.set((uuid.uuid4(), uuid.uuid4()))
                 try:
                     await fire(row)
                 finally:
-                    current_intake_execution.reset(token)
+                    current_execution.reset(token)
             else:
                 async with routine_execution(
                     db_session_factory, tenant.id, row.id, lifetime_s=60, started_private=False

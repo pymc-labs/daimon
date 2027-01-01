@@ -246,7 +246,7 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     (`REACH`), and a deployment that is not the agent's template keeps its own skills On.
     The platform's skills ride the template copy alone, and never join a kept conversation
     made before they reached it."""
-    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.execution_grant import WorkflowExecution, current_execution
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.provider_keys import DEFAULT_KEY_ENV
     from daimon.core.turn.runtime_defaults import capture_template_rows
@@ -353,13 +353,13 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     assert platform("agent") == alone, "without the platform's"
     assert agents("agent") == (on, on), "the agent's own skills too"
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
-    step = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
+    step = current_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
     try:
         assert split("agent") == on, "a workflow step: On"
         assert agents("agent") == (on, out), "its template copy still leaves Off out"
         assert platform("agent")[1] == ((_PLATFORM,), (), None), "the platform's Dynamic: On"
     finally:
-        current_intake_execution.reset(step)
+        current_execution.reset(step)
 
 
 def test_only_a_shell_that_reaches_daimon_gets_the_download_command(

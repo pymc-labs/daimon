@@ -6204,7 +6204,7 @@ class LeadMailboxState(Base):
     encrypted_state: Mapped[bytes]
 
 
-class LeadIntakeExecution(Base):
+class ExecutionGrant(Base):
     """A live fire's grant: a routine's, or a workflow run's."""
 
     __tablename__ = "lead_intake_executions"

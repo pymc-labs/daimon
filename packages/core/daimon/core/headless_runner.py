@@ -76,12 +76,12 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.context_prompt import TurnContext, context_prompt
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.features.model_input import DEFAULT_TOOLSET, turn_limit_minutes
 from daimon.core.features.session_identity import DEFAULT_IDENTITY
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
@@ -669,7 +669,7 @@ async def run_turn_impl(
     # The fire this run belongs to, bound beside its destination: the relay signs the
     # routine's claims only while that fire runs (`routine_execution`).
     # A step's lane grant names which running step the lane's relay credential serves.
-    fire = current_intake_execution.get()
+    fire = current_execution.get()
     relay_execution = (
         fire[1]
         if fire is not None

@@ -52,11 +52,7 @@ from daimon.core.contained_run import (
     contained_tool_policy,
     parse_contained_claim,
 )
-from daimon.core.lead_intake_execution import (
-    WorkflowExecution,
-    current_intake_execution,
-    routine_start_private,
-)
+from daimon.core.execution_grant import WorkflowExecution, current_execution, routine_start_private
 from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim, parse_hold_claim
 from daimon.core.mcp_identity import (
     RECEIVER_SESSION_CLAIM,
@@ -753,7 +749,7 @@ async def mint_chat_mcp_token(
     execution = (
         workflow_execution
         or routine_execution
-        or (current_intake_execution.get() if chat_session_id else None)
+        or (current_execution.get() if chat_session_id else None)
     )
     run = isinstance(execution, WorkflowExecution)
     if content_free and not run:

@@ -176,7 +176,7 @@ async def test_an_action_steps_credential_holds_no_admin_standing(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.execution_grant import WorkflowExecution
 
     tenant = await make_tenant(db_session, workspace_id="123456789012345678")
     principal = await make_platform_principal(

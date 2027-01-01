@@ -154,3 +154,8 @@ class StaleChannelValue(DaimonError):
         super().__init__("This changed since you opened it. Reload and try again.")
         self.setting = setting
         self.current = current
+
+
+class FailedForNow(Exception):
+    """A check that could not be made now (a store or a provider did not answer): another
+    try may pass. Raise it, or a subclass, rather than a refusal."""

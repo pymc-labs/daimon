@@ -31,6 +31,7 @@ from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.defaults.report import ApplyReport
 from daimon.core.direct_messages import DirectMessageAccessRevoked, DmRoutineReply, run_dm_routine
 from daimon.core.discord_membership import open_discord_dm
+from daimon.core.execution_grant import current_execution
 from daimon.core.features.model_input import is_isolated
 from daimon.core.features.snapshot import FeaturePlace, place_feature_or_none
 from daimon.core.fire.admit import (
@@ -48,7 +49,6 @@ from daimon.core.fire.store import Fence, FireGuardStore, FireResult, FireStatus
 from daimon.core.fire.subject import Subject
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import run_turn
-from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import (
     ResolverCache,
@@ -370,7 +370,7 @@ async def _dm_routine_relay(
     from daimon.core.door_selection import routine_read_receivers
     from daimon.core.stores.tenants import get_tenant
 
-    execution = current_intake_execution.get()
+    execution = current_execution.get()
     discord = deps.settings.discord
     held = execution is not None and execution[0] == subject.id
     if discord is None or execution is None or not held or subject.revision is None:

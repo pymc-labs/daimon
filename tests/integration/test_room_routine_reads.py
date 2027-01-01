@@ -33,10 +33,10 @@ from daimon.core.discord_card import component_text
 from daimon.core.discord_rest import rooms_from_snapshot
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.fire.run import fire_turn
 from daimon.core.fire.subject import routine_subject
 from daimon.core.headless_runner import StepTurn, run_turn
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mcp_auth import SessionCredential
@@ -799,7 +799,7 @@ async def test_workflow_step_does_not_get_the_data_server(world: World) -> None:
         workflow_step_id=uuid4(),
         on_session=AsyncMock(),
     )
-    fire = current_intake_execution.set(WorkflowExecution(step.workflow_run_id, uuid4()))
+    fire = current_execution.set(WorkflowExecution(step.workflow_run_id, uuid4()))
     try:
         await run_turn(
             anthropic=world.deps.anthropic,
@@ -819,7 +819,7 @@ async def test_workflow_step_does_not_get_the_data_server(world: World) -> None:
             step=step,
         )
     finally:
-        current_intake_execution.reset(fire)
+        current_execution.reset(fire)
     step.on_session.assert_awaited_once()
     assert len(world.creates) == 1 and world.shared_auth is None
     assert not world.wire.calls

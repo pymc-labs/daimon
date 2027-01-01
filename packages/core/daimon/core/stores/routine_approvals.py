@@ -28,7 +28,7 @@ from typing import Any, Final, cast
 from daimon.core._models import Routine, RoutineToolApproval
 from daimon.core.errors import StoreError
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.lead_intake import fire_revision
+from daimon.core.stores.execution_grants import fire_revision
 from sqlalchemy import ColumnElement, CursorResult, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 

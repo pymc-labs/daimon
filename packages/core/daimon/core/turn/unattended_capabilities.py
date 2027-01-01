@@ -54,8 +54,8 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
+from daimon.core.execution_grant import current_routine_fire
 from daimon.core.features.model_input import builtin_enabled, with_read_kept
-from daimon.core.lead_intake_execution import current_routine_fire
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms, reads_room_windows
 from daimon.core.session_ports_compat import update_session_record

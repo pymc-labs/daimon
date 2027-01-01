@@ -13,6 +13,7 @@ from uuid import UUID
 from cryptography.fernet import MultiFernet
 from daimon.core.authz import AgentRef, Place
 from daimon.core.discord_rest import classify_discord_member_404
+from daimon.core.errors import FailedForNow
 from daimon.core.lead_intake import IntakeConfig
 from daimon.core.lead_intake_access import (
     LeadReader,
@@ -21,7 +22,6 @@ from daimon.core.lead_intake_access import (
     authorize_lead_read,
     read_target,
 )
-from daimon.core.lead_intake_service import FailedForNow
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.lead_intake import IntakeStore

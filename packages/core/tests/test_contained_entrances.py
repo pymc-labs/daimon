@@ -66,10 +66,7 @@ from daimon.core.contained_run import (
     definition_now,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
-from daimon.core.lead_intake_execution import (
-    current_intake_execution,
-    current_routine_start_private,
-)
+from daimon.core.execution_grant import current_execution, current_routine_start_private
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import bind_execution_session, mint_agent_mcp_token
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, identity_signer
@@ -601,7 +598,7 @@ async def test_real_contained_credential_at_each_bearer_route(
         def provider_client() -> AsyncAnthropic:
             return no_agents() if kept is None else LiveProvider(kept).client
 
-        fire_context = current_intake_execution.set(routine_fire)
+        fire_context = current_execution.set(routine_fire)
         private_context = current_routine_start_private.set(True if routine_fire else None)
         try:
             token = await mint_agent_mcp_token(
@@ -638,7 +635,7 @@ async def test_real_contained_credential_at_each_bearer_route(
             )
         finally:
             current_routine_start_private.reset(private_context)
-            current_intake_execution.reset(fire_context)
+            current_execution.reset(fire_context)
     if origin_id is not None:
         with execution_origin(origin_id):
             token = await bind_execution_session(
@@ -1541,7 +1538,7 @@ async def test_local_private_isolation_follows_the_connections_switch_and_offers
             )
         )
         bound_fire = (routine.id, fire)
-        fire_context = current_intake_execution.set(bound_fire)
+        fire_context = current_execution.set(bound_fire)
         private_context = current_routine_start_private.set(True)
         try:
             token = await mint_agent_mcp_token(
@@ -1563,7 +1560,7 @@ async def test_local_private_isolation_follows_the_connections_switch_and_offers
             )
         finally:
             current_routine_start_private.reset(private_context)
-            current_intake_execution.reset(fire_context)
+            current_execution.reset(fire_context)
     access = await DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory).verify_token(
         token
     )

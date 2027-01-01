@@ -6,8 +6,8 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.core.errors import FailedForNow
 from daimon.core.lead_intake_discord import RestNativeLeadPermissions
-from daimon.core.lead_intake_service import FailedForNow
 
 GUILD, USER, SALES, THREAD = "10", "20", "30", "40"
 

@@ -19,13 +19,13 @@ import pytest
 from daimon.core import tool_safety
 from daimon.core.confirmation import confirmed_tools_for_turn
 from daimon.core.erasure import ERASABLE, subject_of
+from daimon.core.execution_grant import current_execution
 from daimon.core.fire.run import Dispatch, fire
 from daimon.core.fire.subject import routine_subject
-from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import approval_for, revision_now
 from daimon.core.scheduler import RoutineFireStore
 from daimon.core.stores import routine_approvals
-from daimon.core.stores.lead_intake import fire_revision, routine_execution
+from daimon.core.stores.execution_grants import fire_revision, routine_execution
 from daimon.core.stores.tenants import delete_tenant
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -208,7 +208,7 @@ async def test_an_approval_is_read_at_the_revision_the_fire_began_under(
         started_private=False,
         revision=None if fire == "unrecorded" else revision_of(began),
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         if fire == "edited":
             await _edit(db_session, routine.id)
@@ -272,7 +272,7 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
             started_private=False,
             revision=revision_of(began),
         ):
-            grant = current_intake_execution.get()
+            grant = current_execution.get()
             assert grant is not None
             ask = approval_for(
                 sessions, tenant_id=tenant.id, routine_id=routine.id, execution_id=grant[1]
@@ -331,7 +331,7 @@ async def test_a_fire_keeps_the_claimed_routine_s_revision_on_its_grant(
     kept: list[str | None] = []
 
     async def turn() -> None:
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         async with db_session_factory() as s:
             kept.append(await fire_revision(s, tenant.id, routine.id, grant[1]))
@@ -377,7 +377,7 @@ async def test_a_fire_waits_for_a_slow_revision_read_and_keeps_the_revision_it_c
 
     async def fire() -> str | None:
         async with RoutineFireStore(slow, routine).execution(60):
-            grant = current_intake_execution.get()
+            grant = current_execution.get()
             assert grant is not None
             assert len(opened) == 1, "a second session could wait for a connection of its own"
             async with db_session_factory() as s:
@@ -455,7 +455,7 @@ async def test_the_store_s_approval_runs_the_write_until_an_edit_a_withdrawal_or
             started_private=False,
             revision=revision_of(began),
         ):
-            grant = current_intake_execution.get()
+            grant = current_execution.get()
             assert grant is not None
             if change is not None:
                 await change(routine)

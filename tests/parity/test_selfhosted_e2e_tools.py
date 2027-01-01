@@ -17,7 +17,7 @@ from daimon.core.authz import Surface
 from daimon.core.provider_routine import run_provider_routine
 from daimon.core.stores import selfhosted_catalog, workflow_runs
 from daimon.core.stores.domain import Role, TurnOriginRow
-from daimon.core.stores.lead_intake import routine_execution, workflow_execution
+from daimon.core.stores.execution_grants import routine_execution, workflow_execution
 from daimon.core.stores.routines import create_routine
 from daimon.core.turn.admission import admit
 from daimon.core.turn_hold import RequesterOrg

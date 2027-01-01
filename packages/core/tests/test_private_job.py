@@ -16,7 +16,7 @@ from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_tools
 from daimon.core.private_job_words import SHARED_JOB_HINT, private_destination_refusal
 from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.lead_intake import record_tools_digest
+from daimon.core.stores.execution_grants import record_tools_digest
 from daimon.core.stores.routines import get_routine, update_routine
 from daimon.core.tool_safety import CARDED_TOOLS, ToolCall
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult

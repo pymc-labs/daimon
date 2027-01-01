@@ -88,9 +88,9 @@ from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import get_conversation, set_dm_enabled
 from daimon.core.stores.discord_admission_kv import DiscordAdmissionStore, mark_material_change
 from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.execution_grants import read_routine_execution, record_tools_digest
 from daimon.core.stores.external_ids import unlink
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.lead_intake import read_routine_execution, record_tools_digest
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.scoped_config_write import set_fields

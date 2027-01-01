@@ -62,7 +62,7 @@ from daimon.core.caller import (
     verify,
 )
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.execution_grant import lane_grant
 from daimon.core.mcp_identity import (
     RELAY_CLAIM,
     IdentityClaims,
@@ -75,7 +75,7 @@ from daimon.core.mcp_identity import (
     read_request_body,
     routine_destination_key,
 )
-from daimon.core.stores import lead_intake, watches
+from daimon.core.stores import execution_grants, watches
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import ContinuationReason, Role, TurnOriginRow, helper_thread_key
 from daimon.core.stores.routines import get_routine
@@ -181,7 +181,7 @@ def fixed_row_ids(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         return next(next_id)
 
     monkeypatch.setattr(uuid, "uuid4", new_id)
-    monkeypatch.setattr(lead_intake, "uuid4", new_id)
+    monkeypatch.setattr(execution_grants, "uuid4", new_id)
 
     def set_ids(session: Session, *_: object) -> None:
         for row in session.new:
@@ -687,7 +687,7 @@ async def test_execution_expiring_during_lookup_matches_before(
 
     for server in _SERVERS.values():
         case = f"routine:{journey}:{server.name}:{server.auth}:{server.requester_meta}:{server.wake_tools}:ended"
-        with patch.object(lead_intake, "datetime", CheckedClock):
+        with patch.object(execution_grants, "datetime", CheckedClock):
             ended = await _send(factory, built, server, clock=lambda: read, wire_case=case)
         assert ended == _recorded_sent(case), f"{journey}: the fire ended before it was read"
 

@@ -20,6 +20,8 @@ import httpx
 import structlog
 from daimon.core.content_free_logs import declare_safe
 from daimon.core.db_transient import database_failure_passes, sqlstate
+from daimon.core.errors import FailedForNow
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
     PROVIDER_NOTICE,
@@ -68,7 +70,6 @@ from daimon.core.lead_intake_access import (
     joinable,
     read_target,
 )
-from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
 from daimon.core.stores.lead_intake import (
     DecidedElsewhere,
@@ -397,11 +398,6 @@ def failure_code(exc: BaseException) -> str:
     if isinstance(status, int):  # discord.py and aiohttp
         return f"discord_http_{status}"
     return f"error_{type(exc).__name__}"[:80]
-
-
-class FailedForNow(Exception):
-    """A check that could not be made now (a store or a provider did not answer): another
-    try may pass. Raise it, or a subclass, rather than a refusal."""
 
 
 #: Known codes that pass with a moment's wait rather than refuse.

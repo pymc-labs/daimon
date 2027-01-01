@@ -16,6 +16,8 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.errors import FailedForNow
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     DISCORD_MESSAGE_LIMIT,
@@ -46,7 +48,6 @@ from daimon.core.lead_intake_access import (
     authorize_lead_read,
     read_target,
 )
-from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_notices import (
     LeadNotice,
     Outcome,
@@ -57,7 +58,6 @@ from daimon.core.lead_intake_service import (
     AuthorizeRead,
     DealWaiting,
     EffectRequest,
-    FailedForNow,
     IntakeAccess,
     IntakeService,
     SubmitRefused,
@@ -66,7 +66,8 @@ from daimon.core.lead_intake_service import (
 from daimon.core.lead_source import EmailAttachment, _part_counts_for_hold, _part_hold_facts
 from daimon.core.membership import Membership
 from daimon.core.stores.direct_messages import set_dm_enabled
-from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
+from daimon.core.stores.execution_grants import routine_execution
+from daimon.core.stores.lead_intake import IntakeStore, erase_actor
 from daimon.core.stores.lead_intake_notices import claim_delivery, settle_delivery
 from daimon.testing.factories import make_routine, make_tenant
 from sqlalchemy import text
@@ -896,14 +897,14 @@ async def test_live_revocation_stops_next_effect(
 async def test_execution_grant_is_live_tenant_bound_and_revoked(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.lead_intake_execution import current_intake_execution
-    from daimon.core.stores.lead_intake import execution_is_active, routine_execution
+    from daimon.core.execution_grant import current_execution
+    from daimon.core.stores.execution_grants import execution_is_active, routine_execution
     from daimon.testing.factories import make_routine
 
     async with lead_sessions() as session, session.begin():
         tenant = await make_tenant(session)
         routine = await make_routine(session, tenant=tenant, created_by_user_id="7")
-    from daimon.core._models import LeadIntakeExecution
+    from daimon.core._models import ExecutionGrant
     from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S
 
     lifetime_s = LONGEST_TURN_CEILING_S + 300
@@ -911,11 +912,11 @@ async def test_execution_grant_is_live_tenant_bound_and_revoked(
     async with routine_execution(
         lead_sessions, tenant.id, routine.id, lifetime_s=lifetime_s, started_private=False
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         async with lead_sessions() as session:
             assert await execution_is_active(session, tenant.id, routine.id, grant[1])
-            row = await session.get(LeadIntakeExecution, (tenant.id, grant[1]))
+            row = await session.get(ExecutionGrant, (tenant.id, grant[1]))
             assert row is not None, "the grant is stored"
             assert row.expires_at >= started + timedelta(seconds=lifetime_s), (
                 "the grant lasts as long as the fire may run, the longest time limit included"
@@ -923,7 +924,7 @@ async def test_execution_grant_is_live_tenant_bound_and_revoked(
             assert not await execution_is_active(session, uuid4(), routine.id, grant[1])
     async with lead_sessions() as session:
         assert not await execution_is_active(session, tenant.id, routine.id, grant[1])
-    assert current_intake_execution.get() is None
+    assert current_execution.get() is None
 
 
 async def test_partial_dossier_recovery_precedes_archive(
@@ -1722,9 +1723,9 @@ async def test_late_mail_and_failing_runs_are_told_once_per_episode(
     async with routine_execution(
         lead_sessions, store.tenant_id, owner.id, lifetime_s=600, started_private=False
     ):
-        from daimon.core.lead_intake_execution import current_intake_execution
+        from daimon.core.execution_grant import current_execution
 
-        live = current_intake_execution.get()
+        live = current_execution.get()
         assert live is not None
         live_scan = await store.start_scan(config, later, later, live[1])
         await store.finish_scan(live_scan, 0, "x")

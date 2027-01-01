@@ -74,7 +74,7 @@ It establishes no real-time bound.
 - [Dispatch and settlement](../../packages/core/daimon/core/scheduler.py)
 - [Turn guard](../../packages/core/daimon/core/fire/run.py)
 - [Failure recording](../../packages/core/daimon/core/fire/failure.py)
-- [Execution grants](../../packages/core/daimon/core/stores/lead_intake.py)
+- [Execution grants](../../packages/core/daimon/core/stores/execution_grants.py)
 - [Scheduler recovery tests](../../packages/adapters/scheduler/tests/test_recovery_matrix.py)
 - [Routine tool tests](../../packages/adapters/mcp/tests/tools/test_routine_run.py)
 

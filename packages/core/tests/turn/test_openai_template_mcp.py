@@ -1646,7 +1646,7 @@ async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
     )
     from daimon.core.config import McpIdentitySettings
     from daimon.core.door_registration import eligible_door_registrations
-    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.execution_grant import WorkflowExecution, current_execution
     from daimon.core.turn.admission import counterpart_pin
     from daimon.core.turn.errors import AdmissionDenied
     from daimon.testing.shared_helpers import door_settings
@@ -1695,7 +1695,7 @@ async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
         )
 
     plain = replace(request.admission, backend_counterpart=await pin(request.admission))
-    held = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
+    held = current_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
     try:
         step = _with_step(plain, step=SimpleNamespace(skills=skills))  # pyright: ignore[reportArgumentType]
         with pytest.raises(AdmissionDenied) as stale:
@@ -1710,7 +1710,7 @@ async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
         if prepared._finalize is not None:
             await prepared._finalize()
     finally:
-        current_intake_execution.reset(held)
+        current_execution.reset(held)
     (connection,) = pinned.agent.spec.mcp_servers
     assert "complete_step" in connection.tool_policy["allowed_tools"]  # pyright: ignore[reportOperatorIssue]
 

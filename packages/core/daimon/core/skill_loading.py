@@ -24,9 +24,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol
 import anthropic
 import jwt
 import structlog
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.features.registry import DYNAMIC, SKILL_FEATURES
 from daimon.core.features.session_identity import SessionIdentity
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
 from daimon.core.session_snapshot import skill_versions
@@ -174,7 +174,7 @@ def session_identity(
 def admission_reaches_loader(admission: SkillTurn, mcp: McpSettings | None) -> bool:
     """`loader_reaches` for a chat session of `admission`: a shared thread has no account. A
     workflow step's calls are its step's to decide (`capability_gate.step_refusal`)."""
-    return not isinstance(current_intake_execution.get(), WorkflowExecution) and loader_reaches(
+    return not isinstance(current_execution.get(), WorkflowExecution) and loader_reaches(
         admission.agent,
         mcp,
         account_id=None if admission.shared_owner is not None else admission.account_id,

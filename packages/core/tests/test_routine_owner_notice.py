@@ -6,8 +6,8 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
+from daimon.core.execution_grant import current_execution
 from daimon.core.fire.store import FireResult
-from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_delivery import record_failure, reported_problem
 from daimon.core.routine_owner_notice import (
     ROUTINE_PROBLEMS,
@@ -278,15 +278,15 @@ async def test_the_notice_runs_outside_the_fire_and_shutdown_ends_it() -> None:
     started = asyncio.Event()
 
     async def notify(row: RoutineRow, reason: str, channel_told: bool) -> None:
-        seen.append(current_intake_execution.get())
+        seen.append(current_execution.get())
         started.set()
         await asyncio.Event().wait()
 
-    token = current_intake_execution.set((uuid.uuid4(), uuid.uuid4()))
+    token = current_execution.set((uuid.uuid4(), uuid.uuid4()))
     try:
         tell_owner(notify, _row(), TerminationReason.UPSTREAM, channel_told=False)
     finally:
-        current_intake_execution.reset(token)
+        current_execution.reset(token)
     await asyncio.wait_for(started.wait(), timeout=5)
     await asyncio.wait_for(drain_owner_notices(timeout_s=0), timeout=5)
     assert seen == [None], "the notice runs without the fire's execution grant"

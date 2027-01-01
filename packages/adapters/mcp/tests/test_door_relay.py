@@ -2142,7 +2142,7 @@ async def test_room_routine_read_rechecks_after_a_slow_reply(
     signed_call, read_setup, wire, monkeypatch, change, released
 ):
     from daimon.core.routine_approval import revision_now
-    from daimon.core.stores.lead_intake import retire_routine_execution
+    from daimon.core.stores.execution_grants import retire_routine_execution
     from daimon.core.stores.routines import create_routine
     from daimon.testing.builders import new_routine_execution
 
@@ -3249,10 +3249,7 @@ async def private_run(
     from daimon.core.connector_relay import relay_url
     from daimon.core.contained_run import ContainedRun
     from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM
-    from daimon.core.lead_intake_execution import (
-        current_intake_execution,
-        current_routine_start_private,
-    )
+    from daimon.core.execution_grant import current_execution, current_routine_start_private
     from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, mint_agent_mcp_token
     from daimon.core.mcp_hold import HOLD_CLAIM
     from daimon.core.mcp_identity import DmRoutineRelay
@@ -3436,7 +3433,7 @@ async def private_run(
             configured.kept_to_spaces,
             declaration.answers_per_person,
         )
-        fire = current_intake_execution.set((routine.id, execution))
+        fire = current_execution.set((routine.id, execution))
         private = current_routine_start_private.set(True)
         try:
             contained, ordinary = [
@@ -3476,7 +3473,7 @@ async def private_run(
                 for frozen in (grant, None)
             ]
         finally:
-            current_intake_execution.reset(fire)
+            current_execution.reset(fire)
             current_routine_start_private.reset(private)
     with execution_origin(setup.origin.id):
         contained, ordinary = [

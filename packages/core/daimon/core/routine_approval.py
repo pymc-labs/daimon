@@ -4,7 +4,7 @@ In a run nobody watches, a write that waits for a person's press is refused
 (`tool_safety._decide_tool_call`). A routine may carry an admin's approval for such a write
 instead, bound to the routine's revision (`mcp_identity.routine_revision`): a new prompt,
 agent, owner or destination asks again. A fire uses an approval only for the revision it
-started under (kept on its grant, `stores.lead_intake.fire_revision`), and only while that
+started under (kept on its grant, `stores.execution_grants.fire_revision`), and only while that
 is still the routine's revision.
 
 The approvals themselves are read by `stores.routine_approvals.fire_approval`, which counts an
@@ -25,7 +25,7 @@ from daimon.core.mcp_identity import routine_revision
 from daimon.core.private_job import tools_digest
 from daimon.core.stores import routine_approvals
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.lead_intake import read_routine_execution
+from daimon.core.stores.execution_grants import read_routine_execution
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ROUTINE_APPROVABLE_TOOLS, ToolCall

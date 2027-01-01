@@ -18,7 +18,7 @@ import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic, BadRequestError
 from daimon.core import mcp_vault
-from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.execution_grant import current_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import chat_token_label
 from daimon.core.mcp_identity import (
@@ -420,14 +420,14 @@ async def test_a_dm_routines_binding_is_kept_whole_on_refresh_whatever_fire_runs
         "daimon_relay_dm_channel": "77",
     }, "every field is recorded where a refresh finds it"
     # Another fire is running in this task when the refresh comes: it is not this turn's.
-    other = current_intake_execution.set((uuid.uuid4(), uuid.uuid4()))
+    other = current_execution.set((uuid.uuid4(), uuid.uuid4()))
     try:
         await _refresh(
             db_session_factory, vault, account_id, agent_id, relay_urls=(RELAY, OTHER),
             now=NOW + dt.timedelta(minutes=20),
         )  # fmt: skip
     finally:
-        current_intake_execution.reset(other)
+        current_execution.reset(other)
     for url in (RELAY, OTHER):
         signed = _signed(vault.by_url(url))
         assert parse_relay_claim(signed[RELAY_CLAIM]) == binding, "rebuilt field for field"

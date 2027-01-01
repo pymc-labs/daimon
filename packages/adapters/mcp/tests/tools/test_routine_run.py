@@ -15,12 +15,16 @@ import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import routine_run as tool
 from daimon.core import scheduler
+from daimon.core.execution_grant import current_execution
 from daimon.core.fire import failure
-from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.routine_service import RoutineRefused
-from daimon.core.stores import lead_intake
-from daimon.core.stores.lead_intake import execution_is_active, fire_revision, routine_execution
+from daimon.core.stores import execution_grants
+from daimon.core.stores.execution_grants import (
+    execution_is_active,
+    fire_revision,
+    routine_execution,
+)
 from daimon.core.stores.ops_events import list_issue_groups
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn.outcomes import current_outcome, drain_outcomes
@@ -83,7 +87,7 @@ async def test_report_problem_in_a_live_fire_then_recorded_against_the_signed_ro
     async with routine_execution(
         committing_sessionmaker, tenant.id, routine.id, lifetime_s=60, started_private=False
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None, "every fire holds a grant"
         auth = replace(make_auth(), tenant_id=tenant.id, routine_id=grant[0], execution_id=grant[1])
         out = await tool._report_routine_problem_impl(
@@ -138,7 +142,7 @@ async def test_late_problem_report_after_scheduler_cancellation(
     locked = case != "retired"
 
     async def fire(row):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         auths.append(
             replace(make_auth(), tenant_id=tenant.id, routine_id=grant[0], execution_id=grant[1])
@@ -349,7 +353,7 @@ async def test_late_problem_report_after_scheduler_cancellation(
                 def now(cls, tz=None):
                     return expiry
 
-            monkeypatch.setattr(lead_intake, "datetime", Expired)
+            monkeypatch.setattr(execution_grants, "datetime", Expired)
             async with sm() as expired:
                 assert not await execution_is_active(expired, tenant.id, routine.id, identity)
                 assert await fire_revision(expired, tenant.id, routine.id, identity) is None

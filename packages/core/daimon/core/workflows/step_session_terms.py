@@ -10,7 +10,7 @@ import uuid
 from typing import Final
 from weakref import WeakSet
 
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.spec import AgentNode, held_tools, is_content_free
 
