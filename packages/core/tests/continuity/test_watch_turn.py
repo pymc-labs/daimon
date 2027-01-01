@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import ast
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from daimon.core._models import AgentToolRuleRecord
 from daimon.core.continuity import watch_turn
 from daimon.core.continuity.watch_turn import read_report_policy, watch_posture
+from daimon.core.features.model_input import SessionToolset
+from daimon.core.session_snapshot import session_mcp_servers, session_tools
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn import unattended_capabilities as capabilities
 from daimon.testing import ma_agent
+from daimon.testing.factories import make_tenant
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import ma_session
 
@@ -145,8 +150,6 @@ async def test_watch_gate_removes_shell_skills_and_builtin_server_before_send(
 
 
 async def test_watch_turn_requires_explicit_unattended_before_any_work():
-    from datetime import UTC, datetime
-
     from daimon.core.stores.domain import TaskContinuationRow
     from daimon.core.turn.run import run_prepared_turn_impl
 
@@ -457,6 +460,236 @@ async def test_watch_does_not_expand_default_only_toolset(monkeypatch):
     assert update.await_args.kwargs["agent"] == {"tools": [], "mcp_servers": []}
 
 
+_ON, _OFF = {"enabled": True}, {"enabled": False}
+_OWN_URL = "https://daimon.example/mcp"
+
+
+def _url(server: str) -> str:
+    return _OWN_URL if server == "daimon-mcp" else f"https://{server}.example/mcp"
+
+
+def _agents_tools(*toolsets: tuple[str, dict[str, bool]], lost: tuple[str, ...] = ()):
+    """An agent whose servers turn every tool on by default and name some on their own; it no
+    longer has the servers in `lost`. Its shell is on."""
+    allow = {"permission_policy": {"type": "always_allow"}}
+    return ma_agent(
+        tools=[
+            {"type": "agent_toolset_20260401", "default_config": {**_ON, **allow}, "configs": []},
+            *(
+                {
+                    "type": "mcp_toolset",
+                    "mcp_server_name": server,
+                    "default_config": {**_ON, **allow},
+                    "configs": [{"name": n, "enabled": on, **allow} for n, on in named.items()],
+                }
+                for server, named in toolsets
+            ),
+        ],
+        mcp_servers=[
+            {
+                "name": server,
+                "type": "url",
+                "url": _url(server),
+            }
+            for server, _ in toolsets
+            if server not in lost
+        ],
+    )
+
+
+def _reads_only(server: str, *names: str) -> dict[str, object]:
+    ask = {"permission_policy": {"type": "always_ask"}}
+    return {
+        "type": "mcp_toolset",
+        "mcp_server_name": server,
+        "default_config": {**_OFF, **ask},
+        "configs": [{"name": name, **_ON, **ask} for name in names],
+    }
+
+
+_LINEAR = {"get_issue": True, "list_issues": True, "create_issue": True}
+# What an agent names | the tools of its report.
+_REPORTS = {
+    "names-none": ([("linear", {})], (), []),
+    "names-none-on": ([("linear", dict.fromkeys(_LINEAR, False))], (), []),
+    "names-only-a-write": ([("linear", {"create_issue": True})], (), []),
+    "names-one": ([("linear", {"get_issue": True})], (), [_reads_only("linear", "get_issue")]),
+    "names-several": (
+        [("linear", _LINEAR), ("notes", {"read_page": True}), ("files", {})],
+        (),
+        [_reads_only("linear", "get_issue", "list_issues"), _reads_only("notes", "read_page")],
+    ),
+    "one-turned-off": (
+        [("linear", {**_LINEAR, "get_issue": False})],
+        (),
+        [_reads_only("linear", "list_issues")],
+    ),
+    "one-server-gone": (
+        [("linear", _LINEAR), ("notes", {"read_page": True})],
+        ("linear",),
+        [_reads_only("notes", "read_page")],
+    ),
+    "its-only-server-gone": ([("linear", _LINEAR)], ("linear",), []),
+    # Of Daimon's own tools a session keeps this one alone; the posture refuses its call.
+    "names-daimons-own": (
+        [("daimon-mcp", {"get_long_job": True, "read_channel": True})],
+        (),
+        [_reads_only("daimon-mcp", "get_long_job")],
+    ),
+}
+
+
+@pytest.mark.parametrize("toolsets,lost,given", _REPORTS.values(), ids=_REPORTS)
+async def test_a_report_has_the_reads_its_agent_names(toolsets, lost, given):
+    constrained = await watch_turn.watch_capabilities(
+        ma_session(agent=_agents_tools(*toolsets, lost=lost)),
+        ToolSafetyPolicy(),
+        public_url=_OWN_URL,
+        sessions=None,
+        tenant_id=uuid.uuid4(),
+    )
+    assert constrained.send.tools == given
+    assert [server["name"] for server in constrained.send.mcp_servers] == [
+        toolset["mcp_server_name"] for toolset in given
+    ]
+
+
+def _alone(agent, policy, **there):
+    """The report of `agent` where no session is made first."""
+    plain = {
+        "hidden_mcp_server_names": frozenset[str](),
+        "toolset": SessionToolset(),
+    }
+    return watch_turn.report_tools(agent, policy, public_url=_OWN_URL, **{**plain, **there})
+
+
+def _as_made(agent, policy, *, hidden_mcp_server_names, toolset):
+    """The session Claude would be asked to make of `agent`."""
+    there = {"tool_safety": policy, "public_url": _OWN_URL, "toolset": toolset}
+    tools = session_tools(agent, hidden_mcp_server_names, **there)
+    servers = session_mcp_servers(agent, hidden_mcp_server_names, **there)
+    return ma_session(
+        agent=agent.model_copy(update={"tools": list(tools), "mcp_servers": list(servers)})
+    )
+
+
+@pytest.mark.parametrize("ruled", [None, "ask", "deny"])
+@pytest.mark.parametrize("toolsets,lost,given", _REPORTS.values(), ids=_REPORTS)
+async def test_a_report_has_the_same_reads_where_no_session_is_made_first(
+    db_session_factory, toolsets, lost, given, ruled
+):
+    """Also when the agent has a rule on each tool: a rule decides the call, not the list. Of
+    Daimon's own server it has nothing: every call of it is refused on both."""
+    agent = _agents_tools(*toolsets, lost=lost)
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        for server, named in toolsets if ruled else ():
+            for tool in named:
+                db.add(
+                    AgentToolRuleRecord(
+                        tenant_id=tenant.id,
+                        agent_id=agent.id,
+                        agent_name=agent.name,
+                        tool_key=f"{server}/{tool}",
+                        server_url=_url(server),
+                        rule=ruled,
+                        scope="chat_and_routines",
+                        revision=1,
+                        set_by="admin",
+                        set_at=datetime.now(UTC),
+                    )
+                )
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    constrained = await watch_turn.watch_capabilities(
+        ma_session(agent=agent),
+        policy,
+        public_url=_OWN_URL,
+        sessions=db_session_factory,
+        tenant_id=tenant.id,
+    )
+    assert constrained.send.tools == given
+    alone = _alone(agent, policy)
+    others = [tool for tool in given if tool["mcp_server_name"] != "daimon-mcp"]
+    assert alone.tools == others
+    assert [server["name"] for server in alone.mcp_servers] == [
+        tool["mcp_server_name"] for tool in others
+    ]
+
+
+@pytest.mark.parametrize(
+    ("there", "given"),
+    [
+        ({}, [_reads_only("linear", "get_issue"), _reads_only("notes", "read_page")]),
+        (
+            {"hidden_mcp_server_names": frozenset({"linear"})},
+            [_reads_only("notes", "read_page")],
+        ),
+        (
+            {"toolset": SessionToolset(daimon_tools=False)},
+            [_reads_only("linear", "get_issue"), _reads_only("notes", "read_page")],
+        ),
+        (
+            {"toolset": SessionToolset(daimon_tools=False, connections=True)},
+            [_reads_only("linear", "get_issue"), _reads_only("notes", "read_page")],
+        ),
+    ],
+    ids=["plain", "servers-hidden-here", "isolated", "isolated-connections"],
+)
+async def test_a_report_starts_from_the_tools_its_session_would_be_made_with(there, given):
+    """Not from what the agent's own file names: the place and its features change that."""
+    agent = _agents_tools(("linear", {"get_issue": True}), ("notes", {"read_page": True}))
+    policy = ToolSafetyPolicy(enabled=True)
+    here = {
+        "hidden_mcp_server_names": frozenset[str](),
+        "toolset": SessionToolset(),
+        **there,
+    }
+    constrained = await watch_turn.watch_capabilities(
+        _as_made(agent, policy, **here),
+        policy,
+        public_url=_OWN_URL,
+        sessions=None,
+        tenant_id=uuid.uuid4(),
+    )
+    assert _alone(agent, policy, **here) == constrained.send
+    assert constrained.send.tools == given
+
+
+_TOOL_TWICE = "duplicate tool configs (session.agent.tools.1.configs)"
+_SERVER_TWICE = "duplicate connection names (session.agent.mcp_servers)"
+
+
+@pytest.mark.parametrize(
+    ("tools", "toolsets", "servers", "detail"),
+    [
+        ((True, False), 1, 1, _TOOL_TWICE),
+        ((True,), 1, 2, _SERVER_TWICE),
+        ((True,), 2, 1, None),
+        ((True,), 2, 2, _SERVER_TWICE),
+    ],
+    ids=["tool-on-then-off", "server", "toolset", "server-and-toolset"],
+)
+def test_a_name_given_twice_is_refused_as_on_a_session(tools, toolsets, servers, detail):
+    """Whether or not the provider makes a session first."""
+    from daimon.core.turn.errors import AdmissionDenied
+
+    agent = _agents_tools(("linear", {"get_issue": True}))
+    (shell, toolset), (server,) = agent.tools, agent.mcp_servers
+    (named,) = toolset.configs
+    configs = [named.model_copy(update={"enabled": on}) for on in tools]
+    agent = agent.model_copy(
+        update={
+            "tools": [shell, *[toolset.model_copy(update={"configs": configs})] * toolsets],
+            "mcp_servers": [server] * servers,
+        }
+    )
+    with pytest.raises(AdmissionDenied, match="backend_unsupported") as on_session:
+        watch_turn.validate_watch_snapshot(ma_session(agent=agent))
+    with pytest.raises(AdmissionDenied, match="backend_unsupported") as alone:
+        _alone(agent, ToolSafetyPolicy())
+    assert (on_session.value.detail, alone.value.detail) == (detail, detail)
+
+
 @pytest.mark.parametrize("name", ["get_*", "get_[issue]", "get_?", "get_issue;delete", "*"])
 async def test_watch_tool_allowlist_never_contains_patterns(monkeypatch, name):
 
@@ -729,8 +962,6 @@ def test_review_management_endpoint_aliases_are_excluded_without_becoming_truste
 
 
 def _report_row(reason: str = "watch_report", **changes):
-    from datetime import UTC, datetime
-
     from daimon.core.stores.domain import TaskContinuationRow
 
     return TaskContinuationRow(
@@ -929,7 +1160,6 @@ def _send_world(
 ):
     """Patch the stores `require_watch_send` reads, around one watch and its firing."""
     from contextlib import asynccontextmanager
-    from datetime import UTC, datetime
 
     from daimon.core.stores.domain import WatchFiringRow
     from daimon.core.stores.watches import LiveConversation
