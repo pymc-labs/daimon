@@ -1,0 +1,14 @@
+{
+  "base agent, with a token limit": {
+    "create": 200,
+    "status": "completed"
+  },
+  "named agent, with a token limit": {
+    "create": 400,
+    "names the model as the exception": true
+  },
+  "named agent, with the model only": {
+    "create": 200,
+    "status": "completed"
+  }
+}
