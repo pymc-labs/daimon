@@ -29,6 +29,7 @@ from daimon.core.stores.message_endings import (
     adopt,
     confirm,
     decide_at_card,
+    take_over,
 )
 from daimon.core.turn.message_endings import (
     Abandoned,
@@ -133,6 +134,8 @@ class StandIn:
         self.calls: list[str] = []
         self.order: list[str] = []
         self.told_keys: list[Key] = []
+        #: A list here gets the PostgreSQL backend of each transaction, in order.
+        self.backends: list[int] | None = None
         self.swept: list[set[Key]] = []
         self.sweeping: Callable[[], Awaitable[object]] = _nothing
         self.margins: list[float] = []
@@ -164,6 +167,8 @@ class StandIn:
         self.open += 1
         try:
             async with self._session(late=does == "ends late") as session:
+                if self.backends is not None:
+                    self.backends.append(await backend(session))
                 yield session
         finally:
             self.open -= 1
@@ -1057,17 +1062,6 @@ async def test_a_visit_starts_again_only_as_long_as_its_time_lasts(
     assert (platform.calls, platform.held.held(A)) == ([], False)
 
 
-async def _someone_waits(platform: StandIn) -> None:
-    """Until PostgreSQL reports a transaction of this database that waits for another's lock."""
-    waiting = select(text("pid")).select_from(text("pg_stat_activity"))
-    waiting = waiting.where(text("datname = current_database()"))
-    waiting = waiting.where(text("cardinality(pg_blocking_pids(pid)) > 0"))
-    while True:
-        async with platform.sessions() as watcher:
-            if (await watcher.execute(waiting)).first():
-                return
-
-
 @pytest.mark.parametrize(
     ("start", "moment"),
     [(NOTICE, 3), ({**NOTICE, "owner_key": DEAD_WRITER}, 4)],
@@ -1090,12 +1084,15 @@ async def test_a_write_that_commits_while_its_second_try_waits_does_not_end_the_
         return await tell(row, notice)
 
     platform.tell = slow_tell
+    platform.backends = []
     with stopped_clock() as clock:
         round_ = asyncio.create_task(messages.run_once())
         await clock.finish(platform.hanging.wait())
+        first = platform.backends[-1]
         await clock.advance(5.0)
         await clock.advance(1.0)
-        await clock.finish(_someone_waits(platform))
+        blocked = await clock.finish(_blocked(platform, first))
+        assert blocked == {platform.backends[-1]}, "the second try waits for the first"
         assert (platform.calls, platform.held.held(A)) == ([], True)
         platform.socket_closes.set()
         await clock.finish(round_)
@@ -1103,6 +1100,251 @@ async def test_a_write_that_commits_while_its_second_try_waits_does_not_end_the_
     assert platform.calls == ["may_post", "tell failed"] * 2
     assert platform.told_keys == [A, B]
     await _assert_row(platform, since, {**start, **SHOWN})
+
+
+# A handler and the pass at the same message.
+
+THEIRS = {**WAITING, "owner_key": DEAD_WRITER}
+
+
+async def _claim(platform: StandIn, holding: Bag[None]) -> None:
+    """What a handler does with a message a dead process left: a token first, then the row."""
+    holding.put(A, None)
+    async with platform.sessions.begin() as session:
+        assert await take_over(session, ROWS, [A], me=ME, owner=DEAD_WRITER) == [A]
+
+
+@pytest.mark.parametrize("when", ["permission is asked", "the decision starts"])
+async def test_a_message_a_handler_claims_during_its_visit_is_left_to_it(
+    platform: StandIn, when: str
+) -> None:
+    await _start(platform, {A: THEIRS})
+    since = await _now(platform)
+    messages, handlers = MessagePass(platform), platform.held.bag()
+    asking = when == "permission is asked"
+    if not asking:
+        platform.database = [*[_nothing] * 3, lambda: _claim(platform, handlers)]
+    async with _round_waiting_at_a(platform, messages):
+        if asking:
+            await _claim(platform, handlers)
+    decision = [] if asking else ["transaction"]
+    assert platform.order == ["transaction"] * 3 + ["may_post"] + decision
+    assert await _read(platform) == {**WAITING, "flag": False}
+    say = platform.say()
+    assert await end(platform, [A], "failed", say=lambda: say("failed"), joined_by=messages) == [A]
+    handlers.clear()
+    await messages.run_once()
+    assert platform.calls == ["may_post", "say failed"], "its own ending, and only that"
+    await _assert_row(platform, since, {**WAITING, "flag": False, **FAILED})
+
+
+async def test_a_notice_its_handler_is_about_to_send_is_not_sent_by_the_pass(
+    platform: StandIn,
+) -> None:
+    """The handler claims the message and decides it while the pass asks for permission."""
+    await _start(platform, {A: THEIRS})
+    since = await _now(platform)
+    messages, handlers = MessagePass(platform), platform.held.bag()
+    saying, may_say = asyncio.Event(), asyncio.Event()
+
+    async def say() -> bool:
+        saying.set()
+        await may_say.wait()
+        return await platform.say()("failed")
+
+    async with _round_waiting_at_a(platform, messages):
+        await _claim(platform, handlers)
+        ending = asyncio.create_task(end(platform, [A], "failed", say=say, joined_by=messages))
+        await saying.wait()
+    assert platform.calls == ["may_post"]
+    may_say.set()
+    assert await ending == [A]
+    handlers.clear()
+    await messages.run_once()
+    assert platform.calls == ["may_post", "say failed"]
+    await _assert_row(platform, since, {**WAITING, "flag": False, **FAILED})
+
+
+async def test_a_decision_is_taken_back_when_a_handler_came_while_it_waited(
+    platform: StandIn,
+) -> None:
+    """The pass waits for the row's lock; by the time it has written, a handler has a token."""
+    await _start(platform, {A: THEIRS})
+    since = await _now(platform)
+    handlers: Bag[None] = platform.held.bag()
+    platform.may_answer.clear()
+    with stopped_clock() as clock:
+        round_ = asyncio.create_task(MessagePass(platform).run_once())
+        await clock.finish(platform.asked_to_post.wait())
+        async with _a_locked(platform) as holder:
+            platform.may_answer.set()
+            await clock.finish(_blocked(platform, holder))
+            handlers.put(A, None)
+        await clock.finish(round_)
+    assert platform.calls == ["may_post"]
+    await _assert_row(platform, since, {**THEIRS, "pass_seen_at": JUST_NOW})
+    handlers.clear()
+
+
+@pytest.mark.parametrize(
+    ("start", "replays", "commit", "calls", "left"),
+    [
+        (WAITING, False, 4, ["may_post"], {"handled": True, "ending": "failed"}),
+        (WAITING, True, 4, [], {"pass_seen_at": None}),
+        (THEIRS, True, 4, [], {"owner_key": ME, "flag": False}),
+    ],
+    ids=["a send", "running it again", "running a dead process's again"],
+)
+async def test_nothing_is_sent_or_run_for_a_message_somebody_took_just_before(
+    platform: StandIn,
+    start: Mapping[str, Any],
+    replays: bool,
+    commit: int,
+    calls: list[str],
+    left: Mapping[str, Any],
+) -> None:
+    """The token is taken as the pass's last write before the call commits."""
+    await _start(platform, {A: start})
+    since = await _now(platform)
+    platform.replays = replays
+    handlers: Bag[None] = platform.held.bag()
+    platform.committed[commit] = lambda: handlers.put(A, None)
+    await MessagePass(platform).run_once()
+    assert (platform.calls, platform.held.held(A)) == (calls, True)
+    decided = {"decided_at": JUST_NOW} if "ending" in left else {}
+    await _assert_row(platform, since, {**start, **left, **decided})
+    handlers.clear()
+    assert not platform.held.held(A)
+
+
+async def test_a_replay_that_did_not_start_leaves_no_stamp_on_a_message_somebody_has(
+    platform: StandIn,
+) -> None:
+    await _start(platform, {A: WAITING})
+    handlers: Bag[None] = platform.held.bag()
+
+    async def taken_meanwhile(row: Owed) -> bool:
+        handlers.put(A, None)
+        return False
+
+    platform.replays, platform.replay = True, taken_meanwhile
+    await MessagePass(platform).run_once()
+    assert await _read(platform) == WAITING
+    handlers.clear()
+
+
+# How late a notice can be.
+
+
+async def _seen(platform: StandIn, key: Key, minutes: float) -> None:
+    """The pass first saw this row that long ago."""
+    async with platform.sessions.begin() as session:
+        at = func.clock_timestamp() - timedelta(minutes=minutes)
+        await session.execute(update(TABLE).where(TABLE.c.id == key[1]).values(pass_seen_at=at))
+
+
+@pytest.mark.parametrize("behind", [True, False], ids=["a slow row", "its own permission"])
+@pytest.mark.parametrize("minutes", [11, 19, 21])
+async def test_a_notice_whose_window_closes_behind(
+    platform: StandIn, minutes: float, behind: bool
+) -> None:
+    """The window is ten minutes: late is sent, twice as late is not."""
+    stamped = {**NOTICE, "pass_seen_at": JUST_NOW}
+    await _start(platform, {A: stamped, B: stamped})
+    since = await _now(platform)
+    late, asked = (B, A) if behind else (B, B)
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if row.key == asked:
+            await _seen(platform, late, minutes)
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+    with capture_logs() as logs:
+        await MessagePass(platform).run_once()
+    if minutes < 20:
+        assert (platform.told_keys, logs) == ([A, B], [])
+        await _assert_row(platform, since, {**NOTICE, **SHOWN}, key=B)
+        return
+    assert platform.told_keys == [A]
+    assert platform.calls == ["may_post", "tell failed", *([] if behind else ["may_post"])]
+    await _assert_row(platform, since, {**NOTICE, **EXPIRED}, key=B)
+    assert [(line["event"], line["key"], line["ending"]) for line in logs] == [
+        ("message_endings.expired", ["s", "b"], "failed")
+    ]
+
+
+async def test_a_window_that_closes_during_a_visit_does_not_end_it(platform: StandIn) -> None:
+    await _start(platform, {A: {**NOTICE, "pass_seen_at": JUST_NOW}})
+    since = await _now(platform)
+    platform.database = [_nothing, _nothing, "raises"]
+    with stopped_clock() as clock:
+        round_ = asyncio.create_task(MessagePass(platform).run_once())
+        await clock.finish(_until(lambda: len(platform.order) == 3))
+        await clock.settle()
+        await clock.finish(_seen(platform, A, 11))
+        await clock.advance(1.0)
+        await clock.finish(round_)
+    assert platform.calls == ["may_post", "tell failed"]
+    await _assert_row(platform, since, {**NOTICE, **SHOWN})
+
+
+async def test_a_notice_made_in_a_visit_has_a_window_of_its_own(platform: StandIn) -> None:
+    """The message's window had closed; the decision commits and only its answer is lost."""
+    await _start(platform, {A: STAMPED_WAITING})
+    since = await _now(platform)
+    platform.database = [_nothing, _nothing, "commits, then raises"]
+    with stopped_clock() as clock:
+        round_ = asyncio.create_task(MessagePass(platform).run_once())
+        await clock.finish(_until(lambda: len(platform.order) == 3 and not platform.open))
+        await clock.settle()
+        await clock.advance(1.0)
+        await clock.finish(round_)
+    assert platform.calls == ["may_post", "tell failed"]
+    await _assert_row(platform, since, {**STAMPED_WAITING, **FAILED})
+
+
+# The pause before another try.
+
+
+@pytest.mark.parametrize("within_s", [None, 3.0])
+async def test_a_row_that_pauses_does_not_keep_a_close_waiting(
+    platform: StandIn, within_s: float | None
+) -> None:
+    await _start(platform, {A: NOTICE})
+    platform.database = [_nothing, _nothing, "raises"]
+    messages = MessagePass(platform)
+    with stopped_clock() as clock:
+        round_ = asyncio.create_task(messages.run_once())
+        await clock.finish(_until(lambda: len(platform.order) == 3))
+        await clock.settle()
+        assert platform.held.held(A)
+        since = clock.now()
+        assert await clock.finish(messages.close(within_s=within_s)) == Abandoned(0, 0)
+        await clock.finish(round_)
+        assert clock.now() == since
+    assert platform.order == ["transaction"] * 3
+    assert not platform.held.held(A)
+
+
+async def test_a_look_that_fails_starts_the_count_of_misses_again(platform: StandIn) -> None:
+    """A miss, a look that fails, a miss: only the failure pauses."""
+    await _start(platform, {A: NOTICE})
+
+    async def changes() -> None:
+        async with platform.sessions.begin() as session:
+            later = TABLE.c.decided_at + timedelta(seconds=1)
+            await session.execute(update(TABLE).values(decided_at=later))
+
+    platform.database = [_nothing, _nothing, changes, "raises", _nothing, changes]
+    with stopped_clock() as clock:
+        round_ = asyncio.create_task(MessagePass(platform).run_once())
+        await clock.finish(_until(lambda: len(platform.order) == 4))
+        await clock.settle()
+        await clock.advance(1.0)
+        await clock.finish(round_)
+    assert platform.calls == ["may_post", "tell failed"]
 
 
 @pytest.mark.parametrize(
@@ -3525,6 +3767,36 @@ async def test_a_live_failure_cancelled_while_it_records_leaves_what_it_told_to_
     assert (row["ending"], row["shown_at"] is None) == ("failed", False)
 
 
+async def test_a_send_with_a_time_out_of_its_own_ends_all_the_same(platform: StandIn) -> None:
+    """Both limits are due in one step, the pass's first. The send's own has then asked for a
+    cancel that it takes back, and the send would go on beside the pass's notice."""
+    await _start(platform, {A: AT_CARD})
+    messages, ended, may_land = MessagePass(platform), asyncio.Event(), asyncio.Event()
+
+    async def tries_twice(wording: Literal["failed", "uncertain"]) -> bool:
+        try:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(10.0):
+                    await _never()
+            await may_land.wait()
+            return await platform.say()(wording)
+        finally:
+            ended.set()
+
+    with stopped_clock() as clock:
+        work = start_live_failure(
+            platform, messages, [A], say=tries_twice, commit_raised=False, say_s=9.9
+        )
+        await clock.advance(10.0)
+        await clock.finish(work)
+        await clock.settle()
+        assert ended.is_set(), "the pass gave the send up, so it must not land any more"
+        await clock.finish(messages.run_once())
+        may_land.set()
+        await clock.settle()
+    assert platform.calls == ["may_post", "tell failed"]
+
+
 # One bounded call.
 
 
@@ -3585,6 +3857,28 @@ async def test_a_token_is_given_back_when_the_task_is_cancelled() -> None:
 
 def _held(held: HeldKeys, keys: Sequence[Key] = (A, B, C)) -> list[bool]:
     return [held.held(key) for key in keys]
+
+
+def test_a_holder_can_ask_whether_anybody_else_holds_its_message() -> None:
+    held = HeldKeys()
+    bag: Bag[None] = held.bag()
+    with held.hold(A):
+        assert not held.held_by_others(A)
+        bag.put(A, None)
+        assert held.held_by_others(A)
+        bag.clear()
+        assert not held.held_by_others(A)
+    assert not held.held(A)
+
+
+def test_a_bag_moved_to_itself_keeps_its_messages() -> None:
+    held = HeldKeys()
+    bag: Bag[int] = held.bag()
+    bag.put(A, 1)
+    bag.move_to(bag)
+    assert (list(bag.items()), held.held(A)) == ([(A, 1)], True)
+    bag.clear()
+    assert not held.held(A)
 
 
 def test_a_bag_holds_what_is_in_it() -> None:

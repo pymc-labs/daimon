@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import weakref
 from collections import Counter, deque
 from collections.abc import (
     Awaitable,
@@ -115,6 +116,10 @@ class HeldKeys:
     def held(self, key: Key) -> bool:
         return key in self._tokens
 
+    def held_by_others(self, key: Key) -> bool:
+        """For a caller that holds exactly one token of `key`: whether anybody else has one."""
+        return self._tokens[key] > 1
+
     def bag(self) -> Bag[Any]:
         return Bag(self._tokens)
 
@@ -139,6 +144,8 @@ class Bag[V]:
 
     def move_to(self, other: Bag[V]) -> None:
         """Move everything at once; each key is held by `other` before it leaves here."""
+        if other is self:
+            return
         for key, value in list(self._values.items()):
             other.put(key, value)
             self.pop(key)
@@ -467,6 +474,9 @@ def _settled(task: asyncio.Task[Any]) -> None:
         task.exception()  # Read, so that an abandoned task's error is not reported as lost.
 
 
+#: The calls that `_cancel_once` cancelled.
+_cancelled: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+
 #: The transactions whose work is over, and which now commit or roll back and let go.
 _leaving: set[asyncio.Task[Any]] = set()
 
@@ -474,11 +484,14 @@ _leaving: set[asyncio.Task[Any]] = set()
 def _cancel_once(task: asyncio.Task[Any]) -> None:
     """Cancel a call, unless that would only break off its clean-up.
 
-    That is so when it was cancelled before, and once a transaction is on its way out:
+    That is so when this cancelled it before, and once a transaction is on its way out:
     SQLAlchemy ends a session in a task of its own, which a cancel does not stop but only
     loses sight of. Left alone, the call ends when its connection is free.
+    `task.cancelling()` cannot tell: a time-out inside the call that is due in this very step
+    has counted there too, and would swallow the cancel that was then left out.
     """
-    if not task.cancelling() and task not in _leaving:
+    if task not in _cancelled and task not in _leaving:
+        _cancelled.add(task)
         task.cancel()
 
 
@@ -594,6 +607,10 @@ class _NotSent(Exception):
     """A step of a row failed before anything was sent or handed on; the cause says how."""
 
 
+class _InOtherHands(Exception):
+    """Somebody else in this process has the row's message now, so its visit is over."""
+
+
 #: What one step of a visit came to. `over`: the row needs nothing more in this round. `acted`:
 #: it was changed and may need another step. `nothing`: a write or a look matched nothing, so
 #: the row is not as it was read; an earlier try of this visit may have committed late.
@@ -626,7 +643,7 @@ class MessagePass:
         self._row_s = row_s
         self._unresolved: list[_Unresolved] = []
         self._running = False
-        self._frozen = False
+        self._freeze = asyncio.Event()
         self._closed = False
         self._cut_off = False
         #: One drain of the retry list at a time.
@@ -650,6 +667,10 @@ class MessagePass:
     def closed(self) -> bool:
         """Whether there is no later round to record anything."""
         return self._closed
+
+    @property
+    def _frozen(self) -> bool:
+        return self._freeze.is_set()
 
     @property
     def cut_off(self) -> bool:
@@ -749,8 +770,11 @@ class MessagePass:
             self._running = False
 
     def freeze(self) -> None:
-        """Start no further scan, retry or replay; a running round stops after its present row."""
-        self._frozen = True
+        """Start no further scan, retry or replay; a running round stops after its present row.
+
+        A row that pauses before another try ends at once.
+        """
+        self._freeze.set()
 
     async def close(self, *, within_s: float | None = None) -> Abandoned:
         """Finish what is running, try every unrecorded failure once more, then let go of them.
@@ -949,7 +973,8 @@ class MessagePass:
         """Take a row's steps until it needs nothing more in this round, or `row_s` is over.
 
         It is not left for the next round before that: the other rows of this one can outlast
-        its window. Each further step starts with a new look at the row.
+        its window. Each further step starts with a new look at the row. It ends early, with
+        nothing more written or sent, once anybody else in this process has the message.
         """
         now = asyncio.get_running_loop().time
         give_up_at, pause = now() + self._row_s, _AGAIN_S
@@ -959,10 +984,12 @@ class MessagePass:
             before, failed = went, False
             try:
                 if current is None:
-                    current = await self._step(lambda session: self._look(session, row.key))
+                    current = await self._step(row.key, lambda session: self._look(session, row))
                     if current is None or self._frozen:
                         return
                 went = await self._one(current, is_writer=is_writer)
+            except _InOtherHands:
+                return
             except Exception as error:
                 cause = error.__cause__ if isinstance(error, _NotSent) else error
                 _report(
@@ -972,23 +999,31 @@ class MessagePass:
                 )
                 if not isinstance(error, _NotSent):
                     return
-                failed = True
+                went, failed = "acted", True
             wait = pause if failed or before == went == "nothing" else 0.0
             out_of_time = now() + wait + self._deadline_s > give_up_at
-            if (went == "over" and not failed) or self._frozen or out_of_time:
+            if went == "over" or self._frozen or out_of_time:
                 return
             if wait:
-                await asyncio.sleep(wait)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._freeze.wait(), wait)
                 pause = min(2 * pause, _AGAIN_AT_MOST_S)
                 if self._frozen:
                     return
             current = None
 
-    async def _look(self, session: AsyncSession, key: Key) -> Owed | None:
-        """The row as it is now; None when it is not this pass's to finish, or I count as dead."""
+    async def _look(self, session: AsyncSession, before: Owed) -> Owed | None:
+        """The row as it is now; None when it is not this pass's to finish, or I count as dead.
+
+        A window that was open `before`, at the round's scan, stays open for the whole visit.
+        One that had closed is judged anew: the row may have a new one by now.
+        """
         is_alive, _ = await standing(session, me=self._platform.me)
         found = await self._scan(session) if is_alive else []
-        return next((row for row in found if row.key == key), None)
+        row = next((row for row in found if row.key == before.key), None)
+        if row is None or before.window_closed:
+            return row
+        return replace(row, window_closed=False)
 
     async def _retry_records(self, *, final: bool = False) -> None:
         """Repeat each record call, oldest first; a batch that fails goes behind the others.
@@ -1088,6 +1123,7 @@ class MessagePass:
         platform = self._platform
         rows, me, keys, owner = platform.rows, platform.me, [row.key], row.owner_key
         if not row.stamped and not await self._step(
+            row.key,
             lambda session: stamp(
                 session,
                 rows,
@@ -1097,7 +1133,7 @@ class MessagePass:
                 ending=row.ending,
                 offered_intent_id=row.marked,
                 decided_at=row.decided_at,
-            )
+            ),
         ):
             return "nothing"
         offer = row.marked if row.waiting else None
@@ -1111,11 +1147,15 @@ class MessagePass:
         if not row.waiting:
             if not row.mine:
                 owed = await self._step(
-                    lambda session: adopt(session, rows, keys, me=me, owner=owner)
+                    row.key, lambda session: adopt(session, rows, keys, me=me, owner=owner)
                 )
-            else:  # A stamp written just now named this very state.
-                owed = not row.stamped or await self._still_owed(row) is not None
-            return await self._notify(row) if owed else "nothing"
+                if not owed:
+                    return "nothing"
+            elif row.stamped:  # A stamp written just now named this very state.
+                now = await self._still_owed(row)
+                if not isinstance(now, Now):
+                    return now
+            return await self._notify(row)
         if offer is not None:  # Mine is asked again in the next round: its reply still runs.
             return "over" if row.mine else await self._decide_and_tell(row, "unknown")
         too_old = platform.replays and not platform.replayable(row)
@@ -1129,7 +1169,7 @@ class MessagePass:
         rows, me, keys, owner = platform.rows, platform.me, [row.key], row.owner_key
         if row.waiting and row.marked is not None:
             if not await self._step(
-                lambda session: uncertain(session, rows, keys, me=me, owner=owner)
+                row.key, lambda session: uncertain(session, rows, keys, me=me, owner=owner)
             ):
                 return "nothing"
             await self._forget(row)
@@ -1137,12 +1177,15 @@ class MessagePass:
         if row.waiting:
             notice: Notice = "not_held" if platform.replays else "failed"
             if not await self._step(
-                lambda session: self._decide(session, row, notice, silent=False)
+                row.key, lambda session: self._decide(session, row, notice, silent=False)
             ):
                 return "nothing"
             return await self._notify(row, notice)
         if not await self._step(
-            lambda session: expire(session, rows, keys, me=me, owner=owner, window_s=self._window_s)
+            row.key,
+            lambda session: expire(
+                session, rows, keys, me=me, owner=owner, window_s=self._window_s
+            ),
         ):
             return "nothing"
         _report("message_endings.expired", key=_named(row.key), ending=row.ending)
@@ -1151,13 +1194,26 @@ class MessagePass:
     async def _transact[T](self, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
         return await _transact(self._platform, self, self._deadline_s, work)
 
-    async def _step[T](self, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
+    def _check_alone(self, key: Key) -> None:
+        if self._platform.held.held_by_others(key):
+            raise _InOtherHands
+
+    async def _step[T](self, key: Key, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
         """A transaction of a row before its send: when that fails for now, the visit goes on.
 
         It goes on with a new look at the row, so it does not matter whether this one committed.
+        Nothing is committed for a message that anybody else here has taken by the end of it.
         """
+
+        async def alone(session: AsyncSession) -> T:
+            done = await work(session)
+            # Under the row's lock: whoever decided it here still has it until that is told.
+            self._check_alone(key)
+            return done
+
+        self._check_alone(key)
         try:
-            return await self._transact(work)
+            return await self._transact(alone)
         except Exception as error:
             if database_failure_passes(error, during_database_io=True):
                 raise _NotSent from error
@@ -1200,11 +1256,26 @@ class MessagePass:
         except Exception as error:
             raise _NotSent from error
 
-    async def _still_owed(self, row: Owed) -> Now | None:
-        platform = self._platform
-        return await self._step(
-            lambda session: still_owed(session, platform.rows, row.key, me=platform.me)
-        )
+    async def _still_owed(self, row: Owed) -> Now | _Went:
+        """My notice under its lock. One that has been owed for two windows is closed instead.
+
+        The window itself was judged at the scan, so that slow rows before this one do not
+        silence it. This is the limit to how late that can make it, on the database's clock.
+        """
+        rows, me = self._platform.rows, self._platform.me
+
+        async def look(session: AsyncSession) -> Now | _Went:
+            too_late = await expire(
+                session, rows, [row.key], me=me, owner=me, window_s=2 * self._window_s
+            )
+            if too_late:
+                return "over"
+            return await still_owed(session, rows, row.key, me=me) or "nothing"
+
+        now = await self._step(row.key, look)
+        if now == "over":
+            _report("message_endings.expired", key=_named(row.key), ending=row.ending)
+        return now
 
     async def _ask(self, row: Owed, offer: UUID) -> _Went | None:
         """Ask the reply my message was offered to; None when it cannot say."""
@@ -1221,11 +1292,11 @@ class MessagePass:
         rows, me = platform.rows, platform.me
         if answer == "taken":
             wrote = await self._step(
-                lambda session: record_taken(session, rows, row.key, intent_id=offer)
+                row.key, lambda session: record_taken(session, rows, row.key, intent_id=offer)
             )
         else:
             wrote = await self._step(
-                lambda session: clear_offer(session, rows, row.key, me=me, intent_id=offer)
+                row.key, lambda session: clear_offer(session, rows, row.key, me=me, intent_id=offer)
             )
         # Committed. A write that matched nothing found the mark gone already.
         await self._forget(row)
@@ -1245,17 +1316,20 @@ class MessagePass:
 
         seen_at: datetime | None = None
         if row.mine:
-            now = await self._step(restart_clock)
+            now = await self._step(row.key, restart_clock)
             if now is None:
                 return "nothing"
             seen_at = now.seen_at
         elif not await self._step(
-            lambda session: take_over(session, rows, [row.key], me=me, owner=row.owner_key)
+            row.key, lambda session: take_over(session, rows, [row.key], me=me, owner=row.owner_key)
         ):
             return "nothing"
 
         async def hand_over() -> bool | None:  # Asked in the call's own task, right before it.
-            return None if self._frozen else await platform.replay(row)
+            if self._frozen:
+                return None
+            self._check_alone(row.key)
+            return await platform.replay(row)
 
         try:
             started = await self._platform_call(hand_over)
@@ -1268,7 +1342,7 @@ class MessagePass:
 
     async def _put_back(self, row: Owed, seen_at: datetime | None) -> None:
         rows, me = self._platform.rows, self._platform.me
-        if seen_at is not None:
+        if seen_at is not None and not self._platform.held.held_by_others(row.key):
             await self._transact(
                 lambda session: restore_stamp(session, rows, row.key, me=me, seen_at=seen_at)
             )
@@ -1285,13 +1359,13 @@ class MessagePass:
             return "over"
         if permission == "no":
             closed = await self._step(
-                lambda session: silence(session, rows, [row.key], me=me, owner=me)
+                row.key, lambda session: silence(session, rows, [row.key], me=me, owner=me)
             )
             return "over" if closed else "nothing"
         # The question can take long, and the notice may have been sent or taken meanwhile.
         now = await self._still_owed(row)
-        if now is None:
-            return "nothing"
+        if not isinstance(now, Now):
+            return now
         current = replace(row, ending=now.ending, decided_at=now.decided_at)
         return await self._tell(current, notice or cast(Notice, now.ending))
 
@@ -1302,7 +1376,7 @@ class MessagePass:
             return "over"
         silent = permission == "no"
         decided = await self._step(
-            lambda session: self._decide(session, row, notice, silent=silent)
+            row.key, lambda session: self._decide(session, row, notice, silent=silent)
         )
         if not decided:
             return "nothing"
@@ -1328,7 +1402,12 @@ class MessagePass:
         """Send a notice and record its delivery; one that was not delivered stays owed."""
         platform = self._platform
         rows, me = platform.rows, platform.me
-        if await self._platform_call(lambda: platform.tell(row, notice)):
+
+        async def tell() -> bool:  # Asked in the call's own task, right before it.
+            self._check_alone(row.key)
+            return await platform.tell(row, notice)
+
+        if await self._platform_call(tell):
             await self._transact(lambda session: confirm(session, rows, [row.key], me=me))
         return "over"  # One send in a round, whatever came of it.
 
