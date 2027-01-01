@@ -84,6 +84,10 @@ class HeldThreads[Key: Hashable](set[Key]):
         """
         return await steering.offer(self._replies.get(key), person, text, message_key, load)
 
+    def reply(self, key: Key) -> steering.Reply | None:
+        """The reply of the thread's current turn."""
+        return self._replies.get(key)
+
     async def offer_for_answer(
         self,
         key: Key,

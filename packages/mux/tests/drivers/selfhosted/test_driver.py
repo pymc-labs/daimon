@@ -1912,6 +1912,8 @@ async def test_a_decision_after_the_volume_is_lost_says_so_and_the_next_message_
             "errored",
             "sandbox_lost",
         )
+        assumed = driver.events.end_is_assumed(session.ref, turn.turn_id)
+        assert assumed is (ending == "never")
         assert (await driver.events.reconcile(SCOPE, session.ref)).active_root_turn is None
         fake.mode = "complete"
         again = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="next")

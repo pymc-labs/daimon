@@ -1066,6 +1066,12 @@ class SelfHostedTurnIO(HostedTurnIO):
         self._after = 0
         #: Steered messages journaled; asking again after the turn ended writes nothing.
         self._steers_recorded: set[str] = set()
+        #: Whether this object itself sent the running turn, asking for its inputs as events.
+        self._root_reports = False
+        #: The harness confirmed that the running turn was stopped.
+        self._root_stopped = False
+        #: How many of `_end`'s stops the harness could not confirm.
+        self._unclear_ends = 0
 
     async def _history(self) -> list[Event]:
         # A single model turn can exceed thousands of journal records. Advance
@@ -1103,7 +1109,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         super()._validate(event)
         if event.authority != "preview" and (steered := self._steered_by(event)) is not None:
             reply, key = steered
-            reply.received(key)
+            reply.received(key, delivered=True)
 
     async def _record_event(self, event: Event) -> None:
         """A steered input the harness reports delivered is confirmed to its reply right
@@ -1176,7 +1182,13 @@ class SelfHostedTurnIO(HostedTurnIO):
         with self._nothing_sent():
             await super().send(events)
         if (reply := steering.current.get()) is not None:
-            reply.open(self._session.id, self._steer, self._end)
+            reply.open(
+                self._session.id,
+                self._steer,
+                self._end,
+                reports_inputs=self._root_reports,
+                turn_over=self._is_over,
+            )
 
     async def wait_for_room(self) -> None:
         """A reply waiting on an approval holds no place in the harness's pool: once decided, it
@@ -1194,10 +1206,37 @@ class SelfHostedTurnIO(HostedTurnIO):
 
     async def _end(self) -> None:
         """End this reply's turn, which nobody reads any more, unless it ended or its own
-        stop asked already; a steered message it still holds then reads as undelivered."""
-        if self._root is None or self._terminal is not None or self._stop_asked:
+        stop asked already; a steered message it still holds then reads as undelivered. A
+        reply that needs proof of the end asks until the harness confirms it."""
+        if self._root is None or self._terminal is not None:
             return
-        await self._cancel(self._root, "steer-end-" + self._root)
+        key = "steer-end-" + self._root
+        reply = steering.current.get()
+        if reply is None or not reply.needs_proof:
+            if not self._stop_asked:
+                await self._cancel(self._root, key)
+            return
+        if self._root_stopped:
+            return
+        if self._unclear_ends:  # The driver would repeat its answer to the same key.
+            key += f"-{self._unclear_ends}"
+        receipt = await self._cancel(self._root, key)
+        self._root_stopped = receipt.status in ("requested", "already_stopped")
+        self._unclear_ends += not self._root_stopped
+
+    def _is_over(self) -> bool:
+        """The harness proved this turn's end: by its last event, or by confirming a stop,
+        which it does only once the turn's end is in its journal. From then on it refuses a
+        message it has not seen. A turn that waits for an approval is not over, nor is one
+        that only the driver gave up on: its harness may still hold it."""
+        events = self._backend.events
+        if (
+            self._root is not None
+            and isinstance(events, SelfHostedEvents)
+            and events.end_is_assumed(self._session, self._root)
+        ):
+            return False
+        return self._terminal is not None or self._root_stopped
 
     async def _steer(self, text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
         """Steer a person's message into this reply's own turn, through its own admission;
@@ -1221,7 +1260,7 @@ class SelfHostedTurnIO(HostedTurnIO):
             tried = True
             receipt = await deliver()
             if reply is not None and receipt.status in ("queued", "processed"):
-                reply.received(key)
+                reply.received(key, delivered=receipt.status == "processed")
             return receipt
 
         receipt = await self._resent(attempt)
@@ -1389,7 +1428,18 @@ class SelfHostedTurnIO(HostedTurnIO):
     async def _deliver(
         self, inputs: tuple[InputEvent, ...], key: str, expected: str | None
     ) -> SendReceipt:
-        send = partial(super()._deliver, inputs, key, expected)
+        already = self._sent_open_events(key)
+        receipt = await self._deliver_when_free(partial(super()._deliver, inputs, key, expected))
+        is_root = any(isinstance(item, UserMessage) and item.mode != "steer" for item in inputs)
+        if is_root and not already:  # An answer from the driver's cache proves no request.
+            self._root_reports = self._sent_open_events(key)
+        return receipt
+
+    def _sent_open_events(self, key: str) -> bool:
+        events = self._backend.events
+        return isinstance(events, SelfHostedEvents) and events.sent_open_events(self._session, key)
+
+    async def _deliver_when_free(self, send: Callable[[], Awaitable[SendReceipt]]) -> SendReceipt:
         try:
             return await self._resent(send)
         except ProviderError as error:

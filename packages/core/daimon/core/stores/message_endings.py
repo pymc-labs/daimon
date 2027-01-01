@@ -351,6 +351,50 @@ async def clear_offer(
     )
 
 
+async def release_offer(
+    session: AsyncSession, rows: MessageRows, key: Key, *, me: int, intent_id: UUID
+) -> Literal["cleared", "unmarked", "gone"]:
+    """Withdraw a mark that may never have been written, and say what the row is now.
+
+    `cleared` and `unmarked` leave my waiting message without a mark; `gone` is any other
+    row, or none. Waiting for the row lock waits out a reservation that is committing.
+    """
+    locked = await _lock(session, rows, [key])
+    c = rows.table.c
+    cleared = await _move(
+        session,
+        rows,
+        [key],
+        and_(_waiting(rows), c.owner_key == me, c.offered_intent_id == intent_id),
+        {"offered_intent_id": null(), "pass_seen_at": null()},
+        locked=locked,
+    )
+    if cleared:
+        return "cleared"
+    unmarked = and_(_waiting(rows), c.owner_key == me, _unmarked(rows))
+    return "unmarked" if locked and await _is(session, rows, key, unmarked) else "gone"
+
+
+async def still_offered(
+    session: AsyncSession, rows: MessageRows, key: Key, *, intent_id: UUID
+) -> bool:
+    """Whether a message still waits for the reply behind `intent_id`, read under its lock.
+
+    A plain read could miss a mark whose commit is on its way; the lock waits for it.
+    """
+    marked = and_(_waiting(rows), rows.table.c.offered_intent_id == intent_id)
+    return bool(await _lock(session, rows, [key])) and await _is(session, rows, key, marked)
+
+
+async def _is(
+    session: AsyncSession, rows: MessageRows, key: Key, state: ColumnElement[bool]
+) -> bool:
+    """Whether the row of `key` exists and is in `state`."""
+    here = and_(*(rows.table.c[name] == part for name, part in zip(rows.key, key, strict=True)))
+    found = await session.scalar(select(literal(True)).select_from(rows.table).where(here, state))
+    return found is not None
+
+
 async def record_taken(
     session: AsyncSession, rows: MessageRows, key: Key, *, intent_id: UUID
 ) -> bool:
