@@ -30,8 +30,11 @@ class ContainedHold:
     run: RunIdentity
     verified: VerifiedGrant | None = None
     # What the server listed to the run's credential: the grant without the tools a live rule
-    # closes. It belongs to the credential, which outlives a restart of the checks.
+    # closes. It belongs to the credential, as `signed_from` does.
     listed: frozenset[str] | None = None
+    # The verified grant the credential in use was signed from; None while none is in use. Once
+    # it is not `verified` any more, that credential is withdrawn before another is given.
+    signed_from: VerifiedGrant | None = None
 
     def clear(self) -> None:
         self.verified = None

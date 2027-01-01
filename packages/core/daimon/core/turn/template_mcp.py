@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NoReturn, cast
 from uuid import UUID
 
 from daimon.core.execution_grant import WorkflowExecution, current_execution, current_routine_fire
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.stores.domain import BackendAgent
     from daimon.core.turn.admission import Admission
-    from daimon.core.turn.contained_check import ContainedHold
+    from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
     from daimon.core.turn.prepare import ProviderPreparationRequest
     from mux.contracts.ids import Provider, Scope
     from mux.contracts.resources import AgentSpec
@@ -157,7 +157,7 @@ class TemplateMCPCredential:
     def _start_renewal(self) -> None:
         if self._running and self._minted is not None and self._renewal is None:
             self._renewal = asyncio.create_task(
-                self._renew(), name="provider_turn.credential_renew"
+                self._renew(self._minted[1]), name="provider_turn.credential_renew"
             )
 
     async def resolve(self, authorized: Scope, reference: str, destination: str) -> str:
@@ -177,27 +177,28 @@ class TemplateMCPCredential:
     async def mint(self, destination: str, *, agent_id: UUID) -> str:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP.
 
-        A contained run's is private until every check has passed: other callers wait for it,
-        and however a mint ends, a credential it did not give is revoked."""
+        A contained run's is private until every check has passed (`_give`): other callers wait
+        for it, and however a mint ends, a credential it did not give is revoked. One that was
+        given is compared first: it is good only for the verified grant it was signed from."""
         if self._contained is None:
             return await self._mint(destination, agent_id=agent_id)
         async with self._minting:
             if self._closed:
                 raise ScopeViolation("mcp-credential", "the turn of this MCP credential ended")
             try:
+                stale = self._contained.signed_from is not self._contained.verified
+                if self._minted is not None and stale:
+                    await self._discard()
                 return await self._mint(destination, agent_id=agent_id)
             except BaseException:
+                # One that is in use has nothing to do with this failure, and stays.
                 if self._owed:
-                    await asyncio.shield(self._discard())
+                    ending = self._discard if self._minted is None else self._revoke_owed
+                    await asyncio.shield(ending())
                 raise
 
     async def _mint(self, destination: str, *, agent_id: UUID) -> str:
         from daimon.core.connector_relay import daimon_destination
-        from daimon.core.contained_run import (
-            LISTING_UNDECIDED,
-            UNDECIDED,
-            outside_grant,
-        )
         from daimon.core.features.snapshot import deployment_on
         from daimon.core.mcp_auth import (
             TEMPLATE_TURN_LABELS,
@@ -207,7 +208,7 @@ class TemplateMCPCredential:
             validate_agent_mcp_token,
         )
         from daimon.core.mcp_hold import held_catalogue, step_tools_for
-        from daimon.core.mcp_oauth.discovery import list_mcp_tools, list_mcp_tools_and_meta
+        from daimon.core.mcp_oauth.discovery import list_mcp_tools
         from daimon.core.stores.accounts import get_account_with_tenant
         from daimon.core.turn.prepare import hosted_dm_fire_receiver, session_kind
 
@@ -231,16 +232,18 @@ class TemplateMCPCredential:
             # Minted while preparing, before the turn ran: bind it to the turn now.
             try:
                 if contained is not None:
-                    (token, jti), listed = self._minted, contained.listed
+                    # What was listed to it before is not what the bound one opens.
+                    (token, jti), held = self._minted, contained.current()
                     self._withdraw(contained)
-                    return await self._give(contained, token, jti, listed, agent_id=agent_id)
+                    return await self._give(contained, held, token, jti, own, agent_id=agent_id)
                 return await self._bind(self._minted[0], agent_id=agent_id)
             except (OSError, ValueError):
                 if contained is None:
                     await self._discard()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         # Refuses while no grant is verified; one with no tool signs no credential.
-        grant = None if contained is None else contained.current().grant
+        held = None if contained is None else contained.current()
+        grant = None if held is None else held.grant
         step = current_workflow_step()
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
@@ -357,38 +360,14 @@ class TemplateMCPCredential:
                 max_ttl_s=ttl_s,
                 chat_execution=True,
             )
-            if contained is not None and grant is not None:
-                # An empty list alone is an answer: rules close every granted tool. The server
-                # says when it could not decide, and `_give` asks the authority for itself.
-                listed, said = await list_mcp_tools_and_meta(own, token)
-                if (reason := said.get(LISTING_UNDECIDED)) is not None:
-                    import structlog
-
-                    structlog.get_logger(__name__).warning(
-                        "template_mcp.listing_undecided",
-                        reason=reason
-                        if isinstance(reason, str) and reason in UNDECIDED
-                        else "unknown",
-                    )
-                    raise ValueError("the server could not decide the run's tools")
-                # A granted tool that a live rule closes is not listed, and a call to it is
-                # refused; one outside the grant is never offered. No log names a tool.
-                extra = outside_grant(grant, DAIMON_SERVER_NAME, listed)
-                missing = frozenset[str]()
-                shown = {"extra": len(extra)}
-            else:
-                listed = await list_mcp_tools(own, token) - hidden
-                if not toolset.daimon_tools:
-                    listed = listed & toolset.isolated_tools
-                extra, missing = listed - expected, expected - hidden - listed
-                shown = {"extra": sorted(extra), "missing": sorted(missing)}
+            if contained is not None and held is not None:
+                return await self._give(contained, held, token, jti, own, agent_id=agent_id)
+            listed = await list_mcp_tools(own, token) - hidden
+            if not toolset.daimon_tools:
+                listed = listed & toolset.isolated_tools
+            extra, missing = listed - expected, expected - hidden - listed
             if extra or missing:
-                import structlog
-
-                structlog.get_logger(__name__).warning("template_mcp.catalogue_mismatched", **shown)
-                raise ValueError("target MCP catalogue differs from captured source")
-            if contained is not None:
-                return await self._give(contained, token, jti, listed, agent_id=agent_id)
+                _mismatched(extra=sorted(extra), missing=sorted(missing))
             token = await self._bind(token, agent_id=agent_id)
         except (OSError, ValueError):
             if contained is None:
@@ -396,13 +375,15 @@ class TemplateMCPCredential:
             raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         return token
 
-    async def _renew(self) -> None:
-        """Renew only while this turn owns the credential; a missed write retries next tick."""
+    async def _renew(self, jti: UUID) -> None:
+        """Renew only while this turn owns the credential; a missed write retries next tick. It
+        renews the one in use at its first step, or `jti` where a contained run's is withdrawn
+        by then."""
         import structlog
         from daimon.core.stores.mcp_tokens import renew_provider_turn_token
 
-        assert self._minted is not None
-        jti = self._minted[1]
+        if self._minted is not None:
+            jti = self._minted[1]
         while True:
             await asyncio.sleep(RENEW_INTERVAL_S)
             try:
@@ -425,25 +406,56 @@ class TemplateMCPCredential:
     async def _give(
         self,
         contained: ContainedHold,
+        held: VerifiedGrant,
         token: str,
         jti: UUID,
-        listed: frozenset[str] | None,
+        own: str,
         *,
         agent_id: UUID,
     ) -> str:
-        """Bind a contained run's checked credential, ask the run's authority last, and only
-        then let it be used, together with what the server listed to it."""
-        from daimon.core.contained_run import authority
+        """The one act that makes a contained run's credential usable, signed from `held`.
+
+        It is judged in the form it is given in: bound to the turn first, because the server
+        opens more to a bound one, and then listed. The authority's is the last answer. Once its
+        database session is left, nothing waits any more: the grant and the turn are compared as
+        they are then, and the credential is given."""
+        from daimon.core.contained_run import (
+            LISTING_UNDECIDED,
+            UNDECIDED,
+            authority,
+            outside_grant,
+        )
+        from daimon.core.mcp_oauth.discovery import list_mcp_tools_and_meta
 
         deps = self._request.deps
-        token, bound = await self._bound_to_turn(token, agent_id=agent_id)
+        token, session_id = await self._bound_to_turn(token, agent_id=agent_id)
+        # An empty list alone is an answer: rules close every granted tool. The server says when
+        # it could not decide, and the authority is asked here too.
+        listed, said = await list_mcp_tools_and_meta(own, token)
+        if (reason := said.get(LISTING_UNDECIDED)) is not None:
+            import structlog
+
+            structlog.get_logger(__name__).warning(
+                "template_mcp.listing_undecided",
+                reason=reason if isinstance(reason, str) and reason in UNDECIDED else "unknown",
+            )
+            raise ValueError("the server could not decide the run's tools")
+        # A granted tool that a live rule closes is not listed, and a call to it is refused; one
+        # outside the grant is never offered. No log names a tool.
+        if extra := outside_grant(held.grant, DAIMON_SERVER_NAME, listed):
+            _mismatched(extra=len(extra))
         async with deps.sessionmaker() as db:
-            if not await authority(db, deps.settings, contained.run):
-                raise ValueError("the run's authority ended")
+            # Of the conversation it is bound to, as the server asks for each of its requests.
+            stands = await authority(db, deps.settings, contained.run, session_id=session_id)
+        if not stands:
+            raise ValueError("the run's authority ended")
+        if contained.verified is not held:
+            raise ValueError("the run's grant changed")
         if self._closed:
             raise ValueError("the turn ended")
         self._owed.discard(jti)
-        self._minted, self._bound, contained.listed = (token, jti), bound, listed
+        self._minted, self._bound = (token, jti), session_id is not None
+        contained.listed, contained.signed_from = listed, held
         self._start_renewal()
         return token
 
@@ -451,22 +463,23 @@ class TemplateMCPCredential:
         """Take a contained run's credential out of use at once; its revocation is owed."""
         if self._minted is not None:
             self._owed.add(self._minted[1])
-        self._minted, contained.listed = None, None
+        self._minted, contained.listed, contained.signed_from = None, None, None
 
     async def _bind(self, token: str, *, agent_id: UUID) -> str:
         """Bind this turn's credential as `_bound_to_turn` does, and keep it so."""
         assert self._minted is not None
-        token, bound = await self._bound_to_turn(token, agent_id=agent_id)
-        self._minted, self._bound = (token, self._minted[1]), bound
+        token, session_id = await self._bound_to_turn(token, agent_id=agent_id)
+        self._minted, self._bound = (token, self._minted[1]), session_id is not None
         return token
 
-    async def _bound_to_turn(self, token: str, *, agent_id: UUID) -> tuple[str, bool]:
-        """`token` bound to the executing turn, if one runs (unchanged otherwise)."""
+    async def _bound_to_turn(self, token: str, *, agent_id: UUID) -> tuple[str, str | None]:
+        """`token` bound to the executing turn, and the `chat_session_id` it then names; while
+        none runs, unchanged and None."""
         from daimon.core.mcp_auth import bind_execution_session
 
         request, admission = self._request, self._request.admission
         assert request.deps.mcp.jwt_secret is not None
-        bound = current_execution_origin_id.get() is not None
+        origin_id = current_execution_origin_id.get()
         # The host call gate finds the turn's origin through this claim, and
         # the server reads a sealed or read-only turn's memory posture from it.
         token = await bind_execution_session(
@@ -483,7 +496,7 @@ class TemplateMCPCredential:
                 admission.account_id if admission.shared_owner is not None else None
             ),
         )
-        return token, bound
+        return token, None if origin_id is None else str(origin_id)
 
     async def finalize(self) -> None:
         """The turn ended: discard its credential and renew no other. A contained run's end is
@@ -506,14 +519,32 @@ class TemplateMCPCredential:
                 caller = asyncio.current_task()
                 if caller is not None and caller.cancelling():
                     raise
+            except Exception as error:
+                # Whatever ended it, what is owed below is still revoked.
+                import structlog
+
+                structlog.get_logger(__name__).warning(
+                    "template_mcp.renewal_ended", error_type=type(error).__name__
+                )
             self._renewal = None
-        for jti in tuple(self._owed):
-            await end_turn_credential(self._request, jti)
-            self._owed.discard(jti)
+        await self._revoke_owed()
         if self._minted is None:
             return
         await end_turn_credential(self._request, self._minted[1])
         self._minted = None
+
+    async def _revoke_owed(self) -> None:
+        for jti in tuple(self._owed):
+            await end_turn_credential(self._request, jti)
+            self._owed.discard(jti)
+
+
+def _mismatched(**shown: object) -> NoReturn:
+    """The server lists a credential something else than it may have."""
+    import structlog
+
+    structlog.get_logger(__name__).warning("template_mcp.catalogue_mismatched", **shown)
+    raise ValueError("target MCP catalogue differs from captured source")
 
 
 async def end_turn_credential(request: ProviderPreparationRequest, jti: UUID) -> None:

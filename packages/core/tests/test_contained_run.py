@@ -569,16 +569,22 @@ def test_one_helper_each_says_what_is_outside_a_grant_and_whether_a_run_may_act(
         for node in ast.walk(function)
         if isinstance(node, ast.Call)
         and (name := getattr(node.func, "id", None))
-        in {"outside_grant", "contained_tool_policy", "authority"}
+        in {"outside_grant", "contained_tool_policy", "authority", "authority_or_unread"}
     }
     assert uses == {
         ("core/daimon/core/contained_run.py", "outside_grant", "contained_tool_policy"),
         ("core/daimon/core/contained_run.py", "admits", "outside_grant"),
-        ("core/daimon/core/turn/template_mcp.py", "_mint", "outside_grant"),
+        ("core/daimon/core/turn/template_mcp.py", "_give", "outside_grant"),
         ("core/daimon/core/turn/contained_dispatch.py", "_tools", "contained_tool_policy"),
         ("core/daimon/core/turn/template_mcp.py", "_give", "authority"),
         ("core/daimon/core/turn/contained_dispatch.py", "_deciding", "authority"),
-        ("adapters/mcp/daimon/adapters/mcp/contained_access.py", "decide_contained", "authority"),
+        ("core/daimon/core/contained_run.py", "authority", "authority_or_unread"),
+        # The server alone tells a read that failed from a no.
+        (
+            "adapters/mcp/daimon/adapters/mcp/contained_access.py",
+            "decide_contained",
+            "authority_or_unread",
+        ),
         ("core/daimon/core/mcp_auth.py", "mint_agent_mcp_token", "contained_tool_policy"),
     }
 

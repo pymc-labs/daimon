@@ -13,8 +13,10 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,6 +24,8 @@ import discord
 import httpx
 import pytest
 from aiohttp import web
+from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core._models import (
     AgentDaimonToolAllowlist,
@@ -30,23 +34,44 @@ from daimon.core._models import (
     TenantAccessPolicyRecord,
 )
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-from daimon.core.config import DiscordSettings, SlackSettings
-from daimon.core.contained_run import LISTING_UNDECIDED
+from daimon.core.authz import Surface
+from daimon.core.config import DiscordSettings, McpSettings, Settings, SlackSettings
+from daimon.core.connector_relay import relay_url
+from daimon.core.contained_run import LISTING_UNDECIDED, ContainedGrant, ContainedRun, RunIdentity
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.execution_grant import current_execution, current_routine_start_private
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL
+from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.private_job import PRIVATE_DAIMON_TOOLS
+from daimon.core.scope import ResolvedConfig
 from daimon.core.stores.audience_facts import retire_facts
 from daimon.core.stores.connections import ToolNote, forget_listed, note_tools, set_level
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
+from daimon.core.turn.prepare import DEFAULT_MA_CAPABILITIES, ProviderPreparationRequest
+from daimon.core.turn.template_mcp import TemplateMCPCredential
+from daimon.core.turn_origin import execution_origin
 from daimon.testing.asgi import mcp_session
-from daimon.testing.builders import set_routine_private
+from daimon.testing.builders import plain_turn_deps, set_routine_private
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
+from daimon.testing.shared_helpers import door_settings
+from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+from mux.contracts.ids import ChannelRef, ModelRef, Scope
+from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.errors import ScopeViolation
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from packages.adapters.mcp.tests.test_door_relay import PrivateRun, private_run
 from packages.adapters.mcp.tests.test_door_relay import call_log as call_log
@@ -55,11 +80,17 @@ from packages.adapters.mcp.tests.test_door_relay import wire as wire
 from packages.adapters.mcp.tests.tools import test_channel_tidy_discord as fake
 
 from .stores.test_discord_raw_facts import GENERAL, GUILD
+from .test_contained_entrances import (
+    _watch_run as watch_run,  # pyright: ignore[reportPrivateUsage]
+)
+from .test_contained_entrances import provider_agent, save_local_agent
 from .test_door_decision import AGENT, ReadSetup
 from .test_door_decision import read_setup as read_setup
 from .test_signed_evidence import ASKER, TEAM
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
+from .turn.conformance_support import admission
+from .turn.test_run_prepared_turn import with_invocation
 
 _THREAD, _CONVERSATION, _JOB = "720000000000000077", "sesn_example", str(uuid.UUID(int=7))
 _SAID = "The kettle is on."
@@ -103,7 +134,8 @@ _DISCORD = frozenset(
     }
 )  # fmt: skip
 # What the place lacks | the tools that then do nothing whatever they are asked, so are not
-# listed and refuse. Every other tool of the table still runs.
+# listed and refuse. Every other tool of the table still runs, and is listed unless the state
+# leaves the list undecided.
 _LACKS: dict[str, frozenset[str]] = {
     "nothing": frozenset(),
     "a running connection": frozenset({"use_tool"}),
@@ -337,7 +369,21 @@ async def test_in_each_named_state_a_tool_is_hidden_only_where_an_ordinary_run_g
         relay = run.app
         # The whole app has no signing key, so its `use_tool` reaches nothing.
         on_the_relay = _ON_THE_RELAY - ({"use_tool"} if lacks == "a signing key" else set())
-        offered = {app: await _listed(app, run.contained) for app in (whole, relay)}
+        lists = [
+            (await mcp_session(app, token=run.contained, method="tools/list"))["result"]
+            for app in (whole, relay)
+        ]
+        # A tool whose own check could not be read leaves the whole list undecided.
+        undecided = lacks == "a readable access policy"
+        said = {"_meta": {LISTING_UNDECIDED: "read"}} if undecided else {}
+        assert [
+            {key: value for key, value in answer.items() if key != "tools"} for answer in lists
+        ] == [said, said]
+        offered = {
+            app: {tool["name"] for tool in answer["tools"]}
+            for app, answer in zip((whole, relay), lists, strict=True)
+        }
+        assert not undecided or offered == {whole: set(), relay: set()}
         answers = dict[str, dict[str, tuple[bool, str]]]()
         for bearer in (run.contained, run.ordinary):
             told = answers[bearer] = {}
@@ -350,7 +396,10 @@ async def test_in_each_named_state_a_tool_is_hidden_only_where_an_ordinary_run_g
         wrong, refused = dict[str, tuple[bool, tuple[bool, str], tuple[bool, str]]](), set[str]()
         for tool, (_, words) in CALLS.items():
             (done, said), (did, heard) = contained[tool], ordinary[tool]
-            listed = tool in offered[relay if tool in on_the_relay else whole]
+            # A call is decided for its own tool, so the others still run without a list.
+            listed = (
+                done if undecided else tool in offered[relay if tool in on_the_relay else whole]
+            )
             if tool in _LACKS[lacks] or words is None:
                 empty = (lacks, tool) in _EMPTY and (did, heard) == (True, "")
                 denied = not did and _ordinary_words(lacks, tool) in heard
@@ -381,7 +430,7 @@ async def test_in_each_named_state_a_tool_is_hidden_only_where_an_ordinary_run_g
         # The skill calls ran on the relay's app, which is set up apart and always has a key. The
         # whole app without one offers neither tool.
         loaders = {"load_skill", "list_loadable_skills"} & offered[whole]
-        assert len(loaders) == (0 if keyless or lacks == "a skill" else 2)
+        assert len(loaders) == (0 if keyless or undecided or lacks == "a skill" else 2)
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
@@ -564,6 +613,240 @@ async def test_a_list_holds_the_tools_or_the_reason_there_are_none(
         async with run.setup.sessions.begin() as session:
             await set_routine_private(session, run.routine_id, private=False)
         assert await listing() == {"tools": [], "_meta": {LISTING_UNDECIDED: "turn"}}
+
+
+def _credential_of(
+    run: RunIdentity,
+    grant: ContainedGrant,
+    *,
+    agent: BetaManagedAgentsAgent,
+    client: AsyncAnthropic,
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    sender: str,
+    relay: DmRoutineRelay | None = None,
+) -> tuple[ContainedHold, TemplateMCPCredential]:
+    """The run's own credential, as its turn makes it: the request names the run's place."""
+    place, platform = run.channel_id, run.platform
+    assert place is not None and platform is not None
+    revision = ConfigRevision.create(
+        ChannelRef(tenant_id=str(run.tenant_id), platform=platform, channel_id=place),
+        1,
+        resolve_default(
+            BackendConfig(
+                backend=PERSISTENT_WORKSPACE.provider,
+                profile=PERSISTENT_WORKSPACE.profile_id,
+                model="gpt-6-luna",
+            )
+        ),
+    )
+    admitted = with_invocation(
+        replace(
+            admission(),
+            account_id=run.account_id,
+            agent=agent,
+            backend_revision=revision,
+            origin_channel_id=place,
+            origin_thread_id=place,
+            private_dm_id=None if relay is None else place,
+            dm_routine_relay=relay,
+            config=ResolvedConfig(
+                agent_name=agent.name, environment_name="example", responder_ma_agent_id=agent.id
+            ),
+        ),
+        run.tenant_id,
+        human=False,
+        external_user_id=sender,
+        channel_id=place,
+        thread_id=place,
+    )
+    assert admitted.grant is not None
+    subject = replace(
+        admitted.grant, surface=Surface.DM, is_dm=True, public_thread=False, act_for_creator=True
+    )
+    request = ProviderPreparationRequest(
+        deps=plain_turn_deps(
+            client,
+            sessions,
+            settings=settings,
+            mcp=settings.mcp,
+            public_url=str(settings.mcp.public_url),
+        ),
+        admission=replace(admitted, grant=subject),
+        scope=Scope(
+            tenant_id=str(run.tenant_id),
+            account_id=str(run.account_id),
+            principal_id="turn",
+            authorization_id="turn",
+        ),
+        tenant_id=run.tenant_id,
+        platform=platform,
+        external_user_id=sender,
+        thread_id=place,
+        session_account_id=run.account_id,
+        reuse_existing=False,
+        capabilities=DEFAULT_MA_CAPABILITIES,
+        transfer=None,
+        deadline=datetime.now(UTC) + timedelta(seconds=60),
+        now=lambda: datetime.now(UTC),
+    )
+    hold = ContainedHold(run, VerifiedGrant(grant))
+    credential = TemplateMCPCredential(
+        request, request.scope, label=OPENAI_TEMPLATE_MCP_LABEL, contained=hold
+    )
+    credential.catalogue = frozenset(grant.daimon_tools)
+    return hold, credential
+
+
+def _served_by(monkeypatch: pytest.MonkeyPatch, app: Any) -> None:
+    """The turn reads its credential's tool list from `app`, as it stands then."""
+
+    async def served(call: httpx.Request) -> httpx.Response:
+        body = json.loads(call.content)
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        result: object = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "serverInfo": {"name": "offline", "version": "1"},
+        }
+        if body["method"] == "tools/list":
+            token = call.headers["Authorization"].removeprefix("Bearer ")
+            result = (await mcp_session(app, token=token, method="tools/list"))["result"]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    edge = partial(httpx.AsyncClient, transport=httpx.MockTransport(served))
+    monkeypatch.setattr(httpx, "AsyncClient", edge)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("made", ["in-the-turn", "while-preparing"])
+async def test_what_was_listed_to_a_run_is_what_its_own_credential_opens(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    monkeypatch: pytest.MonkeyPatch,
+    made: str,
+) -> None:
+    """A data server and a skill open only to a credential bound to its turn."""
+    loaders = {"load_skill", "list_loadable_skills"}
+    async with private_run(read_setup, signed_call, wire, call_log) as run:
+        run.settings.tool_safety = ToolSafetyPolicy(enabled=True, agent_rules=True)
+
+        _served_by(monkeypatch, run.app)
+        agent, room = run.live.agent, run.setup.room
+        assert agent is not None
+        hold, credential = _credential_of(
+            RunIdentity(
+                "private_job",
+                run.execution,
+                room.tenant_id,
+                room.caller.person,
+                run.agent_id,
+                run.setup.origin.thread_id,
+                "discord",
+            ),
+            run.grant,
+            agent=agent,
+            client=run.live.client,
+            sessions=run.setup.sessions,
+            settings=run.settings,
+            sender=ASKER,
+            relay=run.relay,
+        )
+        own, agent_id = str(run.settings.mcp.public_url), run.access.claims["chat_agent_id"]
+        fire = current_execution.set((run.routine_id, run.execution))
+        private = current_routine_start_private.set(True)
+        try:
+            if made == "while-preparing":
+                await credential.mint(own, agent_id=uuid.UUID(agent_id))
+                assert hold.listed == frozenset()
+            with execution_origin(run.setup.origin.id):
+                token = await credential.mint(own, agent_id=uuid.UUID(agent_id))
+        finally:
+            current_routine_start_private.reset(private)
+            current_execution.reset(fire)
+        assert hold.listed == {"use_tool"} | loaders
+        assert await _listed(run.app, token) == hold.listed
+        assert await run.read(token) == (True, 1)
+        await credential.finalize()
+
+
+@pytest.mark.parametrize("delivery", ["dm", "new_thread", "thread"])
+async def test_a_watch_report_gets_its_credential_only_in_its_own_turn(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+) -> None:
+    """Its conversation says where it is delivered, so nothing decides it before its turn runs.
+    It is offered no tool of Daimon's: its list is empty, and decided."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    agent_id, source_url = "dm_agent_bound", "https://records.example.test/mcp"
+    own = "https://x/mcp"
+    settings = door_settings("records").model_copy(
+        update={
+            "mcp": McpSettings(jwt_secret=SecretStr("c" * 32), public_url=HttpUrl(own)),
+            "tool_safety": ToolSafetyPolicy(enabled=True, agent_rules=True),
+        }
+    )
+    spec = AgentSpec(
+        name="bound",
+        model=ModelRef(provider="selfhosted", id="model"),
+        tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
+        mcp_servers=(MCPConnection(name="records", url=source_url),),
+    )
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform=tenant.platform, external_id="42", tenant=tenant, account=account
+        )
+        await save_local_agent(session, tenant.id, agent_id, spec)
+        wake, place, origin_id = await watch_run(
+            session, tenant.id, account.id, tenant.platform, datetime.now(UTC), delivery
+        )
+    relayed, reads = str(relay_url(own, "records")), frozenset({"get_summary"})
+    grant = ContainedRun(
+        "watch_report", frozenset(), frozenset(), (), (("records", relayed),), (("records", reads),),
+        agent_id=agent_id, own_url=own, definition_urls=(("records", source_url),),
+    ).granted(
+        spec.model_copy(
+            update={
+                "mcp_servers": (
+                    MCPConnection(
+                        name="records", url=relayed, tool_policy={"allowed_tools": [*reads]}
+                    ),
+                )
+            }
+        )
+    )  # fmt: skip
+    client = no_agents()
+    app = create_mcp_app(settings=settings, sessionmaker=db_session_factory, anthropic=client)
+    _served_by(monkeypatch, app)
+    hold, credential = _credential_of(
+        RunIdentity("watch_report", wake, tenant.id, account.id, agent_id, place, tenant.platform),
+        grant,
+        agent=provider_agent(agent_id, tenant.id),
+        client=client,
+        sessions=db_session_factory,
+        settings=settings,
+        sender="42",
+    )
+    derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
+    with (
+        capture_logs() as logs,
+        pytest.raises(ScopeViolation, match="invalid scoped MCP credential"),
+    ):
+        await credential.mint(own, agent_id=derived)
+    undecided = [each for each in logs if each["event"] == "template_mcp.listing_undecided"]
+    assert [each["reason"] for each in undecided] == ["turn"]
+    with execution_origin(origin_id):
+        token = await credential.mint(own, agent_id=derived)
+    assert hold.listed == frozenset()
+    answer = await mcp_session(app, token=token, method="tools/list")
+    assert answer["result"] == {"tools": []}
+    await credential.finalize()
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)

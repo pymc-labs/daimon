@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import io
 import json
 import os
+import re
 import tarfile
 import uuid
 from dataclasses import replace
@@ -27,7 +29,7 @@ import httpx
 import jwt
 import pytest
 from daimon.core.errors import TurnError
-from daimon.core.mcp_auth import token_jti
+from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, token_jti
 from daimon.core.stores import mux_state
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -43,6 +45,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import ScopeViolation
+from sqlalchemy import event
 from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
@@ -1242,6 +1245,165 @@ async def test_a_template_without_mcp_capability_still_drops_tools(template, tmp
         "runs without it"
     )
     assert not selected.target_spec.mcp_servers, "nothing of the MCP reaches the provider"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_an_ordinary_turns_credential_is_listed_once_and_bound_after(template, monkeypatch):
+    """Every statement and every call to the server, in order: made while the turn is prepared,
+    bound when it runs, and ended. What is done more for a contained run never reaches it, and
+    the credential has nothing to report."""
+    from daimon.core.turn.template_mcp import TemplateMCPCredential, consented_catalogue
+    from daimon.core.turn.unattended import provider_origin
+    from daimon.core.turn_origin import execution_origin
+    from structlog.testing import capture_logs
+
+    request, *_ = template
+    selected, _ = await _prepared(request)
+    credential = TemplateMCPCredential(request, request.scope, label=NO_CONFIRMATION_LABEL)
+    credential.catalogue = consented_catalogue(selected.source, selected.target_spec)
+    done: list[str] = []
+    # The server answers in this task too, and what it writes to the audit comes from another.
+    turn, serving = asyncio.current_task(), 0
+    original = httpx.MockTransport.handle_async_request
+
+    async def served(self, call):
+        nonlocal serving
+        done.append(json.loads(call.content)["method"])
+        serving += 1
+        try:
+            return await original(self, call)
+        finally:
+            serving -= 1
+
+    def noted(_connection, _cursor, statement, *_rest):
+        if not serving and asyncio.current_task() is turn:
+            named = re.findall(r"(?s)^(INSERT INTO|UPDATE|SELECT)(?:.*?\sFROM)? (\w+)", statement)
+            done.extend(" ".join(each) for each in named)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", served)
+    with capture_logs() as logs:
+        async with provider_origin(
+            request.deps.sessionmaker,
+            request.admission,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+            attended=True,
+        ) as origin:
+            engine = request.deps.sessionmaker.kw["bind"].sync_engine
+            event.listen(engine, "before_cursor_execute", noted)
+            reference, own = _connection(selected).credential_ref, "https://mcp.invalid/mcp"
+            try:
+                first = await credential.resolve(request.scope, reference, own)
+                done.append("given")
+                credential.start_turn(False)
+                with execution_origin(origin.id):
+                    bound = [
+                        await credential.resolve(request.scope, reference, own) for _ in range(2)
+                    ]
+                done.append("bound")
+                await credential.finalize()
+            finally:
+                event.remove(engine, "before_cursor_execute", noted)
+    assert [each for each in logs if each["event"].startswith("template_mcp.")] == []
+    assert done == [
+        "SELECT accounts",
+        "INSERT INTO mcp_tokens",
+        "SELECT accounts",
+        "SELECT mcp_tokens",
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "given",
+        "SELECT turn_origins",
+        "SELECT pg_advisory_xact_lock",
+        "UPDATE turn_origins",
+        "UPDATE turn_origins",
+        "bound",
+        "SELECT mcp_tokens",
+        "UPDATE mcp_tokens",
+        "SELECT mcp_tokens",
+    ]
+    assert bound[0] == bound[1] != first
+    claims = [jwt.decode(each, options={"verify_signature": False}) for each in (first, bound[0])]
+    assert claims[1] == claims[0] | {"chat_session_id": str(origin.id)}
+
+
+class _Together:
+    """The real database; the first `callers` transactions end at once."""
+
+    def __init__(self, sessions, callers: int) -> None:
+        self._sessions, self._all = sessions, asyncio.Event()
+        self._begun, self._open = iter(range(callers)), callers
+
+    def __call__(self):
+        return self._sessions()
+
+    @contextlib.asynccontextmanager
+    async def begin(self):
+        counted = next(self._begun, None) is not None
+        async with self._sessions.begin() as session:
+            yield session
+        if counted:
+            self._open -= 1
+            if not self._open:
+                self._all.set()
+            await self._all.wait()
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_two_first_mints_at_once_renew_the_credential_the_turn_ends(template, monkeypatch):
+    """The second one replaces the first before its renewal took a step: what is renewed is the
+    credential that the turn owns now and revokes at its end, never the other."""
+    from daimon.core.turn import template_mcp
+
+    request, *_ = template
+    selected, _ = await _prepared(request)
+    together = replace(request.deps, sessionmaker=_Together(request.deps.sessionmaker, 2))
+    credential = template_mcp.TemplateMCPCredential(
+        replace(request, deps=together), request.scope, label=NO_CONFIRMATION_LABEL
+    )
+    credential.catalogue = template_mcp.consented_catalogue(selected.source, selected.target_spec)
+    credential.start_turn(False)
+    reference, own = _connection(selected).credential_ref, "https://mcp.invalid/mcp"
+
+    def lists_the_catalogue(call: httpx.Request) -> httpx.Response:
+        body = json.loads(call.content)
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        result = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "serverInfo": {"name": "offline", "version": "1"},
+        }
+        if body["method"] == "tools/list":
+            tools = sorted(credential.catalogue)
+            result = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in tools]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    edge = functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(lists_the_catalogue))
+    monkeypatch.setattr(httpx, "AsyncClient", edge)
+
+    async def rows():
+        async with request.deps.sessionmaker() as db:
+            return [await get_mcp_token(db, jti=token_jti(token)) for token in tokens]
+
+    async def renewing():
+        return any(row.renewed_until for row in await rows())
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+            tokens = await asyncio.gather(
+                *(credential.resolve(request.scope, reference, own) for _ in range(2))
+            )
+            assert await eventually(renewing)
+    finally:
+        await credential.finalize()
+    minted = await rows()
+    renewed = [row.jti for row in minted if row.renewed_until]
+    assert renewed == [row.jti for row in minted if row.revoked_at]
+    assert len({row.jti for row in minted}) == 2 and len(renewed) == 1
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
