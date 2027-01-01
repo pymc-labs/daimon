@@ -10,6 +10,7 @@ from typing import Final, Literal
 from daimon.core.github_connect_cards import ConnectCard
 from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.github_access_requests import AccessRequest
+from daimon.core.stores.github_request_choices import WAITING_TEXT, AdminChoices
 
 _HEADED_SERVER: Final = re.compile(r"### .*\nServer: (.+)")
 _FOOTER_SERVER: Final = re.compile(r"-# Server: (.+)")
@@ -26,6 +27,13 @@ class RequestCard:
     secondary: tuple[str, ...] = ()
     #: Whether `text` itself names the repos: whoever writes it says so.
     names_repos: bool = False
+
+    @property
+    def public_text(self) -> str:
+        """What the card says in a Discord thread, where everyone reads it."""
+        if self.names_repos:
+            return "GitHub request\nOnly the requester can use this card."
+        return self.text
 
 
 @dataclass(frozen=True)
@@ -139,55 +147,69 @@ def slack_mrkdwn_escape(value: str) -> str:
 def requester_card(
     request: AccessRequest,
     *,
-    connected_names: tuple[str, ...],
-    asker_is_admin: bool,
+    choices: AdminChoices | None,
     needs_more_ability: bool = False,
-    ability: Literal["read", "write"],
     admin_status: Literal["unseen", "recent", "unavailable"] | None = None,
     in_dm: bool = False,
 ) -> RequestCard:
-    """A name is shown only after a caller proved it is connected here, or in the asker's own
-    direct message."""
+    """The asker's own card. `choices` is what they can decide themselves; None for an asker who
+    is no admin. A repo is named only where `choices` names it, or in their direct message."""
+    cancel = ("Cancel request",)
     if request.status == "waiting_github":
-        return RequestCard("Waiting for GitHub confirmation.", None, ("Cancel request",))
-    if not asker_is_admin:
-        if admin_status == "unseen":
-            return RequestCard(
-                "No admin can see this channel. Ask an admin to run /github.",
-                None,
-                ("Cancel request",),
-            )
-        if admin_status == "recent":
-            return RequestCard(
-                "The request was posted without notifying an admin.",
-                None,
-                ("Cancel request",),
-            )
-        if request.admin_notified_at is None:
-            return RequestCard(
-                NO_ADMIN_TEXT,
-                None,
-                ("Cancel request",),
-            )
-        return RequestCard(
+        return RequestCard(WAITING_TEXT, None, cancel)
+    if choices is not None:
+        return _admin_card(request, choices, needs_more_ability=needs_more_ability, in_dm=in_dm)
+    if admin_status == "unseen":
+        text = "No admin can see this channel. Ask an admin to run /github."
+    elif admin_status == "recent":
+        text = "The request was posted without notifying an admin."
+    elif request.admin_notified_at is None:
+        text = NO_ADMIN_TEXT
+    else:
+        text = (
             "An admin has been asked to allow GitHub access.\n"
-            "Your request continues when access is ready.",
-            None,
-            ("Cancel request",),
+            "Your request continues when access is ready."
         )
-    shown = connected_names or (tuple(request.repo_names) if in_dm else ())
-    name = ", ".join(shown) if shown else "a repo that isn't connected yet"
-    if needs_more_ability and connected_names:
+    return RequestCard(text, None, cancel)
+
+
+def _admin_card(
+    request: AccessRequest, choices: AdminChoices, *, needs_more_ability: bool, in_dm: bool
+) -> RequestCard:
+    if choices.closed is not None:
+        return RequestCard(choices.closed, None)
+    if choices.adds is None and not in_dm:
+        # Without the repo's name, so that a thread can show the reason too.
+        text = f"{request.agent_name} needs GitHub access\n{choices.note}"
+        return RequestCard(text, None, ("Cancel request",))
+    shown = choices.names
+    if in_dm and len(shown) < len(request.repo_names):
+        shown = tuple(request.repo_names)
+    parts = list(shown)
+    if not in_dm and choices.unconnected:
+        some = choices.unconnected
+        parts.append(
+            "a repo that isn't connected yet" if some == 1 else f"{some} repos not connected yet"
+        )
+    if not in_dm and choices.own_only:
+        some = choices.own_only
+        parts.append(f"{'a repo' if some == 1 else f'{some} repos'} connected for this agent only")
+    name = ", ".join(parts) or "this repo"
+    if choices.adds == "approve" and needs_more_ability:
         title = f"Let {request.agent_name} open issues and pull requests in {name}?"
         action = "Allow"
     else:
         title = f"Let {request.agent_name} use {name}?"
-        action = (
-            ("Add repos" if len(connected_names) > 1 else "Add repo")
-            if connected_names
-            else "Connect and add"
-        )
-    detail = "The agent can read and change the repo."
-    if not connected_names:
-        detail = "GitHub will ask someone who manages it to confirm.\n" + detail
-    return RequestCard(f"{title}\n{detail}", action, ("Cancel request",), names_repos=bool(shown))
+        action = {
+            "approve": "Add repos" if len(choices.addable) > 1 else "Add repo",
+            "connect": "Connect and add",
+        }.get(choices.adds or "")
+    detail = [choices.read_only_line] if choices.read_only_line else []
+    if choices.adds == "connect":
+        detail.append("GitHub will ask someone who manages it to confirm.")
+    if action is None:
+        detail.append(choices.note or "")
+    elif not choices.read_only:
+        detail.append("The agent can read and change the repo.")
+    text = "\n".join([title, *detail])
+    return RequestCard(text, action, ("Cancel request",), names_repos=bool(shown))

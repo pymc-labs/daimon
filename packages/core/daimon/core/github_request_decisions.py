@@ -1,7 +1,7 @@
 """An admin's decision on a GitHub access request, shared by every chat platform.
 
-The platform checks who clicked and renders its own screens; this does the
-write and says what the requester's card should now show.
+The platform checks who clicked, and only then asks `review` what to show or makes the decision;
+it renders its own screens. Both rest on `admin_choices`.
 """
 
 from __future__ import annotations
@@ -12,10 +12,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import httpx
 import structlog
+from anthropic import APIError, AsyncAnthropic
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
-from daimon.core.github_panel import connect_link, sync_connect_admin
+from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
+from daimon.core.github_panel import connect_link, safe_github_error, sync_connect_admin
 from daimon.core.github_request_cards import continuation_card_text
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
@@ -29,14 +32,20 @@ from daimon.core.stores.github_request_actions import (
 from daimon.core.stores.github_request_choices import (
     UNKNOWN_ADMIN_TEXT,
     WAITING_TEXT,
+    AdminChoices,
+    AgentState,
+    ConnectFirst,
     NotAnAdmin,
+    admin_choices,
 )
+from mux.errors import ProviderError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 DECLINED_TEXT = "An admin declined GitHub access for this request."
 EXPIRED_TEXT = "Stopped waiting for GitHub access. Ask again any time."
 RETRY_TEXT = "This request couldn't be saved just now. Try the button again."
+REVIEW_AGAIN_TEXT = "Review the request again to connect the repo."
 #: A safety stop for `write_requester_card`, which its docstring says is not reached.
 CARD_WRITES = 10
 
@@ -101,6 +110,8 @@ async def write_requester_card(
     sessionmaker: async_sessionmaker[AsyncSession],
     request_id: uuid.UUID,
     write: Callable[[RequesterUpdate], Awaitable[bool]],
+    *,
+    asks: bool = False,
 ) -> bool:
     """Let `write` put on the requester's card how the request stands, until that is what is saved.
 
@@ -110,7 +121,7 @@ async def write_requester_card(
     calling `write`. A failed write is not retried.
 
     An open request has no outcome, and only its first card knows who was asked: its card is left
-    alone. Answers whether anything was written."""
+    alone, unless `write` has a question for it (`asks`). Answers whether anything was written."""
     shown: RequesterUpdate | None = None
     for left in range(CARD_WRITES, -1, -1):
         async with sessionmaker() as session:
@@ -118,7 +129,7 @@ async def write_requester_card(
         if request is None:
             break
         update = requester_update(request, now=datetime.now(UTC))
-        if update.is_open or update == shown:
+        if update == shown or (update.is_open and not asks):
             break
         if not left:
             log.info("github_request.card_keeps_changing", status=request.status)
@@ -127,6 +138,67 @@ async def write_requester_card(
         else:
             shown = update
     return shown is not None
+
+
+async def agent_state(
+    anthropic: AsyncAnthropic | None,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    request: AccessRequest,
+) -> AgentState:
+    """Ask the agent's provider whether the request's agent still exists, before any lock."""
+    try:
+        live = await find_agent_by_derived_uuid(
+            anthropic,
+            tenant_id=request.tenant_id,
+            agent_id=request.agent_id,
+            records=sessionmaker,
+        )
+    except (APIError, ProviderError, httpx.HTTPError) as error:
+        log.info("github_request.agent_not_read", error=type(error).__name__)
+        return "unknown"
+    return "gone" if live is None or live.id != request.ma_agent_id else "there"
+
+
+async def choices_now(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    request_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    agent: AgentState = "unknown",
+) -> AdminChoices | None:
+    """What this admin can decide, from rows read now. None for a request that is gone."""
+    async with sessionmaker() as session:
+        request = await lookup_request(session, request_id=request_id)
+        if request is None:
+            return None
+        return await admin_choices(
+            session,
+            request,
+            account_id=account_id,
+            now=datetime.now(UTC),
+            agent=agent,
+        )
+
+
+async def review(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    anthropic: AsyncAnthropic | None,
+    *,
+    request: AccessRequest,
+    account_id: uuid.UUID | None,
+) -> AdminChoices | None:
+    """What to show an admin whom the platform has just confirmed."""
+    agent = await agent_state(anthropic, sessionmaker, request)
+    return await choices_now(
+        sessionmaker, request_id=request.id, account_id=account_id, agent=agent
+    )
+
+
+def refusal_text(error: ValueError, *, reviewed: bool) -> str:
+    """`error` for the admin who pressed. `reviewed`: from a review, which they can open again."""
+    if reviewed and isinstance(error, ConnectFirst):
+        return REVIEW_AGAIN_TEXT
+    return safe_github_error(error)
 
 
 async def decline(
@@ -143,11 +215,16 @@ async def approve_connected(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     account_id: uuid.UUID,
+    agent: AgentState,
 ) -> bool:
     """Grant a request whose repos are all connected. Raises `ValueError` with public text."""
     async with _decision_transaction(sessionmaker) as session:
         return await approve_connected_request(
-            session, tenant_id=tenant_id, request_id=request_id, account_id=account_id
+            session,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            account_id=account_id,
+            agent=agent,
         )
 
 
@@ -174,6 +251,7 @@ async def approve_with_connect(
     request_id: uuid.UUID,
     account_id: uuid.UUID,
     origin: ConnectOrigin,
+    agent: AgentState,
 ) -> tuple[str, bool]:
     """Record the approval and return the admin's GitHub connect link and whether it changed.
 
@@ -181,7 +259,11 @@ async def approve_with_connect(
     """
     async with _decision_transaction(sessionmaker) as session:
         changed = await approve_connection_request(
-            session, tenant_id=tenant_id, request_id=request_id, account_id=account_id
+            session,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            account_id=account_id,
+            agent=agent,
         )
         if not changed:
             return "", False

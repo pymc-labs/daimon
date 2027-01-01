@@ -86,7 +86,8 @@ from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
@@ -197,8 +198,11 @@ async def _saved_with_card(dm: Dm, result: GitHubRequestResult, message_id: str 
     assert (delivery.message_id if delivery else None) == message_id
 
 
-def admin(dm: Dm) -> None:
+async def admin(dm: Dm) -> None:
+    """The asker is an admin, whom the turn they write in stores as one."""
     dm.auth = replace(dm.auth, is_admin=True, is_platform_admin=True)
+    async with dm.runtime.session_factory.begin() as session:
+        await set_role(session, dm.auth.account_id, Role.ADMIN)
 
 
 async def connect(dm: Dm, *, granted: bool = False) -> None:
@@ -341,7 +345,7 @@ async def test_on_admin_gets_approval_card_and_failed_post_fallback(
 ) -> None:
     dm = person_dm
     await _on_admin_wait(dm, room=room)
-    admin(dm)
+    await admin(dm)
     first = await dm.ask()
     assert first.status == "waiting"
     if room:
@@ -522,7 +526,7 @@ async def test_on_admin_wait_in_a_dm_asks_nobody(
 
 
 async def test_an_admin_gets_one_card_that_names_the_server_and_the_repo(dm: Dm) -> None:
-    admin(dm)
+    await admin(dm)
     result = await dm.ask()
     assert (result.status, result.message) == ("waiting", ""), "the card says it all"
     assert list(dm.cards) == ["9101"]
@@ -534,7 +538,7 @@ async def test_an_admin_gets_one_card_that_names_the_server_and_the_repo(dm: Dm)
 
 
 async def test_an_admin_whose_server_has_the_repo_can_add_it_at_once(dm: Dm) -> None:
-    admin(dm)
+    await admin(dm)
     await connect(dm)
     await dm.ask()
     assert dm.buttons() == {"Add repo": "approve", "Cancel request": "cancel"}
@@ -754,9 +758,41 @@ async def test_a_card_that_could_not_be_posted_is_not_promised(dm: Dm, chat: Any
     chat.member = 10007  # Maya left the server
     result = await dm.ask()
     assert result.message == f"I haven't asked an admin. {STEP}"
-    admin(dm)
+    await admin(dm)
     assert "couldn't show you the GitHub card" in (await dm.ask()).message
     assert dm.cards == {}
+
+
+@pytest.mark.parametrize("room", [False, True])
+async def test_an_admin_is_answered_when_the_reads_for_their_card_fail(
+    person_dm: Dm, chat: Any, room: bool
+) -> None:
+    """The database refuses one read, after the request is saved."""
+    dm = person_dm
+    if room:
+        await _on_admin_wait(dm, room=True)
+        chat.type = 11
+    await admin(dm)
+    engine = dm.runtime.session_factory.kw["bind"].sync_engine
+    failed: list[str] = []
+
+    def fails_once(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "FROM agent_github_grant_drafts" in statement and not failed:
+            failed.append(statement)
+            raise OperationalError(statement, {}, Exception("the connection is gone"))
+
+    event.listen(engine, "before_cursor_execute", fails_once)
+    try:
+        result = await dm.ask()
+    finally:
+        event.remove(engine, "before_cursor_execute", fails_once)
+    assert len(failed) == 1
+    assert (result.status, result.message) == (
+        "waiting",
+        "I couldn't show you the GitHub card. Run /github connect to add the repo.",
+    )
+    assert dm.cards == {}
+    await _saved_with_card(dm, result, None)
 
 
 async def test_a_person_who_must_link_github_gets_the_button_on_the_card(dm: Dm) -> None:
@@ -850,6 +886,7 @@ async def test_pairing_removed_during_last_request_lock_is_handled_after_admin_a
         tenant_id=dm.auth.tenant_id,
         request_id=first.request_id,
         account_id=admin_account.id,
+        agent="unknown",
     )
     async with dm.runtime.session_factory() as session:
         approved = await lookup_request(session, request_id=first.request_id)
@@ -1459,7 +1496,7 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
     assert first.request_id is not None
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     assert await request_status(dm, first.request_id) == "ready"
     # The turn the approval started asks again, which is a new request: the first is closed.
@@ -1520,7 +1557,7 @@ async def approved(dm: Dm) -> uuid.UUID:
     assert asked.request_id is not None
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=asked.request_id, account_id=await make_admin(dm),
+        request_id=asked.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     return asked.request_id
 
@@ -1586,7 +1623,7 @@ async def test_an_approval_closes_the_request_and_queues_its_work_once(
         )  # fmt: skip
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=asked.request_id, account_id=await make_admin(dm),
+        request_id=asked.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     assert await request_status(dm, asked.request_id) == "ready"
     assert await queued_work(dm) == {asked.request_id: "pending"}
@@ -1635,7 +1672,7 @@ async def test_the_turn_that_asked_does_not_start_or_repeat_work_an_approval_que
             )  # fmt: skip
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     cards = dict(dm.cards)
 
@@ -1675,7 +1712,7 @@ async def test_a_later_turns_other_work_in_the_repo_is_not_taken_for_a_repeat(
     await next_turn(dm)
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
 
     second = await dm.ask(work=HEADER)
@@ -1707,7 +1744,7 @@ async def test_a_request_that_a_later_turn_saved_again_is_that_turns_own(
     await connect_for(dm, agent="write")
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
 
     again = await dm.ask(work=HEADER)
@@ -1938,7 +1975,7 @@ async def test_only_a_message_after_the_approval_replaces_the_approved_work(
         approving = asyncio.create_task(
             approve_connected(
                 dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-                request_id=asked.request_id, account_id=admin_id,
+                request_id=asked.request_id, account_id=admin_id, agent="unknown",
             )
         )  # fmt: skip
         try:
@@ -2146,7 +2183,7 @@ async def test_a_request_that_the_release_before_queued_is_finished(
     elif met_by == "approval":
         assert not await approve_connected(
             dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-            request_id=first.request_id, account_id=admin_id,
+            request_id=first.request_id, account_id=admin_id, agent="unknown",
         )  # fmt: skip
     else:
         async with dm.runtime.session_factory.begin() as session:

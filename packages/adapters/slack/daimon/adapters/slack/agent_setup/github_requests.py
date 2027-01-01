@@ -568,6 +568,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 tenant_id=tenant_id,
                 request_id=request_id,
                 account_id=principal.account_id,
+                agent="unknown",
             )
         except ValueError as error:
             await refusal(error)
@@ -599,6 +600,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                     else None
                 ),
             ),
+            agent="unknown",
         )
     except ValueError as error:
         await refusal(error)
