@@ -114,6 +114,9 @@ class Reply:
         # nothing of this reply is kept for `took`.
         self.keeps_record = False
         self._settled = False
+        self._settling: asyncio.Task[None] | None = None
+        # Questions that outlived the bound of whoever asked.
+        self._given_up: list[asyncio.Task[Any]] = []
         self._confirmed: set[str] = set()
         self._refused: set[str] = set()
         self._resolving: dict[str, asyncio.Task[None]] = {}
@@ -141,7 +144,20 @@ class Reply:
         clients. Returns the posts and questions still under way, which the caller cancels
         and waits for."""
         self._closed = self._cut = True
-        return [t for t in (*self._offers.values(), *self._resolving.values()) if not t.done()]
+        return [*(post for post in self._offers.values() if not post.done()), *self._questions()]
+
+    def _questions(self) -> list[asyncio.Task[Any]]:
+        settling = () if self._settling is None else (self._settling,)
+        return [task for task in (*settling, *self._resolving.values()) if not task.done()]
+
+    def give_up(self) -> None:
+        """Note that the questions under way outlived the bound of whoever asked."""
+        self._given_up = self._questions()
+
+    @property
+    def stuck(self) -> bool:
+        """Whether a question somebody gave up still has not ended. What it learns counts."""
+        return any(not question.done() for question in self._given_up)
 
     def open(
         self,
@@ -297,6 +313,26 @@ class Reply:
                 await self.decide(key, first if isinstance(first, str | None) else "unknown")
         finally:
             self._settled = True
+
+    async def settle_within(self, seconds: float) -> None:
+        """Settle in a task of this reply, and wait for that at most `seconds`. Then, or when
+        the caller is cancelled, it is cancelled and not waited for: a call in it can ignore
+        that. Until it ends, whoever settles this reply again waits for the same task."""
+        self._closed = True  # In this step: an offer that has not posted yet must not any more.
+        settling = self._settling
+        if settling is None or settling.done():
+            settling = self._settling = asyncio.get_running_loop().create_task(self.settle())
+            settling.add_done_callback(lambda task: task.cancelled() or task.exception())
+        try:
+            await asyncio.wait({settling}, timeout=seconds)
+        finally:
+            if not settling.cancelling():  # A second cancel would only break its clean-up off.
+                settling.cancel()
+
+    async def settling_ended(self) -> None:
+        """Wait for a settling that was given up (`settle_within`), and do not cancel it."""
+        if self._settling is not None and not self._settling.done():
+            await asyncio.wait({self._settling})
 
     async def decide(self, key: str, state: str | None) -> None:
         """Ask until the offer's answer is final; a resend of the same key is safe."""
@@ -520,8 +556,12 @@ async def offer_for_answer(
 
 
 async def settle(reply: Reply | None) -> None:
-    """Settle a turn's reply, bounded; `took` decides an offer it left undecided."""
+    """Settle a turn's reply, bounded; `took` decides an offer it left undecided. Where the
+    reply keeps its record, a call that ignores its cancel does not hold the turn either."""
     if reply is None:
+        return
+    if reply.keeps_record:
+        await reply.settle_within(SETTLE_S)
         return
     with contextlib.suppress(Exception):
         await asyncio.wait_for(reply.settle(), SETTLE_S)

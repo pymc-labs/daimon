@@ -181,16 +181,19 @@ class _Calls:
 
     async def within[T](self, seconds: float | None, work: Awaitable[T]) -> T:
         """The call's result. One that takes longer, or whose waiter is cancelled, is
-        cancelled and not awaited: it can hang while it closes. A call cancelled by anyone
-        else failed, which is not a cancel of its waiter."""
+        cancelled and not awaited: it can hang while it closes. Only the former raises
+        `TimeoutError` here. A call cancelled by anyone else raises `ConnectionAbortedError`:
+        it failed, which is not a cancel of its waiter and says nothing of the time."""
         task = self.start(work)
         try:
             await asyncio.wait({task}, timeout=seconds)
         finally:
-            answered = task.done() and not task.cancelled()
+            ended = task.done()
             _cancel(task)
-        if not answered:
+        if not ended:
             raise TimeoutError("no answer in time")
+        if task.cancelled():
+            raise ConnectionAbortedError("the call was cancelled by somebody else")
         return task.result()
 
     def close(self) -> None:
@@ -368,11 +371,17 @@ class _Shared[Thread: Hashable, Message]:
         await self.read(reply, ask)
 
     def _settle(self, reply: steering.Reply) -> asyncio.Future[None]:
-        """End a reply once for all who ask about its offers, however many do."""
+        """End a reply once for all who ask about its offers, however many do. That is over
+        when its calls are: one that hears its cancel can need a moment more to end, and only
+        the bound of whoever asks can tell it from one that does not."""
         if (settling := self._settling.get(reply)) is None:
-            settling = self._settling[reply] = self.questions.start(steering.settle(reply))
+            settling = self._settling[reply] = self.questions.start(self._end(reply))
             settling.add_done_callback(lambda _: self._settling.pop(reply, None))
         return settling
+
+    async def _end(self, reply: steering.Reply) -> None:
+        await steering.settle(reply)
+        await reply.settling_ended()
 
     async def read(self, reply: steering.Reply, ask: Ask[Thread]) -> None:
         try:
@@ -396,8 +405,7 @@ class _Shared[Thread: Hashable, Message]:
         messages that may run. An undecided one, or one whose write failed, stays.
 
         A question can ignore its cancel. So the wait for it has a bound of its own, and its
-        reply is asked nothing more here: whoever waits behind it must not wait for it."""
-        stuck: set[steering.Reply] = set()
+        reply is asked nothing more until it ends: whoever waits behind it waits for it once."""
         for entry in entries:
             if not live():
                 return
@@ -405,19 +413,19 @@ class _Shared[Thread: Hashable, Message]:
                 continue
             ask = self.asks[entry.key]
             try:
-                if ask.result is None and (reply := ask.reply) is not None:
+                ask.learn_known()
+                if (reply := ask.reply) is not None and not reply.stuck:
                     try:
-                        if reply not in stuck:
-                            await calls.within(self.settle_s, self.look_up(reply, ask))
-                    except TimeoutError as error:
-                        stuck.add(reply)
+                        await calls.within(self.settle_s, self.look_up(reply, ask))
+                    except (TimeoutError, ConnectionAbortedError) as error:
+                        if isinstance(error, TimeoutError):  # Only time says that it is stuck.
+                            reply.give_up()
                         _failed("resolve", error, entry.key)
+                        ask.learn_known()  # Settling may have learned it before another offer hung.
                     if not live():
                         return
                     if not _has(offered, entry):  # Let go of meanwhile: the pass has the row.
                         continue
-                    if reply in stuck:  # Settling may have learned it before another offer hung.
-                        ask.learn_known()
                 if ask.result == "taken":
                     if not ask.recorded:
                         await self.record(calls, ask)
@@ -829,10 +837,10 @@ class Leaving[Thread: Hashable, Message]:
         shared = self._shared
         ask = shared.asks[entry.key]
         ask.learn_known()
-        if ask.reply is not None:
+        if ask.reply is not None and not ask.reply.stuck:
             try:
                 await self._calls.within(shared.say_s, shared.look_up(ask.reply, ask))
-            except TimeoutError as error:
+            except (TimeoutError, ConnectionAbortedError) as error:
                 _failed("resolve", error, entry.key)
                 ask.learn_known()  # Settling may have learned it before another offer hung.
         if ask.result is not None:

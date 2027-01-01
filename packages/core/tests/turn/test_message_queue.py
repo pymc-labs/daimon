@@ -1068,24 +1068,32 @@ async def test_a_record_that_failed_is_repeated_and_the_message_never_runs(
     await clock.finish(w.assert_rows({A: CARD, B: TAKEN}))
 
 
+@pytest.mark.parametrize("error", [ZeroDivisionError, asyncio.CancelledError])
 async def test_a_lookup_that_raises_costs_the_other_offers_nothing(
-    w: World, clock: StoppedClock, monkeypatch: pytest.MonkeyPatch
+    w: World, clock: StoppedClock, monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
 ) -> None:
+    """Nor does one that somebody else cancelled, also while another question to the same reply
+    is under way: only a question out of time says that its reply is stuck."""
     task = await w.busy()
     await w.offered(b)
     await w.offered(c)
-    w.answers.update(b=ENDED, c=ENDED)
-    assert w.reply is not None
-    real = w.reply.resolve
+    w.answers.update(b="unknown", c="unknown")
+    reply = w.reply
+    assert reply is not None
+    real = reply.resolve
+    about_c: list[asyncio.Task[steering.Status]] = []
 
     async def resolve(key: str) -> steering.Status:
         if key == "b":
-            raise ZeroDivisionError
+            about_c.append(asyncio.create_task(real("c")))
+            await asyncio.sleep(0)
+            raise error
         return await real(key)
 
-    monkeypatch.setattr(w.reply, "resolve", resolve)
+    monkeypatch.setattr(reply, "resolve", resolve)
     w.paused["a"].set()
-    await w.spend(clock, until(lambda: "c" in w.composed))
+    await w.spend(clock, until(lambda: reply.settled))
+    w.answers.update(b=ENDED, c=ENDED)
     await w.spend(clock, task)
     monkeypatch.undo()
     assert w.composed[:2] == ["a", "c"]
@@ -1464,6 +1472,141 @@ async def test_a_reply_that_ignores_its_cancel_does_not_keep_the_next_message_wa
     await clock.finish(w.assert_rows({A: CARD, B: MARKED, C: CARD, D: CARD}))
     w.gate.set()
     await w.spend(clock, until(lambda: not old._resolving))
+
+
+@pytest.mark.parametrize("answers_late", [False, True])
+async def test_a_reply_that_is_stuck_is_waited_for_once(
+    w: World, clock: StoppedClock, answers_late: bool
+) -> None:
+    """The next turns are short, so B is still the queue's in each later round and at the
+    release: none of them waits again. An answer heard meanwhile counts."""
+    task = await clock.finish(w.busy())
+    await clock.finish(w.offered(b))
+    old = w.reply
+    assert old is not None
+    w.answers["b"] = "unknown"
+    e = Message(("s", "e"))
+    await clock.finish(w.put(C, e.key))
+    w.paused.update(c=asyncio.Event(), e=asyncio.Event())
+    assert w.add(c) == "added"
+    w.paused["a"].set()
+    await w.spend(clock, until(lambda: old.settled))
+    w.slow["post b"] = "stubborn"
+    await w.spend(clock, until(lambda: w.waiting_calls))
+    await clock.advance(30)
+    await clock.finish(until(lambda: "c" in w.up))
+    await clock.advance(1)
+    assert w.add(e) == "added"
+    w.paused["c"].set()
+    await clock.finish(until(lambda: "e" in w.up))
+    if answers_late:
+        w.answers["b"] = ENDED
+        w.gate.set()
+        await until(lambda: not old._resolving)
+    w.paused["e"].set()
+    await clock.finish(task)
+    await clock.finish(w.finished())
+    assert w.composed == ["a", "c", "e", *["b"] * answers_late]
+    assert w.ended_as == ({} if answers_late else {"b": ["left"]})
+    await clock.finish(
+        w.assert_rows({A: CARD, B: CARD if answers_late else MARKED, C: CARD, e.key: CARD})
+    )
+
+
+@pytest.mark.parametrize("stuck", ["end reply", "post b"])
+async def test_a_turn_whose_end_ignores_its_cancel_does_not_keep_the_thread(
+    w: World, clock: StoppedClock, stuck: str
+) -> None:
+    """The turn is over after its bound, and the drain waits for the call as long as for any
+    question. Then C runs, and the call that never ended is found at the close."""
+    task = await clock.finish(w.busy())
+    await clock.finish(w.put(B, C))
+    w.slow[stuck] = "stubborn"
+    offer = w.offer(b)
+    old = w.reply
+    assert old is not None
+    if stuck == "end reply":
+        assert await clock.finish(offer) == "offered"
+    else:
+        await until(lambda: w.waiting_calls)
+    w.paused["c"] = asyncio.Event()
+    assert w.add(c) == "added"
+    w.paused["a"].set()
+    await until(lambda: w.waiting_calls and old.closed)
+    await clock.advance(steering.SETTLE_S)
+    await clock.finish(until(lambda: old in w.queue._shared._settling))  # By the drain.
+    await clock.advance(29)
+    assert w.composed == ["a"]
+    await clock.advance(1)
+    await clock.finish(until(lambda: "c" in w.up))
+    w.paused["c"].set()
+    await clock.finish(task)
+    await clock.finish(w.finished())
+    assert w.ended_as == {"b": ["left"]}
+    await clock.finish(w.assert_rows({A: CARD, B: MARKED, C: CARD}))
+    closing = asyncio.create_task(w.queue.close(within_s=0))
+    with capture_logs() as logs:
+        await clock.advance(1)
+        await clock.finish(closing)
+    assert [line["event"] for line in logs] == ["message_queue.calls_stuck"]
+    before = len(w.order)
+    w.gate.set()
+    await until(lambda: old.settled and offer.done())
+    assert w.order[before:] == [stuck], "it starts nothing more"
+
+
+async def test_a_call_that_is_slow_to_end_costs_the_other_offers_nothing(
+    w: World, clock: StoppedClock
+) -> None:
+    """The drain ends the reply itself. B's post hears the cancel at the end's own bound, and
+    ends a moment later: then the reply is asked about C, which gets its turn."""
+    await clock.finish(w.put(A, B))
+    posts: list[asyncio.Task[Any]] = []
+
+    async def leaves_it_open(messages: list[Message], handed: Any) -> Collection[Key]:
+        assert not await w.hand_over(messages, handed)
+        await w.offered(c)
+        w.slow["post b"] = "slow to end"
+        posts.append(w.offer(b))
+        await until(lambda: w.waiting_calls)
+        del w.slow["post b"]
+        w.answers.update(b="unknown", c=ENDED)
+        return ()
+
+    w.instead["a"] = leaves_it_open
+    task = w.start(a)
+    await clock.finish(until(lambda: w.queue._shared._settling))
+    await clock.advance(steering.SETTLE_S)
+    await clock.advance(1)
+    w.gate.set()
+    await w.spend(clock, task)
+    assert w.composed == ["a", "c"]
+    await w.spend(clock, w.finished())
+    await clock.finish(w.assert_rows({A: CARD, B: MARKED, C: CARD}))
+    assert await posts[0] == "queued"
+
+
+async def test_what_a_reply_knows_is_used_before_it_is_asked(w: World, clock: StoppedClock) -> None:
+    """D was shown delivered, and the question about B keeps the reply busy."""
+    await clock.finish(w.put(A))
+
+    async def leaves_it_open(messages: list[Message], handed: Any) -> Collection[Key]:
+        assert not await w.hand_over(messages, handed)
+        await w.offered(d)
+        await w.offered(b)
+        assert w.reply is not None
+        w.reply.received("d", delivered=True)
+        w.slow["end reply"] = "hang"
+        return ()
+
+    w.instead["a"] = leaves_it_open
+    task = w.start(a)
+    await until(lambda: w.waiting_calls)
+    await clock.settle()
+    assert w.ended_as == {"d": ["taken"]}, "nobody has to wait for that"
+    await w.spend(clock, task)
+    await w.spend(clock, w.finished())
+    await clock.finish(w.assert_rows({A: CARD, B: MARKED, D: TAKEN}))
 
 
 async def test_an_offer_the_backend_received_is_held_by_the_reply_whatever_fails_then(

@@ -128,6 +128,8 @@ class StandIn:
         self.delivers = True
         self.starts = True
         self.judged_dead = False
+        #: Whether this process may still take work.
+        self.acts = True
         #: What the next transactions do; after these the database answers.
         self.database: list[Database | Gate] = []
         #: Called when the transaction of this number, counted from 1, has committed.
@@ -241,6 +243,9 @@ class StandIn:
         if row.body != BODY:
             self.faults.append("a replay without the stored inbound")
         return self.starts
+
+    def may_act(self) -> bool:
+        return self.acts
 
     def may_be_judged_dead(self, margin_s: float) -> bool:
         self.margins.append(margin_s)
@@ -1288,6 +1293,53 @@ async def test_a_stamp_is_not_put_back_for_a_handler_that_came_while_it_waited(
     error = {"raises": ["Refused"], "says no": []}.get(fails, ["ConnectionAbortedError"])
     assert [line["error_type"] for line in logs] == error, "the replay's own failure is logged"
     handlers.clear()
+
+
+@pytest.mark.parametrize(
+    ("start", "replays", "then"),
+    [
+        (WAITING, True, "replay"),
+        (WAITING, False, "tell failed"),
+        (OFFERED, True, "tell unknown"),
+        (NOTICE, True, "tell failed"),
+    ],
+    ids=["to run again", "to fail", "offered", "a notice"],
+)
+@pytest.mark.parametrize("seen", [None, JUST_NOW], ids=["new to the pass", "seen before"])
+async def test_a_dead_processs_message_is_not_taken_by_one_that_lost_its_right_meanwhile(
+    platform: StandIn, start: Mapping[str, Any], replays: bool, then: str, seen: str | None
+) -> None:
+    """The write waits for the row's lock as this process learns that it may not go on: the one
+    that takes the row, or the stamp before it. The row stays as it was, so the next process
+    need not wait for this one to count as dead too, and has the whole window."""
+    await _start(platform, {A: {**start, "owner_key": DEAD_WRITER, "pass_seen_at": seen}})
+    before = await _read(platform)
+    platform.replays = replays
+    with stopped_clock() as clock:
+        async with _locked_by_another(platform) as (lock, holder):
+            platform.database = [_nothing, _nothing, lock]
+            round_ = asyncio.create_task(MessagePass(platform).run_once())
+            await clock.finish(
+                _until(lambda: platform.open == 1 and platform.order.count("transaction") == 3)
+            )
+            await clock.finish(_blocked(platform, holder()))
+            platform.acts = False
+        await clock.finish(round_)
+        assert await _read(platform) == before
+        assert not [call for call in platform.calls if call.startswith(("tell", "replay"))]
+        platform.me, platform.acts = LIVE_WRITER, True  # The next process.
+        await clock.finish(MessagePass(platform).run_once())
+    assert platform.calls[-1] == then
+    assert (await _read(platform))["owner_key"] == LIVE_WRITER
+
+
+async def test_a_process_that_may_take_nothing_finishes_only_its_own(platform: StandIn) -> None:
+    theirs = {**WAITING, "owner_key": DEAD_WRITER}
+    await _start(platform, {A: theirs, B: NOTICE})
+    platform.replays, platform.acts = True, False
+    await MessagePass(platform).run_once()
+    assert platform.calls == ["may_post", "tell failed"] and platform.told_keys == [B]
+    assert await _read(platform) == theirs, "not even its clock was started"
 
 
 async def test_that_a_reply_took_a_message_is_recorded_whoever_has_it_by_then(

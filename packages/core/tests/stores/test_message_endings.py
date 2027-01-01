@@ -1688,23 +1688,74 @@ async def test_a_failed_turn_waits_out_its_own_hand_over(
     assert (row["ending"], row["shown_at"], row["body"]) == ("failed", None, BODY)
 
 
-@pytest.mark.parametrize("name", ["decide", "reserve_offer"])
+type Write = Callable[[AsyncSession, Callable[[], bool]], Awaitable[object]]
+
+#: Each write that asks its caller again under the row's lock: how A and B start, the write, and
+#: its answer when the caller says no.
+CALLED_OFF: dict[str, tuple[Mapping[str, Any], Write, object]] = {
+    "decide": (
+        WAITING,
+        lambda db, go: decide(db, SHARED_ROWS, [A, B], me=ME, ending="failed", proceed=go),
+        [],
+    ),
+    "reserve_offer": (
+        WAITING,
+        lambda db, go: reserve_offer(db, SHARED_ROWS, A, me=ME, intent_id=OFFER, proceed=go),
+        False,
+    ),
+    "decide_at_card": (
+        WAITING,
+        lambda db, go: decide_at_card(db, SHARED_ROWS, [A, B], me=ME, intent_id=OFFER, proceed=go),
+        {A, B},
+    ),
+    "take_over": (
+        {**WAITING, "owner_key": DEAD_WRITER},
+        lambda db, go: take_over(db, SHARED_ROWS, [A, B], me=ME, owner=DEAD_WRITER, proceed=go),
+        [],
+    ),
+    "adopt": (
+        {**OWED, "owner_key": DEAD_WRITER},
+        lambda db, go: adopt(db, SHARED_ROWS, [A, B], me=ME, owner=DEAD_WRITER, proceed=go),
+        [],
+    ),
+    "fail_dead": (
+        {**WAITING, "owner_key": DEAD_WRITER},
+        lambda db, go: fail_dead(db, SHARED_ROWS, [A, B], me=ME, owner=DEAD_WRITER, proceed=go),
+        [],
+    ),
+    "uncertain": (
+        {**MARKED, "owner_key": DEAD_WRITER},
+        lambda db, go: uncertain(db, SHARED_ROWS, [A, B], me=ME, owner=DEAD_WRITER, proceed=go),
+        [],
+    ),
+    "stamp": (
+        {**WAITING, "owner_key": DEAD_WRITER, "pass_seen_at": None},
+        lambda db, go: stamp(
+            db,
+            SHARED_ROWS,
+            A,
+            owner=DEAD_WRITER,
+            handled=False,
+            ending=None,
+            offered_intent_id=None,
+            decided_at=None,
+            proceed=go,
+        ),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", CALLED_OFF)
 @pytest.mark.parametrize("goes_on", [True, False])
 async def test_a_caller_can_call_its_write_off_until_the_row_is_locked(
     sessions: async_sessionmaker[AsyncSession], name: str, goes_on: bool
 ) -> None:
+    start, write, refused = CALLED_OFF[name]
     async with sessions.begin() as session:
-        await _put(session, A, WAITING, SHARED)
+        for key in (A, B):
+            await _put(session, key, start, SHARED)
     wanted = True
-
-    async def write(session: AsyncSession) -> object:
-        if name == "decide":
-            return await decide(
-                session, SHARED_ROWS, [A], me=ME, ending="failed", proceed=lambda: wanted
-            )
-        return await reserve_offer(
-            session, SHARED_ROWS, A, me=ME, intent_id=OFFER, proceed=lambda: wanted
-        )
 
     async def change_its_mind(_holder: AsyncSession) -> None:
         nonlocal wanted
@@ -1713,12 +1764,14 @@ async def test_a_caller_can_call_its_write_off_until_the_row_is_locked(
     result = await run_behind(
         sessions,
         hold=lambda session: _lock(session, A),
-        run=write,
+        run=lambda session: write(session, lambda: wanted),
         meanwhile=change_its_mind,
     )
-    assert bool(result) is goes_on
+    assert (result == refused) is not goes_on
     async with sessions() as session:
-        assert (await _row(session, A, SHARED) == WAITING) is not goes_on
+        assert (await _row(session, A, SHARED) == start) is not goes_on
+        if not goes_on:
+            assert await _row(session, B, SHARED) == start
 
 
 async def test_overlapping_writers_lock_in_key_order_whatever_order_they_ask_in(

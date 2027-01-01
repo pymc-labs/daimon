@@ -249,6 +249,14 @@ class Platform(Protocol):
         """
         ...
 
+    def may_act(self) -> bool:
+        """Whether this process may still take work: it is not stopping, and its messages were
+        not lost to another one. Asked without I/O, and under the row's lock right before a
+        write starts the clock of a dead process's message or makes it this one's; on a no the
+        row stays as it is.
+        """
+        ...
+
     def may_be_judged_dead(self, margin_s: float) -> bool:
         """Whether others may count this process as dead within `margin_s` from now.
 
@@ -1130,6 +1138,8 @@ class MessagePass:
         or looks at the row again under its lock.
         """
         platform = self._platform
+        if not row.mine and not platform.may_act():
+            return "over"  # Not even its clock starts: another process will finish it.
         if not row.stamped and not await self._step(
             row.key,
             lambda session: stamp(
@@ -1141,6 +1151,7 @@ class MessagePass:
                 ending=row.ending,
                 offered_intent_id=row.marked,
                 decided_at=row.decided_at,
+                proceed=None if row.mine else platform.may_act,
             ),
         ):
             return "nothing"
@@ -1278,7 +1289,9 @@ class MessagePass:
         rows, me, keys = self._platform.rows, self._platform.me, [row.key]
 
         async def look(session: AsyncSession) -> tuple[Now | None, bool]:
-            if adopting and not await adopt(session, rows, keys, me=me, owner=row.owner_key):
+            if adopting and not await adopt(
+                session, rows, keys, me=me, owner=row.owner_key, proceed=self._platform.may_act
+            ):
                 return None, False
             now = await still_owed(session, rows, row.key, me=me)
             if adopting and now is None:
@@ -1348,7 +1361,10 @@ class MessagePass:
                 return "nothing"
             seen_at = now.seen_at
         elif not await self._step(
-            row.key, lambda session: take_over(session, rows, [row.key], me=me, owner=row.owner_key)
+            row.key,
+            lambda session: take_over(
+                session, rows, [row.key], me=me, owner=row.owner_key, proceed=platform.may_act
+            ),
         ):
             return "nothing"
 
@@ -1432,12 +1448,20 @@ class MessagePass:
                 owner=owner,
                 ending="refused" if silent else "unknown",
                 shown=silent,
+                proceed=None if row.mine else self._platform.may_act,
             )
         elif row.mine:
             decided = await decide(session, rows, keys, me=me, ending=ending, shown=silent)
         else:
             decided = await fail_dead(
-                session, rows, keys, me=me, owner=owner, ending=ending, shown=silent
+                session,
+                rows,
+                keys,
+                me=me,
+                owner=owner,
+                ending=ending,
+                shown=silent,
+                proceed=self._platform.may_act,
             )
         if silent or not decided:
             return bool(decided)
