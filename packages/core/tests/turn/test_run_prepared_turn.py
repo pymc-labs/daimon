@@ -46,6 +46,7 @@ from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
     mark_turn_active,
 )
+from daimon.core.turn import finalizers
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
@@ -5462,6 +5463,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     cleanup_log = structlog.testing.CapturingLogger()
     if stopping:
         monkeypatch.setattr(run_module, "log", cleanup_log)
+        monkeypatch.setattr(finalizers, "log", cleanup_log)
 
     async def hold_clear(*, delay_unwind: bool) -> None:
         clear_started.set()
@@ -5706,7 +5708,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 await asyncio.gather(task, return_exceptions=True)
                 await asyncio.gather(
                     *tuple(persistence_module._PENDING_FINALIZERS),
-                    *tuple(run_module._PENDING_FINALIZERS),
+                    *tuple(finalizers.PENDING_FINALIZERS),
                     return_exceptions=True,
                 )
         elif cancel_during_cleanup:
@@ -5940,7 +5942,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     if clear_hangs:
                         await clear_cancelled.wait()
                         await asyncio.gather(
-                            *tuple(run_module._PENDING_FINALIZERS), return_exceptions=True
+                            *tuple(finalizers.PENDING_FINALIZERS), return_exceptions=True
                         )
             if cancelled_before_send:
                 assert outcome.termination is TerminationReason.INTERRUPTED
@@ -5958,7 +5960,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 ), "a database deadline is reported separately"
 
         async def drain_finalizers() -> None:
-            await asyncio.gather(*tuple(run_module._PENDING_FINALIZERS), return_exceptions=True)
+            await asyncio.gather(*tuple(finalizers.PENDING_FINALIZERS), return_exceptions=True)
             released = await read_origin()
             assert released is not None
             if overlap:

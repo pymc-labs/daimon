@@ -261,7 +261,7 @@
 {"constant": "daimon.core.turn.gemini.GeminiTurnIO.idle_check_s", "site": 1, "test": "packages/core/tests/turn/test_gemini_resume.py::test_a_silent_stream_still_checks_mid_run_usage_against_the_spend_limit"}
 {"constant": "daimon.core.turn.gemini.GeminiTurnIO.idle_check_s", "site": 1, "test": "packages/core/tests/turn/test_gemini_resume.py::test_a_silent_thinking_reply_keeps_its_stream_and_ends_on_a_status_check"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_credential_minted_after_a_failed_mint_is_renewed_too"}
-{"constant": "daimon.core.turn.run._FINALIZE_TIMEOUT_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_is_logged"}
+{"constant": "daimon.core.turn.finalizers.FINALIZE_TIMEOUT_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_is_logged"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_prepared_turn_cancelled_before_running_never_renews"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_routine_whose_owner_leaves_loses_its_tools_and_ends_once"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_template_turn_mints_one_registered_credential_and_revokes_it"}

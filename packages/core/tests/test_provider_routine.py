@@ -64,6 +64,7 @@ def test_a_fire_takes_the_schedulers_hold_and_its_threads_own_seal() -> None:
     assert not placed.grant.subject.is_admin, "a held fire has no admin standing"
     assert placed.origin_thread_id == "thread", "stamped in the thread it posts to"
     assert placed.origin_seal_ids == {"channel", "thread"}, "the thread's own seal joins"
+    assert placed.source_sealed, "sealed as a channel with the same seal is"
     assert placed.memory_read_only, "a routine's memory is read-only, as on Claude"
 
 

@@ -41,7 +41,7 @@ from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.thread_release import settle_release
-from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.admission import reauthorize, require_prepared_settings
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
@@ -685,6 +685,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     # Seals and Slack context ride the turn credential (`mint_turn_mcp_authorization`).
     # Publishing and rule asks pause in the harness (`host_tool_policy`) for host approval.
     current = await reauthorize(request.deps, request.admission)
+    # Before a replacement, whose carried conversation only the turn that made it sends.
+    require_prepared_settings(request.admission, current, attended=False)
     request = replace(request, admission=current)
     spec = await runtime.session_plan(request)
     if (

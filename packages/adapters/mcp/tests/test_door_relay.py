@@ -2688,7 +2688,7 @@ async def test_room_write_from_mention_to_relay(
     from daimon.core.door_approval import WRITE_ALREADY_DONE
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.stores.domain import Role
-    from daimon.core.turn import persistence, run
+    from daimon.core.turn import finalizers, persistence
     from daimon.core.turn.approvals import RoomWriteHost, not_approved_message
     from daimon.core.turn.outcomes import drain_outcomes
     from daimon.core.turn.state import ToolUseBlock, extract_final_response
@@ -3042,7 +3042,7 @@ async def test_room_write_from_mention_to_relay(
     # Join bounded cleanup and turn reporting before the pool fixture checks its connections.
     async with hang_limit("room write cleanup"):
         await asyncio.gather(
-            *tuple(run._PENDING_FINALIZERS),
+            *tuple(finalizers.PENDING_FINALIZERS),
             *tuple(persistence._PENDING_FINALIZERS),
             drain_outcomes(),
             drain_ops_events(),

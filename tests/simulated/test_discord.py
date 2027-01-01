@@ -47,7 +47,7 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.tenants import set_turn_cap
 from daimon.core.stores.turn_origins import get_live_origin, read_stamp_in
-from daimon.core.turn import run as turn_run
+from daimon.core.turn import finalizers
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionBusyError
@@ -417,7 +417,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         if task.get_name().startswith("discord-ui-view-dispatch-")
                     ),
                 )
-                await asyncio.gather(*d.bot._output_sweeps.values(), *turn_run._PENDING_FINALIZERS)
+                await asyncio.gather(*d.bot._output_sweeps.values(), *finalizers.PENDING_FINALIZERS)
 
             monkeypatch.setattr(tool_confirmation, "wait_local_confirmation", observe_card)
             watch = Tool(

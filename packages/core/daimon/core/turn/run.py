@@ -186,6 +186,11 @@ from daimon.core.turn.errors import (
     SessionBusyError,
     is_decided,
 )
+from daimon.core.turn.finalizers import (
+    PENDING_FINALIZERS,
+    finalize,
+    finalizer_done,
+)
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnIO, turn_io
 from daimon.core.turn.lifecycle import (
@@ -483,23 +488,6 @@ def turn_output_runtime(
 
 
 log = structlog.get_logger(__name__)
-#: How long a turn waits for its end-of-turn finalizer (credential revocation)
-#: before returning; a slower finalizer keeps running in the background.
-_FINALIZE_TIMEOUT_S = 15.0
-
-#: Finalizers still running past their wait: strong references so they are
-#: never garbage collected mid-revocation; each removes itself when done.
-_PENDING_FINALIZERS: set[asyncio.Future[None]] = set()
-
-
-def _finalizer_done(task: asyncio.Future[None]) -> None:
-    _PENDING_FINALIZERS.discard(task)
-    if task.cancelled():
-        log.warning("turn.finalize_cancelled")
-        return
-    error = task.exception()
-    if error is not None:
-        log.warning("turn.finalize_failed", error=type(error).__name__)
 
 
 async def _settle(deps: TurnDeps, *, session_id: str, scope: Scope, record: UsageRecorder) -> None:
@@ -2181,17 +2169,7 @@ async def run_prepared_turn(
                 # Before cleanup, while the backend still answers for what it was offered.
                 await steering.settle(reply)
             finally:
-                finalize = prepared._finalize  # pyright: ignore[reportPrivateUsage]
-                if finalize is not None:
-                    # Credential revocation must survive a second cancel of this task:
-                    # the shielded call keeps running even if this wait is cancelled.
-                    pending = asyncio.ensure_future(finalize())
-                    _PENDING_FINALIZERS.add(pending)
-                    pending.add_done_callback(_finalizer_done)
-                    try:
-                        await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
-                    except TimeoutError:
-                        log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
+                await finalize(prepared._finalize)  # pyright: ignore[reportPrivateUsage]
         finally:
             # Even when a second cancel or the finalizer itself raises: a caller
             # that carries on in this task must not inherit this turn's fields.
@@ -3013,8 +2991,8 @@ async def run_prepared_turn_impl(
                     operation: Coroutine[object, object, None],
                 ) -> None:
                     pending = asyncio.create_task(operation, name="turn.read_binding_clear")
-                    _PENDING_FINALIZERS.add(pending)
-                    pending.add_done_callback(_finalizer_done)
+                    PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(finalizer_done)
                     done, _ = await asyncio.wait({pending}, timeout=CLEANUP_BUDGET_S / 3)
                     if not done:
                         pending.cancel()
@@ -3026,8 +3004,8 @@ async def run_prepared_turn_impl(
                         finalize_stamped_binding(revoke_reads()),
                         name="turn.read_binding_stop",
                     )
-                    _PENDING_FINALIZERS.add(pending)
-                    pending.add_done_callback(_finalizer_done)
+                    PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(finalizer_done)
 
                 async def watch_stop() -> None:
                     await attempt_cancel.wait()

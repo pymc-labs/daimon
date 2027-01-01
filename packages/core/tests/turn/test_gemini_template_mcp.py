@@ -2794,6 +2794,7 @@ async def test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_i
     import asyncio
     from types import SimpleNamespace
 
+    from daimon.core.turn import finalizers
     from daimon.core.turn import run as run_module
     from daimon.core.turn.state import TurnState
     from structlog.testing import capture_logs
@@ -2810,7 +2811,7 @@ async def test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_i
         )
 
     monkeypatch.setattr(run_module, "run_prepared_turn_impl", answered)
-    monkeypatch.setattr(run_module, "_FINALIZE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(finalizers, "FINALIZE_TIMEOUT_S", 0.05)
     observation = SimpleNamespace(
         activate=lambda: __import__("contextlib").nullcontext(),
         finish=lambda **_: None,
@@ -2855,10 +2856,10 @@ async def test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_i
             reseed_user_message=None,  # pyright: ignore[reportArgumentType]
             recovery_lifecycle=None,  # pyright: ignore[reportArgumentType]
         )
-        assert len(run_module._PENDING_FINALIZERS) == 1  # pyright: ignore[reportPrivateUsage]
+        assert len(finalizers.PENDING_FINALIZERS) == 1
         release.set()
         await asyncio.sleep(0.05)
-    assert not run_module._PENDING_FINALIZERS  # pyright: ignore[reportPrivateUsage]
+    assert not finalizers.PENDING_FINALIZERS
     events = [entry["event"] for entry in logs]
     assert "turn.finalize_timeout" in events and "turn.finalize_failed" in events
 
