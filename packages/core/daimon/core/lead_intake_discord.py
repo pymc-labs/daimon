@@ -31,8 +31,8 @@ from daimon.core.channel_visibility import (
 )
 from daimon.core.discord_membership import discord_get
 from daimon.core.discord_rest import classify_discord_member_404
+from daimon.core.errors import FailedForNow
 from daimon.core.lead_intake_access import WRITE_FACTS_UNKNOWN, NativeChannel
-from daimon.core.lead_intake_service import FailedForNow
 
 #: Text and announcement channels; forum and media channels; public, private and
 #: announcement threads.

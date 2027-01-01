@@ -7,8 +7,8 @@ import uuid
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
 from daimon.core.routine_approval import private_run, revision_now
+from daimon.core.stores.execution_grants import fire_revision
 from daimon.core.stores.identity import find_platform_principal
-from daimon.core.stores.lead_intake import fire_revision
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession

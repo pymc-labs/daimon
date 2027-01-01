@@ -10,8 +10,8 @@ from typing import Final, Literal
 from uuid import UUID, uuid4
 
 from daimon.core._models import (
+    ExecutionGrant,
     LeadIntakeConfig,
-    LeadIntakeExecution,
     LeadIntakeFailure,
     LeadIntakeNotice,
     LeadIntakeRecord,
@@ -146,9 +146,9 @@ async def failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool
             )
             .where(
                 ~exists().where(
-                    LeadIntakeExecution.tenant_id == tenant_id,
-                    LeadIntakeExecution.id == activity.c.run,
-                    LeadIntakeExecution.expires_at > now,
+                    ExecutionGrant.tenant_id == tenant_id,
+                    ExecutionGrant.id == activity.c.run,
+                    ExecutionGrant.expires_at > now,
                 )
             )
             .group_by(activity.c.run)

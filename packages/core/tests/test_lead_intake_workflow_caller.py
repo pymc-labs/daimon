@@ -9,11 +9,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from daimon.core._models import Workflow, WorkflowRun
+from daimon.core.execution_grant import lane_grant
 from daimon.core.lead_intake import IntakeConfig
-from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL, lane_grant
+from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
 from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED, admit_workflow_step
 from daimon.core.stores import workflow_runs
-from daimon.core.stores.lead_intake import workflow_execution
+from daimon.core.stores.execution_grants import workflow_execution
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account
 from daimon.testing.workflows import World, make_world

@@ -52,11 +52,11 @@ from daimon.core.confirmation import (
     compute_card_skipped,
     confirmed_tools_for_turn,
 )
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.host_calls import ConfirmedCallRunner, confirmed_call_prefix, run_confirmed_calls
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
@@ -2185,12 +2185,12 @@ async def test_a_confirmed_call_carries_its_turns_flags(rig: Rig) -> None:
         slack_turn_context_id=slack, seal_ids=frozenset({"seal-1"}), host_builtins=True
     )
     step = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
-    token = current_intake_execution.set(step)
+    token = current_execution.set(step)
     try:
         with execution_origin(await _origin_id(rig), flags):
             await run_confirmed_calls(_runner(rig, call_tool=capture))
     finally:
-        current_intake_execution.reset(token)
+        current_execution.reset(token)
 
     [claims] = seen
     assert claims.get(SEAL_CLAIM) == ["seal-1"], f"the turn's seal travels: {claims}"

@@ -324,12 +324,13 @@ async def test_unknown_run_kind_has_no_authority(db_session: AsyncSession) -> No
     )
 
 
-@pytest.mark.parametrize("delivery", ["dm", "new_thread", "thread"])
-@pytest.mark.parametrize("right_place", [False, True], ids=["same_owner_other_place", "run_place"])
-async def test_watch_authority_binds_each_delivery_place(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, delivery: str, right_place: bool
-) -> None:
-    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+WATCH_SESSION = "origin-grant"
+
+
+async def watch_run(
+    db_session: AsyncSession, delivery: str, *, right_place: bool = True
+) -> RunIdentity:
+    """A live watch report's run, delivered in the chat session `WATCH_SESSION`."""
     now = datetime.now(UTC)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -345,7 +346,6 @@ async def test_watch_authority_binds_each_delivery_place(
         f"dm:{key}" if delivery == "dm" else "9001" if delivery == "new_thread" else made_in
     )
     actual_place = expected_place if right_place else "dm:another-scope"
-    session_id = "origin-grant"
     native_session_id = "sess-bound" if delivery == "thread" else "sess-new"
     watch = Watch(
         tenant_id=tenant.id,
@@ -426,7 +426,7 @@ async def test_watch_authority_binds_each_delivery_place(
         env_resource_id="resource",
         agent_version=1,
         agent_name="bound",
-        chat_session_id=session_id,
+        chat_session_id=WATCH_SESSION,
     )
     await create_thread_session(
         db_session,
@@ -456,14 +456,23 @@ async def test_watch_authority_binds_each_delivery_place(
         sender_foreign=False,
         shared_channel=False,
         attended=False,
-        chat_session_id=session_id,
+        chat_session_id=WATCH_SESSION,
     )
     await db_session.flush()
-    run = RunIdentity(
+    return RunIdentity(
         "watch_report", wake.id, tenant.id, account.id, "agent_bound", actual_place, tenant.platform
     )
+
+
+@pytest.mark.parametrize("delivery", ["dm", "new_thread", "thread"])
+@pytest.mark.parametrize("right_place", [False, True], ids=["same_owner_other_place", "run_place"])
+async def test_watch_authority_binds_each_delivery_place(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, delivery: str, right_place: bool
+) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    run = await watch_run(db_session, delivery, right_place=right_place)
     assert (
-        await authority(db_session, door_settings("records"), run, session_id=session_id)
+        await authority(db_session, door_settings("records"), run, session_id=WATCH_SESSION)
         is right_place
     )
 

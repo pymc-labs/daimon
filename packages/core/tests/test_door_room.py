@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from daimon.core import signed_evidence
-from daimon.core._models import LeadIntakeExecution
+from daimon.core._models import ExecutionGrant
 from daimon.core.call_place import CallPlace
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
@@ -35,7 +35,7 @@ from daimon.core.signed_evidence import (
 )
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.discord_raw_facts import MEMBER, Overwrite
-from daimon.core.stores.lead_intake import read_routine_execution
+from daimon.core.stores.execution_grants import read_routine_execution
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
@@ -169,7 +169,7 @@ async def test_active_routine_room_document(
             destination_id=THREAD if kind == "thread" else GENERAL,
         )
         writer.add(
-            LeadIntakeExecution(
+            ExecutionGrant(
                 tenant_id=room.tenant_id,
                 id=execution_id,
                 routine_id=routine.id,

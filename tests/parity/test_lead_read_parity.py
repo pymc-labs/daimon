@@ -960,9 +960,9 @@ async def _running_step(
     world: World, flow_id: uuid.UUID, owner: uuid.UUID, name: str | None, inputs: dict[str, Any]
 ) -> AsyncIterator[tuple[Any, Any, Any]]:
     """Claim the run's one item and open its lane grant, minting a credential when named."""
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.stores import workflow_runs
-    from daimon.core.stores.lead_intake import workflow_execution
+    from daimon.core.stores.execution_grants import workflow_execution
     from daimon.core.workflows import runs
     from daimon.testing.workflows import make_settings
 
@@ -999,7 +999,7 @@ async def _running_step(
                     secret=SECRET,
                     chat_session_id=f"session-{name}",
                     now=dt.datetime.now(dt.UTC),
-                    routine_execution=current_intake_execution.get(),
+                    routine_execution=current_execution.get(),
                 )
                 await session.commit()
             world.tokens[name] = token
@@ -1013,7 +1013,7 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
     edge: Edge,
 ) -> None:
     import jwt
-    from daimon.core.lead_intake_execution import current_intake_execution, lane_grant
+    from daimon.core.execution_grant import current_execution, lane_grant
     from daimon.core.mcp_auth import ISOLATED_CLAIM
     from daimon.core.mcp_hold import HOLD_CLAIM
     from daimon.core.session_seal import SEAL_CLAIM
@@ -1049,7 +1049,7 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
             execution_id=lane_grant(run.id, claimed.step.lane),
         )
         assert terms is not None
-        assert current_intake_execution.get() is None
+        assert current_execution.get() is None
         async with sessions() as session:
             # The second is what the creator before these terms signs: it carries no mark.
             (token, _, _), (unmarked, _, _) = [
@@ -1178,8 +1178,9 @@ async def test_a_mail_step_tool_error_keeps_its_text_out_of_logs_and_error_repor
     import sentry_sdk
     import structlog
     from daimon.adapters.mcp.tools import lead_intake as lead_tool
+    from daimon.core.errors import FailedForNow
     from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
-    from daimon.core.lead_intake_service import FailedForNow, IntakeService
+    from daimon.core.lead_intake_service import IntakeService
     from daimon.core.logging_setup import clear_process_state, configure_logging
     from daimon.testing.sentry_capture import capture_sentry
     from sentry_sdk.integrations.asyncio import AsyncioIntegration
@@ -1677,7 +1678,7 @@ async def test_gateway_lead_thread_membership_failure_is_retryable(
     monkeypatch: pytest.MonkeyPatch, body: dict[str, int] | str
 ) -> None:
     from daimon.adapters.discord.lead_access import GatewayNativeLeadPermissions
-    from daimon.core.lead_intake_service import FailedForNow
+    from daimon.core.errors import FailedForNow
 
     request = discord.http.HTTPClient.request
 
@@ -1890,8 +1891,8 @@ async def _step_credential(
 ) -> AsyncIterator[None]:
     """A step credential for the claimed step in `lane`, as `name`: what the scheduler hands
     the step's session."""
-    from daimon.core.lead_intake_execution import current_intake_execution
-    from daimon.core.stores.lead_intake import workflow_execution
+    from daimon.core.execution_grant import current_execution
+    from daimon.core.stores.execution_grants import workflow_execution
 
     async with workflow_execution(
         world.sessions, world.tenant_id, run_id, lane=lane, lifetime_s=60
@@ -1904,7 +1905,7 @@ async def _step_credential(
                 secret=SECRET,
                 chat_session_id=f"session-{name}",
                 now=dt.datetime.now(dt.UTC),
-                routine_execution=current_intake_execution.get(),
+                routine_execution=current_execution.get(),
             )
             await session.commit()
         world.tokens[name] = token

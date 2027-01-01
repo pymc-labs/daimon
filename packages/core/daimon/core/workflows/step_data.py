@@ -18,8 +18,8 @@ from daimon.core.mcp_auth import SessionCredential
 from daimon.core.provider_routine import workflow_scope_thread
 from daimon.core.routine_provider import live_turn_ends
 from daimon.core.stores import workflow_runs, workflows
+from daimon.core.stores.execution_grants import workflow_execution_expiry
 from daimon.core.stores.identity import find_platform_principal, platform_external_ids
-from daimon.core.stores.lead_intake import workflow_execution_expiry
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow

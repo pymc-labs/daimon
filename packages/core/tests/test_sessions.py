@@ -2983,7 +2983,7 @@ async def test_each_daimon_session_mounts_its_own_signed_origin_credential(
     import asyncio
 
     import jwt
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.mcp_server_url import is_session_mcp_url
     from daimon.core.session_snapshot import snapshot_from_created_session
     from daimon.core.session_update_ops import apply_update_ops
@@ -3080,7 +3080,7 @@ async def test_each_daimon_session_mounts_its_own_signed_origin_credential(
             routine
             and request.method == "POST"
             and request.url.path == "/v1/sessions"
-            and current_intake_execution.get() == execution
+            and current_execution.get() == execution
         ):
             ready.set()
             await release.wait()
@@ -3104,11 +3104,11 @@ async def test_each_daimon_session_mounts_its_own_signed_origin_credential(
     if routine:
 
         async def create_routine() -> BetaManagedAgentsSession:
-            context = current_intake_execution.set(execution)
+            context = current_execution.set(execution)
             try:
                 return await create()
             finally:
-                current_intake_execution.reset(context)
+                current_execution.reset(context)
 
         pending = asyncio.create_task(create_routine())
         await asyncio.wait_for(ready.wait(), 20)

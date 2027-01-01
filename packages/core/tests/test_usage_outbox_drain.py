@@ -141,6 +141,7 @@ async def _reread(
     stall: bool = False,
     final: bool = True,
     legacy: bool = False,
+    now: datetime | None = None,
 ) -> tuple[int, list[str]]:
     """One durable re-read pass over an unknown OpenAI turn, answered as measured."""
     from daimon.core.turn import openai_deployment
@@ -148,6 +149,7 @@ async def _reread(
     from mux.drivers.openai import OpenAIUsage
 
     read: list[str] = []
+    now = now or datetime.now(UTC)
 
     async def reconcile_turn(self, scope, session, turn_id):
         read.append(turn_id)
@@ -157,9 +159,7 @@ async def _reread(
 
     monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
     monkeypatch.setattr(OpenAIUsage, "reconcile_turn", reconcile_turn)
-    await pending_usage(
-        sm, provider="openai", unknown=True, observed_at=datetime.now(UTC) - seen_ago
-    )
+    await pending_usage(sm, provider="openai", unknown=True, observed_at=now - seen_ago)
     if legacy:  # as written before observations carried these (0216)
         async with sm.begin() as db:
             await db.execute(
@@ -168,9 +168,9 @@ async def _reread(
     async with sm() as db:
         row = (await mux_state.pending_outbox(db))[0]
     pending = row.observation
-    measured = _MEASURED | {"revision": 2, "final": final}
+    measured = _MEASURED | {"revision": 2, "final": final, "observed_at": now}
     with stopped_clock() as clock:
-        reads = await DurableRereads().run(sm, markup=Decimal(1), now=datetime.now(UTC))
+        reads = await DurableRereads().run(sm, markup=Decimal(1), now=now)
     return reads, read
 
 
@@ -185,6 +185,22 @@ async def test_unknown_openai_usage_is_reread_from_the_scheduler_and_debited(
     # The scheduler's drain, next in the same step, closes the unknown revision.
     await drain_pending_usage(sm, markup=Decimal(1))
     assert await _pending(sm) == 0 and await _debited(sm) == debited
+
+
+async def test_a_late_reread_is_charged_on_the_day_of_the_first_reading(sm, monkeypatch):
+    """Read without counts at 23:59 and with them at 00:30: debit and usage row are the first
+    day's."""
+    first = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)
+    now = first + timedelta(minutes=31)
+    assert (await _reread(sm, monkeypatch, seen_ago=now - first, now=now))[1] == ["turn"]
+    async with sm() as db:
+        entries = await db.execute(text("SELECT delta_usd, occurred_at FROM tenant_ledger"))
+        rows = await db.execute(text("SELECT occurred_at FROM usage_events"))
+        seen = await db.scalars(text("SELECT observed_at FROM usage_observation ORDER BY revision"))
+        assert seen.all() == [first, now]
+        # 1000 x 0.10 + 100 x 0.50, per 1M.
+        assert [tuple(each) for each in entries] == [(Decimal("-0.000150"), first)]
+        assert [tuple(each) for each in rows] == [(first,)]
 
 
 @pytest.mark.parametrize("named", [None, "owned-workspace"], ids=["unset", "named"])
@@ -221,15 +237,14 @@ async def test_the_scheduler_reads_a_session_made_in_the_deployments_named_proje
 async def test_a_turn_whose_usage_is_final_is_not_reread_by_a_later_pass(sm, monkeypatch, priced):
     """A settled final revision closes the older unknown one; an unpriced final one stays
     pending, and either way a later pass reads the turn no more."""
-    from daimon.core import pricing
     from daimon.core.turn.openai_late_usage import DurableRereads
 
-    if not priced:
-        monkeypatch.setattr(pricing, "provider_prices", lambda _profile: {})
-    _, read = await _reread(sm, monkeypatch, seen_ago=timedelta(hours=3))
+    # The model's first tariff was checked on 2026-10-14.
+    now = datetime.now(UTC) if priced else datetime(2026, 10, 13, 12, tzinfo=UTC)
+    _, read = await _reread(sm, monkeypatch, seen_ago=timedelta(hours=3), now=now)
     assert read == ["turn"], "the unknown usage is read once"
     assert await _pending(sm) == (0 if priced else 2), "only an unsettled revision stays"
-    later = await DurableRereads().run(sm, markup=Decimal(1), now=datetime.now(UTC))
+    later = await DurableRereads().run(sm, markup=Decimal(1), now=now)
     assert later == 0 and read == ["turn"], "a final turn is never read again"
 
 
@@ -239,7 +254,7 @@ async def test_a_billed_fallback_is_reread_after_a_restart_until_final(sm, monke
     then closed, leaves nothing pending; a restarted scheduler still reads the turn until
     its usage is final, and the final reading charges nothing twice."""
     from daimon.core.turn import openai_deployment
-    from daimon.core.turn.openai_late_usage import DurableRereads
+    from daimon.core.turn.openai_late_usage import TAKE_AFTER, DurableRereads
     from mux.drivers.openai import OpenAIUsage
 
     seen_ago = timedelta(hours=3)
@@ -266,7 +281,7 @@ async def test_a_billed_fallback_is_reread_after_a_restart_until_final(sm, monke
 
     monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
     monkeypatch.setattr(OpenAIUsage, "reconcile_turn", reconcile_turn)
-    now = datetime.now(UTC)
+    now = datetime.now(UTC) + TAKE_AFTER  # since the fallback was read
     assert await DurableRereads().run(sm, markup=Decimal(1), now=now) == 1, "read after restart"
     assert await _debited(sm) == 2 * debited, "the final reading charges only what's new"
     assert await DurableRereads().run(sm, markup=Decimal(1), now=now) == 0, "final ends it"

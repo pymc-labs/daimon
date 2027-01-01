@@ -55,8 +55,8 @@ from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.contained_run import ContainedGrant, RunIdentity
 from daimon.core.continuity.wakes import claim_wake, start_wake
+from daimon.core.execution_grant import current_execution
 from daimon.core.hub_identity import HubTenant
-from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.posted_controls import PostedCard
@@ -73,8 +73,8 @@ from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import AccountRow, Role, TurnOriginRow
+from daimon.core.stores.execution_grants import record_tools_digest, routine_execution
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
-from daimon.core.stores.lead_intake import record_tools_digest, routine_execution
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -899,7 +899,7 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
         revision=revision_of(began),
         started_private=row.private,
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         yield scene.turns.auth(
             routine_id=routine,

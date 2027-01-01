@@ -32,13 +32,13 @@ from daimon.core._models import Account, Tenant, WorkflowAttempt, WorkflowLane, 
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
+from daimon.core.execution_grant import lane_grant
 from daimon.core.headless_runner import StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_TOOL,
     READ_SOURCE_TOOL,
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
-    lane_grant,
 )
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.output_runtime import SessionOutput
@@ -3067,7 +3067,7 @@ def test_only_a_deciding_step_receives_issued_session_terms() -> None:
     import inspect
     from dataclasses import fields
 
-    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.execution_grant import WorkflowExecution
     from daimon.core.sessions import create_session
     from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
 

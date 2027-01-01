@@ -7,8 +7,8 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0320_github_request_turn"
-down_revision: str | None = "0319_contained_mcp_grant"
+revision: str = "0321_github_request_turn"
+down_revision: str | None = "0320_contained_sessions"
 branch_labels: str | None = None
 depends_on: str | None = None
 

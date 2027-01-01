@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from daimon.core.audience_facts import RoomFacts
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.execution_grant import lane_grant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RelayBinding, routine_destination_key, workflow_revision
 from daimon.core.stores import identity, workflow_runs, workflows

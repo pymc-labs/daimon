@@ -53,7 +53,7 @@ from daimon.core.config import (
 )
 from daimon.core.connector_relay import Connector, Permission
 from daimon.core.continuity.wakes import claim_wake, list_dispatchable_wakes, start_wake
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.execution_grant import lane_grant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_auth import (

@@ -38,10 +38,10 @@ from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.errors import DaimonError
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.features.staged import github_person_on
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mcp_hold import step_tools_for
 from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
@@ -1230,7 +1230,7 @@ async def _capture_source_capabilities(
             # them or the step cannot finish.
             step_tools = (
                 step_tools_for(request.admission.hold) - hidden
-                if isinstance(current_intake_execution.get(), WorkflowExecution) and not isolated
+                if isinstance(current_execution.get(), WorkflowExecution) and not isolated
                 else frozenset[str]()
             )
             # A routine's run is listed the window tools too, as its Claude session is.

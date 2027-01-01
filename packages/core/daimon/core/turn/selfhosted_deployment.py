@@ -462,7 +462,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
 
     async def mint_reply_credential() -> MintedMcpAuthorization:
         """This reply's MCP credential: its limits, valid to its deadline at most."""
-        from daimon.core.lead_intake_execution import current_routine_fire
+        from daimon.core.execution_grant import current_routine_fire
         from daimon.core.turn.runtime_manifest import caller_scope
         from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
         from daimon.core.turn.template_mcp import (

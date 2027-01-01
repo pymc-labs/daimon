@@ -17,7 +17,10 @@ from daimon.core.selfhosted_usage import (
 from daimon.core.stores import mux_state, tenant_ledger, usage_events
 from daimon.core.stores import selfhosted_usage as contexts
 from daimon.core.stores.accounting_outbox import list_pending_usage
+from daimon.core.stores.model_spend import provider_spend_today
 from daimon.core.stores.turn_outcomes import list_for_tenant
+from daimon.core.turn.daily_model_cap import ProviderCeiling
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.outcomes import TurnObservation, current_outcome, drain_outcomes
 from daimon.testing.factories import make_tenant
 from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, ThreadRef
@@ -25,6 +28,7 @@ from mux.contracts.resources import ProviderBinding
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import ModelAbilities
 from pydantic import ValidationError
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 TENANT = uuid.UUID(int=86)
@@ -195,6 +199,36 @@ async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(ses
         rows = await usage_events.list_for_tenant(session, tenant_id=TENANT)
     assert len(rows) == 1
     assert rows[0].input_tokens == 800 and rows[0].cache_read_input_tokens == 200
+
+
+async def test_a_request_stored_late_is_dated_and_counts_toward_the_daily_ceiling(sessions):
+    """Its price was admitted with its turn, so no day's tariff applies: the debit has the
+    request's own time, and the row, which the ceiling sums, the time it is stored."""
+    async with sessions() as session, session.begin():
+        before = await session.scalar(text("SELECT now()"))
+    late = {"input_tokens": 0, "input_cached_tokens": 0, "output_reasoning_tokens": 0}
+    for name, output in (("today", 19_950_000), ("late", 100_000)):  # at 10 per 1M
+        usage = observation(id=f"selfhosted:request:{name}", output_tokens=output, **late)
+        assert await record(sessions, usage, markup=Decimal(1))
+    async with sessions() as session:
+        after = await session.scalar(text("SELECT now()"))
+        rows = (await session.scalars(text("SELECT occurred_at FROM usage_events"))).all()
+        entries = (await session.scalars(text("SELECT occurred_at FROM tenant_ledger"))).all()
+    assert entries == [NOW, NOW] and all(before <= each <= after for each in rows)
+    # Both stored on one day, whatever day the test runs: the day after they were observed.
+    stored = NOW + timedelta(days=1)
+    async with sessions() as session, session.begin():
+        await session.execute(text("UPDATE usage_events SET occurred_at = :at"), {"at": stored})
+    async with sessions() as session:
+        spent = await provider_spend_today(session, provider="selfhosted", now=stored)
+    assert spent == Decimal("200.50"), "199.50 and 1.00, by the day they were stored"
+    await ProviderCeiling({"selfhosted": Decimal("200.51")}).check(
+        sessions, provider="selfhosted", now=stored
+    )
+    with pytest.raises(AdmissionDenied):
+        await ProviderCeiling({"selfhosted": Decimal("200.50")}).check(
+            sessions, provider="selfhosted", now=stored
+        )
 
 
 async def test_a_workers_request_bills_once_to_the_reply_and_counts_in_its_caps(sessions):
@@ -793,6 +827,18 @@ async def test_unassociated_receipt_adopts_existing_admission_once(
     assert saved["native_models"]["1"] == (
         usage.model.model_dump(mode="json") if usage.model else None
     )
+
+
+async def test_a_recovered_admission_charges_the_channel_it_was_admitted_for(sessions):
+    """Kept with the reader's own channel, then settled for the one its turn was admitted for."""
+    assert not await record(sessions, observation(), admission_key=None, channel_id="fallback")
+    charged_to = ChargedTo(platform_user_id="asker", channel_id="admitted", agent_id=None)
+    await admit(sessions, key="recovered", charged_to=charged_to)
+    assert await record(sessions, observation(), admission_key="recovered", channel_id="fallback")
+    async with sessions() as session:
+        entries = await session.execute(text("SELECT delta_usd, channel_id FROM tenant_ledger"))
+        assert [tuple(each) for each in entries] == [(Decimal("-0.004050"), "admitted")]
+    assert await pending(sessions) == []
 
 
 @pytest.mark.parametrize("lag_ms, expected", [(300, True), (5000, True), (5001, False)])

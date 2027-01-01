@@ -1333,7 +1333,7 @@ async def test_a_selfhosted_steps_daimon_call_is_decided_by_its_lanes_step(
     server's step decider rules its Daimon calls as it does a provider step's."""
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.middleware import capability_gate
-    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.execution_grant import WorkflowExecution
     from daimon.core.mux_backend import resource_scope
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
     from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization

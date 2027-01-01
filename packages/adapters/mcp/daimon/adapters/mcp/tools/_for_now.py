@@ -1,6 +1,6 @@
 """A tool check that could not be made now, as opposed to a refusal."""
 
-from daimon.core.lead_intake_service import FailedForNow
+from daimon.core.errors import FailedForNow
 from fastmcp.exceptions import ToolError
 
 

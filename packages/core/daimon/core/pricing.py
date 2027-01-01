@@ -374,6 +374,16 @@ def unreported_cache_writes(usage: UsageObservation, price: ProviderPrice) -> bo
     )
 
 
+def unpriced_cache_writes(usage: UsageObservation, price: ProviderPrice) -> bool:
+    """True when the meter counts cache writes the tariff has no rate for.
+
+    A free model's every stage is free, cache writes included.
+    """
+    return bool(usage.input_cache_write_tokens) and (
+        price.cache_write is None and price.source != "free"
+    )
+
+
 def provider_uncached_input_tokens(usage: UsageObservation, price: ProviderPrice) -> int | None:
     """Validate attribution and project the input stage independently."""
     if usage.model is None or (usage.session.provider, usage.model.provider, usage.model.id) != (
@@ -384,8 +394,7 @@ def provider_uncached_input_tokens(usage: UsageObservation, price: ProviderPrice
         raise ValueError("usage and dated provider pricing identity differ")
     written = usage.input_cache_write_tokens
     if price.cache_write is None:
-        # A free model's every stage is free, cache writes included.
-        if written not in (None, 0) and price.source != "free":
+        if unpriced_cache_writes(usage, price):
             raise ValueError("provider reported an inapplicable cache-write stage")
         written = written or 0
     elif unreported_cache_writes(usage, price):
@@ -958,6 +967,40 @@ def provider_price_on(model: str, on: date) -> ProviderPrice | None:
     return next(reversed(current.values()), None)
 
 
+def utc_time(seen: datetime) -> datetime:
+    """`seen` in UTC, whose day picks a tariff; a time without an offset names no day."""
+    if seen.utcoffset() is None:
+        raise ValueError("a usage time needs its UTC offset")
+    return seen.astimezone(UTC)
+
+
+def tariff_at(model: str, seen: datetime) -> ProviderPrice | None:
+    """The listed tariff of usage of `model` first observed at `seen`; None when none covers it.
+
+    The debit and the spend read both price by this, so they agree on the tariff.
+    """
+    return provider_price_on(model, utc_time(seen).date())
+
+
+def dated_by_list(price: ProviderPrice) -> bool:
+    """Whether the list prices and dates this usage, by `tariff_at`; else `price` itself stands.
+
+    True when the price was not admitted with its turn and the list has a row, of any day, for
+    its provider and model. The model alone is not enough: an admin names a self-hosted one.
+    """
+    return price.admitted_on is None and any(
+        (row.provider, row.model) == (price.provider, price.model)
+        for rows in _PROVIDER_PRICING.values()
+        for row in rows
+    )
+
+
+def awaits_cache_write_rate(usage: UsageObservation, price: ProviderPrice) -> bool:
+    """True when the listed tariff has no rate for the cache writes the meter counts: the usage
+    waits for a person. At any other price such a meter is refused, where it is priced."""
+    return dated_by_list(price) and unpriced_cache_writes(usage, price)
+
+
 def _priced_input_limits() -> Mapping[str, int | None]:
     limits: dict[str, int | None] = {}
     for rows in _PROVIDER_PRICING.values():
@@ -969,8 +1012,11 @@ def _priced_input_limits() -> Mapping[str, int | None]:
     return MappingProxyType(limits)
 
 
-def side_call_rates(model: str, prompt_tokens: int = 0) -> ModelRates:
-    """Rates for a side call: the model's table row, else its sourced provider tariff today.
+def side_call_rates(
+    model: str, prompt_tokens: int = 0, *, seen: datetime | None = None
+) -> ModelRates:
+    """Rates for a side call: the model's table row, else its listed tariff when it was `seen`
+    (now).
 
     A prompt over the tariff's priced input limit takes its long-context multipliers,
     or the base rate as a floor when none is sourced. Raises KeyError when neither
@@ -978,7 +1024,7 @@ def side_call_rates(model: str, prompt_tokens: int = 0) -> ModelRates:
     """
     if model in MODEL_PRICING:
         return MODEL_PRICING[model]
-    price = provider_price_on(model, datetime.now(UTC).date())
+    price = tariff_at(model, seen or datetime.now(UTC))
     if price is None:
         raise KeyError(model)
     incoming = outgoing = Decimal(1)

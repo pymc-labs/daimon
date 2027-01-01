@@ -21,7 +21,7 @@ from daimon.core.company_data_calls import CallLog
 from daimon.core.connections.deps import build as build_connections
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
 from daimon.core.stores import agent_tool_rules, connections, workflow_runs, workflows

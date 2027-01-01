@@ -36,10 +36,10 @@ from anthropic.types.beta.vaults.beta_managed_agents_environment_variable_auth_r
 )
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.db import allow_provider_lock_wait
-from daimon.core.lead_intake_execution import (
+from daimon.core.execution_grant import (
     EXECUTION_METADATA_KEYS,
     WorkflowExecution,
-    current_intake_execution,
+    current_execution,
     execution_from_metadata,
     execution_metadata,
     routine_start_kind_from_metadata,
@@ -314,7 +314,7 @@ async def chat_mcp_credential(
     recorded in the credential's metadata, where a refresh finds it again.
     """
     execution = (
-        (workflow_execution or routine_execution or current_intake_execution.get())
+        (workflow_execution or routine_execution or current_execution.get())
         if chat_session_id
         else None
     )
@@ -442,7 +442,7 @@ async def _refresh_chat_credential_locked(
     receiver_name: str | None = None,
     add_primary: bool = False,
 ) -> None:
-    execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    execution = (routine_execution or current_execution.get()) if chat_session_id else None
     started_private = (
         routine_start_private(execution)
         if routine_started_private == "from_fire"

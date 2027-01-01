@@ -43,7 +43,7 @@ from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession
 from daimon.core.pressed_call import PressedCall, pressed_turn
 from daimon.core.routine_approval import revision_now
 from daimon.core.signed_server_access import LIST_REFUSALS
-from daimon.core.stores.lead_intake import fire_revision
+from daimon.core.stores.execution_grants import fire_revision
 from daimon.core.stores.routines import get_routine
 from pydantic import JsonValue
 

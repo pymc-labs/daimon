@@ -83,8 +83,8 @@ from daimon.core.connector_relay import (
     routed_through_app,
 )
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.github_credentials import encrypt_token
-from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,

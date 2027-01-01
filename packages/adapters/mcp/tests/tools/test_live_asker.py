@@ -13,13 +13,13 @@ from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.connections.manage import go_on
 from daimon.core.connections.model import Person
 from daimon.core.contained_run import ContainedClaim, ContainedGrant, RunIdentity
-from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.execution_grant import current_execution
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import web_chat
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
-from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.execution_grants import routine_execution
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import SessionProvenance, record_agent_chat_driver
 from daimon.core.stores.task_continuations import record_continuation
@@ -248,7 +248,7 @@ async def test_a_routine_runs_for_its_owner(turns: Turns) -> None:
         started_private=False,
         revision=revision_of(began),
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         auth = turns.auth(routine_id=made.id, execution_id=grant[1])
         asking = await live_asker(turns.runtime, auth)

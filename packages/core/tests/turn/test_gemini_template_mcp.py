@@ -327,12 +327,8 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
     from daimon.core.config import McpIdentitySettings
     from daimon.core.direct_messages import DirectMessageAccessRevoked
     from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.execution_grant import WorkflowExecution, current_execution, lane_grant
     from daimon.core.headless_runner import StepTurn
-    from daimon.core.lead_intake_execution import (
-        WorkflowExecution,
-        current_intake_execution,
-        lane_grant,
-    )
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.stores import tenant_ledger
     from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
@@ -458,7 +454,7 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
             if kind == "dm_timer":
                 await direct_messages.run_dm_timer(deps, row, prompt="reminder")
             elif kind == "room_job":
-                fire = current_intake_execution.set((row.id, uuid.uuid4()))
+                fire = current_execution.set((row.id, uuid.uuid4()))
                 try:
                     admission = await provider_routine.admit_provider_routine(
                         deps,
@@ -482,7 +478,7 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
                         prompt="room job",
                     )
                 finally:
-                    current_intake_execution.reset(fire)
+                    current_execution.reset(fire)
             elif kind == "workflow_step":
                 workflow_run_id, lane = uuid.uuid4(), "main"
                 scope_id = provider_routine.workflow_scope_thread(workflow_run_id, lane)
@@ -497,7 +493,7 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
                     workflow_step_id=uuid.uuid4(),
                     on_session=on_session,
                 )
-                held = current_intake_execution.set(
+                held = current_execution.set(
                     WorkflowExecution(workflow_run_id, lane_grant(workflow_run_id, lane))
                 )
                 try:
@@ -527,7 +523,7 @@ async def test_continuation_preparation_has_no_owner_dm_credential(
                         on_session=step.on_session,
                     )
                 finally:
-                    current_intake_execution.reset(held)
+                    current_execution.reset(held)
             else:
                 await direct_messages.run_channel_timer(
                     deps, row, prompt="reminder", role=Role.USER
@@ -963,20 +959,20 @@ async def test_a_template_agent_another_turn_made_again_is_read_once_more(templa
 async def test_an_agent_steps_credential_signs_its_run_and_lane(template):
     """A provider step's Daimon credential carries the run and its lane's grant, as MA's chat
     credential does: the server and the relay then apply that step's decider and claims."""
-    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.execution_grant import WorkflowExecution, current_execution
 
     request, *_ = template
     selected, runtime = await _prepared(request)
     connection = _connection(selected)
     transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
     grant = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
-    held = current_intake_execution.set(grant)
+    held = current_execution.set(grant)
     try:
         token = await transport.mcp_secrets(
             request.scope, connection.credential_ref, connection.url
         )
     finally:
-        current_intake_execution.reset(held)
+        current_execution.reset(held)
     claims = jwt.decode(token, options={"verify_signature": False})
     assert (claims["workflow_run_id"], claims["execution_id"]) == tuple(map(str, grant)), claims
     await runtime.end_of_turn()
@@ -988,7 +984,7 @@ async def test_a_routine_fires_credential_signs_the_fire_and_takes_its_own_tools
 ):
     """The server then knows the run for a routine's, as on Claude, and lists it the tools
     only a run gets (`own_tools`). They are its own, so the consented catalogue still holds."""
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.mcp_oauth import discovery
 
     request, *_ = template
@@ -1004,13 +1000,13 @@ async def test_a_routine_fires_credential_signs_the_fire_and_takes_its_own_tools
 
     monkeypatch.setattr(discovery, "list_mcp_tools", as_a_run)
     fire = (uuid.uuid4(), uuid.uuid4())
-    held = current_intake_execution.set(fire)
+    held = current_execution.set(fire)
     try:
         token = await transport.mcp_secrets(
             request.scope, connection.credential_ref, connection.url
         )
     finally:
-        current_intake_execution.reset(held)
+        current_execution.reset(held)
     claims = jwt.decode(token, options={"verify_signature": False})
     assert (claims["routine_id"], claims["execution_id"]) == tuple(map(str, fire)), claims
     assert "workflow_run_id" not in claims, claims
@@ -1427,7 +1423,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     )
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.door_selection import eligible_agent_doors
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.provider_routine import admit_provider_routine, run_provider_routine
@@ -1630,7 +1626,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
         return "456"
 
     held = (
-        current_intake_execution.set((row.id, execution_id))
+        current_execution.set((row.id, execution_id))
         if kind in ("dm_routine", "room_job")
         else None
     )
@@ -1715,7 +1711,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                 )
     finally:
         if held is not None:
-            current_intake_execution.reset(held)
+            current_execution.reset(held)
     if kind == "watch":
         assert seen == []
         async with deps.sessionmaker() as db:
@@ -2113,7 +2109,7 @@ async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
 async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(template, monkeypatch):
     """The source catalogue is minted without the run, so a step's allowlist adds the step
     tools by name (`complete_step`); any other turn's never lists them."""
-    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.execution_grant import WorkflowExecution, current_execution
     from daimon.core.mcp_oauth import discovery
     from daimon.core.turn.runtime_manifest import capture_preparation_source
 
@@ -2126,11 +2122,11 @@ async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(templa
 
     async def allowed(*, step: bool) -> set[str]:
         run = WorkflowExecution(uuid.uuid4(), uuid.uuid4()) if step else None
-        held = current_intake_execution.set(run)
+        held = current_execution.set(run)
         try:
             captured = await capture_preparation_source(request, fresh=True)
         finally:
-            current_intake_execution.reset(held)
+            current_execution.reset(held)
         (representation,) = [r for r in captured.representations if r.target.mcp_servers]
         (connection,) = representation.target.mcp_servers
         return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
@@ -2142,7 +2138,7 @@ async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(templa
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_a_routine_runs_provider_allowlist_carries_the_window_tool(template, monkeypatch):
     """`read_window` reaches a Discord routine's run that is not held, and no chat."""
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.mcp_oauth import discovery
     from daimon.core.turn.runtime_manifest import capture_preparation_source
     from daimon.core.turn_hold import TurnHold
@@ -2156,11 +2152,11 @@ async def test_a_routine_runs_provider_allowlist_carries_the_window_tool(templat
     monkeypatch.setattr(discovery, "list_mcp_tools", listed)
 
     async def allowed(request: Any, *, fire: bool) -> set[str]:
-        held = current_intake_execution.set((uuid.uuid4(), uuid.uuid4()) if fire else None)
+        held = current_execution.set((uuid.uuid4(), uuid.uuid4()) if fire else None)
         try:
             captured = await capture_preparation_source(request, fresh=True)
         finally:
-            current_intake_execution.reset(held)
+            current_execution.reset(held)
         (representation,) = [r for r in captured.representations if r.target.mcp_servers]
         (connection,) = representation.target.mcp_servers
         return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]

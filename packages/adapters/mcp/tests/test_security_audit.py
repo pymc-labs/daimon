@@ -20,7 +20,7 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events

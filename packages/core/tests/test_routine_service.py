@@ -40,7 +40,7 @@ from daimon.core.rule_views import RuleViewer
 from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import RoutineDestinationKind
-from daimon.core.stores.lead_intake import record_tools_digest
+from daimon.core.stores.execution_grants import record_tools_digest
 from daimon.core.stores.routines import claim_due_fireable
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_routine, new_routine_execution

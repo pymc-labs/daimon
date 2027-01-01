@@ -37,9 +37,11 @@ from daimon.core.auxiliary_calls import AuxiliaryPurpose
 from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.pricing import (
     AGENT_WEB_SEARCH_USD,
+    MODEL_PRICING,
     ModelRates,
     ProviderPrice,
     UsageTokens,
+    awaits_cache_write_rate,
     cost_of,
     side_call_rates,
     usage_tokens,
@@ -401,11 +403,16 @@ async def record_provider_usage(
             observation, price=provider_price, infrastructure_usd=infrastructure_usd, markup=markup
         )
     if (outcome := current_outcome.get()) is not None:
+        # Left pending above, these writes have no cost; pricing them would fail the turn.
+        unpriced = provider_price is not None and awaits_cache_write_rate(
+            observation, provider_price
+        )
         outcome.note_usage(
             observation,
             metered=True,
-            provider_price=provider_price,
+            provider_price=None if unpriced else provider_price,
             infrastructure_usd=infrastructure_usd,
+            reuse_provider_price=not unpriced,
         )
     return settled
 
@@ -432,6 +439,7 @@ async def _record_tool_model_usage(
     cache_write_input_tokens: int = 0,
     selfhosted: SelfhostedSideCalls | None = None,
     reported_cost_usd: Decimal | None = None,
+    observed_at: datetime | None = None,
 ) -> float | None:
     """One usage_events row plus one debit ledger row for a model call made outside a turn;
     returns its cost.
@@ -439,6 +447,9 @@ async def _record_tool_model_usage(
     `selfhosted` bills at its frozen price by a turn's rule (`bounded_report` included) and
     keeps that cost on the row, so caps and summaries count it; a cost that price cannot
     bound is logged, never billed.
+
+    `observed_at` dates both rows when `pricing` is a listed tariff's, picked for that time.
+    Otherwise the database does, as it stores them.
 
     Takes plain ints: callers resolve token counts from their own SDK response
     first. `managed_session_id`/`event_id` default to fresh synthetic ids
@@ -474,7 +485,7 @@ async def _record_tool_model_usage(
         input_cached_tokens=cache_read_input_tokens,
         completeness="measured",
         reported_cost_usd=reported_cost_usd,
-        observed_at=datetime.now(UTC),
+        observed_at=observed_at or datetime.now(UTC),
     )
     tokens = usage_tokens(observation)
     assert tokens is not None
@@ -504,6 +515,7 @@ async def _record_tool_model_usage(
             agent_id=agent_id,
             settled_usd=settled,
             capped=bound is not None,
+            occurred_at=observed_at,
         )
         cost = cost_of(observation, pricing) if settled is None else float(settled)
         debit = (
@@ -518,6 +530,7 @@ async def _record_tool_model_usage(
             reason=reason,
             idempotency_key=f"{idempotency_prefix}:{managed_session_id}:{event_id}",
             channel_id=channel_id,
+            occurred_at=observed_at,
         )
     return cost
 
@@ -673,7 +686,12 @@ async def record_auxiliary_usage(
     if (provider == "selfhosted") != (selfhosted is not None):
         raise ValueError("a self-hosted side call is billed at its own frozen price")
     prompt = 0 if summed else input_tokens + cache_read_input_tokens + cache_write_input_tokens
-    pricing = None if selfhosted is not None else side_call_rates(model_id, prompt)
+    # Only a listed tariff has days; the call is one instant for its rates and its rows.
+    listed = selfhosted is None and model_id not in MODEL_PRICING
+    observed_at = datetime.now(UTC) if listed else None
+    pricing = (
+        None if selfhosted is not None else side_call_rates(model_id, prompt, seen=observed_at)
+    )
     return await _record_tool_model_usage(
         sessionmaker=sessionmaker,
         tenant_id=tenant_id,
@@ -695,4 +713,5 @@ async def record_auxiliary_usage(
         cache_write_input_tokens=cache_write_input_tokens,
         selfhosted=selfhosted,
         reported_cost_usd=reported_cost_usd,
+        observed_at=observed_at,
     )

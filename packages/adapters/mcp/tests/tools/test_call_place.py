@@ -12,10 +12,10 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import _call_place
 from daimon.adapters.mcp.tools._call_place import call_place
-from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.execution_grant import current_execution
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import Role
-from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.execution_grants import routine_execution
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import revision_of
@@ -183,7 +183,7 @@ async def test_a_routine_s_fire_keeps_the_owner_and_room_it_began_with(
         started_private=False,
         revision=revision_of(began),
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         if edit is not None:
             await db_session.execute(

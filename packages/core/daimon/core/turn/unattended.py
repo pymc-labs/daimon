@@ -42,7 +42,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_PRIVATE_DM,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.lead_intake_execution import current_routine_fire
+from daimon.core.execution_grant import current_routine_fire
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     RelayCatalogues,
@@ -675,7 +675,7 @@ async def _note_private_tools(deps: TurnDeps, tenant_id: uuid.UUID) -> None:
     """Record on the running fire that its session took the private list. A fire that is gone
     refuses the send."""
     from daimon.core.private_job import tools_digest
-    from daimon.core.stores.lead_intake import record_tools_digest
+    from daimon.core.stores.execution_grants import record_tools_digest
 
     fire = current_routine_fire()
     if fire is not None:

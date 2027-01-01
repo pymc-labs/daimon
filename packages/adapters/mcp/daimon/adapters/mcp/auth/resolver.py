@@ -61,7 +61,7 @@ class AuthIdentity:
     platform: str | None = None
     external_id: str | None = None  # guild snowflake from tenant.external_id
     agent_id: uuid.UUID | None = None
-    # Signed lead-intake routine execution grant, never a tool argument.
+    # Signed routine execution grant, never a tool argument.
     routine_id: uuid.UUID | None = None
     execution_id: uuid.UUID | None = None
     routine_started_private: bool | None = None

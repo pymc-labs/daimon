@@ -156,6 +156,7 @@ async def test_actual_native_sdk_host_footer_joins_complete_controlled_inventory
         provider=backend,
         model=model.id,
         checked_on=controls.NOW.date(),
+        admitted_on=controls.NOW.date(),
         input=Decimal(1),
         output=Decimal(5),
         cache_read=Decimal("0.1"),
