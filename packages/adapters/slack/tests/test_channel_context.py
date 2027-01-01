@@ -44,11 +44,12 @@ from daimon.core.authz import AgentRef, Subject, Surface, build_turn_place
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.features.model_input import FULL_HISTORY
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
+from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.untrusted import UNTRUSTED_NOTE
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.stopped_clock import stopped_clock
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -332,7 +333,7 @@ async def test_load_channel_read_policy_decides_on_the_stored_policy(
         agent_rules={"home-agent": AgentRule(runs_in=(_CHANNEL,))},
     )
     async with db_session_factory() as session:
-        await set_access_policy(session, tenant_id=tenant.tenant_id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.tenant_id, policy=policy)
         await session.commit()
 
     async def load(agent: str) -> ChannelReadPolicy | None:
@@ -628,7 +629,7 @@ async def test_a_recovery_reseed_rereads_the_policy(
             channel_rules={f"{_CHANNEL}:{sealed_ts}": ChannelRule(readers="inside")}
         )
         async with db_session_factory() as session:
-            await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+            await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
             await session.commit()
         messages.append(await reseed_user_message())
         raise _TurnStopped

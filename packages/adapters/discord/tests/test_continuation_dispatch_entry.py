@@ -45,7 +45,6 @@ from daimon.core.outside_access import outside_access
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import host_call_cards as host_cards
 from daimon.core.stores import tenant_ledger
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import ContinuationReason, Role, TaskContinuationRow
@@ -61,6 +60,7 @@ from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db_faults import MARK_TURN, database_refuses
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
@@ -423,7 +423,7 @@ async def _run_continuation(
             requester_account = await get_account(session, principal.account_id)
             assert requester_account is not None
             account = requester_account
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(internal_role_ids=("9001",)),

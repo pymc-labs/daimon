@@ -28,12 +28,13 @@ from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -229,7 +230,7 @@ async def test_a_server_admin_is_sent_to_chat_to_confirm_an_open_network(
 ) -> None:
     """The form has no confirm step, so it writes nothing and points at chat, which asks."""
     async with service_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(channel_rules={GROWTH: ChannelRule(readers="inside")}),

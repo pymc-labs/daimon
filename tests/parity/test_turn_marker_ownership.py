@@ -49,8 +49,13 @@ _REPLACEMENT = "sess_parity_test"
 _FIRST = "sess_first"
 _OTHER_TURN = "the-other-turns-card"
 
-#: Discord also as a process that records how each message ends.
-_platforms = pytest.mark.parametrize("platform", ["discord", "discord-recorded", "slack", "teams"])
+#: Each also as a process that records how its messages end.
+_DISCORD_RECORDED = "discord, messages recorded"
+_TEAMS_RECORDED = "teams, messages recorded"
+
+_platforms = pytest.mark.parametrize(
+    "platform", ["discord", _DISCORD_RECORDED, "slack", "teams", _TEAMS_RECORDED]
+)
 
 
 @dataclass
@@ -67,7 +72,7 @@ class _Room:
     parent_id: str
     thread_id: str
     router: MARouter
-    recorded: bool = False
+    records_messages: bool = False
 
     async def marked(self) -> list[tuple[str, str | None]]:
         async with self.factory() as session:
@@ -131,8 +136,11 @@ class _Room:
             return await SlackDriver().dispatch_turn(
                 **common, channel_id=self.parent_id, thread_ts=self.thread_id
             )
-        recorded = DiscordDriver(message_mode="writer" if self.recorded else "reader")
-        driver = recorded if self.platform == "discord" else TeamsDriver()
+        driver = (
+            DiscordDriver(message_mode="writer" if self.records_messages else "reader")
+            if self.platform == "discord"
+            else TeamsDriver(writes_messages=self.records_messages)
+        )
         return await driver.dispatch_turn(**common, channel_id=self.thread_id)
 
 
@@ -143,8 +151,8 @@ def _stream(session_id: str) -> str:
 async def _room(
     platform: str, db_session: AsyncSession, factory: async_sessionmaker[AsyncSession]
 ) -> _Room:
-    recorded = platform == "discord-recorded"
-    platform = "discord" if recorded else platform
+    records_messages = platform in (_DISCORD_RECORDED, _TEAMS_RECORDED)
+    platform = platform.partition(",")[0]
     if platform == "slack":
         workspace, user, parent, thread = "T_MARKER", "U_MARKER", "C_MARKER", "9000006000.000001"
     else:
@@ -173,7 +181,7 @@ async def _room(
         parent,
         thread,
         build_turn_router(str(tenant.id)),
-        recorded,
+        records_messages,
     )
     room.router.add_session(
         ma_session(id=_FIRST, agent_id=AGENT_ID, model=MODEL_ID, environment_id=ENV_ID)

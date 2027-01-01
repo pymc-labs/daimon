@@ -17,11 +17,11 @@ from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.continuity.watch_reports import dispatch_watch_report
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import tenant_ledger, watches
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     list_response,
@@ -86,7 +86,7 @@ async def test_watch_entry_rechecks_access_and_capabilities(
     resolver = CachedMembershipResolver(membership)
     if by_role:
         async with db_session_factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_role_ids=("77",))
             )
             if anew:
@@ -171,7 +171,7 @@ async def test_watch_entry_rechecks_access_and_capabilities(
                 elif mode == "category_moved_during_turn":
                     rest.category_id = "900"
                     async with db_session_factory.begin() as db:
-                        await set_access_policy(
+                        await seed_access_policy(
                             db,
                             tenant_id=tenant.id,
                             policy=TenantAccessPolicy(category_rules={"900": {"writers": "none"}}),
@@ -331,7 +331,7 @@ async def test_watch_entry_rechecks_access_and_capabilities(
         elif scenario == "destination":
             async with db_session_factory.begin() as db:
                 if mode == "seal_after_admit":
-                    await set_access_policy(
+                    await seed_access_policy(
                         db,
                         tenant_id=tenant.id,
                         policy=TenantAccessPolicy(sealed_channel_ids=("4241",)),

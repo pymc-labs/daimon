@@ -65,7 +65,6 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts, discord_raw_facts, workspace_members
 from daimon.core.stores import connections as connection_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_memory_stores import (
     insert_memory_store,
     insert_personal_memory_store,
@@ -106,6 +105,7 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import unattended
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.outcomes import current_outcome
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import (
@@ -1968,7 +1968,7 @@ async def test_current_authority_refuses_before_session_allocation(
             )
         policy = TenantAccessPolicy()
     async with harness.factory.begin() as db:
-        await set_access_policy(db, tenant_id=row.tenant_id, policy=policy)
+        await seed_access_policy(db, tenant_id=row.tenant_id, policy=policy)
     await harness.fire(row)
     assert not harness.upstream.state.sessions
     assert opened == [], "refused before any DM is opened"
@@ -2698,7 +2698,7 @@ async def test_a_private_job_is_told_only_of_the_attached_server(
                 {"north": {"member_roles": [str(GUILD + 1)], "mcp_servers": ["records"]}}
             )  # fmt: skip
             policy["internal_role_ids"] = [str(GUILD + 1)]
-            await set_access_policy(
+            await seed_access_policy(
                 db, tenant_id=harness.tenant.id, policy=TenantAccessPolicy.model_validate(policy)
             )
             await put_named_spaces(db, tenant_id=harness.tenant.id, rooms={"north": ()})
@@ -3049,14 +3049,14 @@ async def _while_it_was_written(harness: Harness, change: str) -> None:
             )
         if change == "room_sealed":
             policy = TenantAccessPolicy(sealed_channel_ids=(WATCHED_ROOM,))
-            await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
+            await seed_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
         elif change == "dms_off":
             await set_dm_enabled(db, tenant_id=harness.tenant.id, enabled=False)
         elif change == "owner_is_marked_foreign":
             await mark_principal_foreign(db, account_id=harness.accounts[OWNER_A])
         elif change == "agent_kept_to_a_room":
             policy = TenantAccessPolicy(agent_rules={"daimon": AgentRule(runs_in=(WATCHED_ROOM,))})
-            await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
+            await seed_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
         elif change == "memory_read_only":
             await set_workspace_feature(
                 db,
@@ -3305,7 +3305,7 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
     if change == "allowed_role_lost":
         policy = TenantAccessPolicy(invoker_role_ids=("700",))
         async with harness.factory.begin() as db:
-            await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
+            await seed_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
 
     async def grant(*, out: tuple[str, ...] = ()) -> None:
         # Naming a role makes every check look the owner's roles up.

@@ -19,7 +19,6 @@ from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.config import Settings
 from daimon.core.errors import ConfigError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_owners import set_owner
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -27,6 +26,7 @@ from daimon.core.stores.identity import get_or_create_cli_principal, mark_princi
 from daimon.core.stores.mcp_tokens import list_mcp_tokens
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -60,7 +60,7 @@ class _Workspace:
                 session, tenant_id=tenant.id, os_user="operator"
             )
             self.operator_id = operator.account_id
-            await set_access_policy(
+            await seed_access_policy(
                 session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("710",))
             )
             await set_feature_value(

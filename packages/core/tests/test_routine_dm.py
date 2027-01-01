@@ -11,13 +11,13 @@ from daimon.core.errors import StoreError
 from daimon.core.routine_delivery import delivery_target, destination_shape_error
 from daimon.core.routines import has_private_output
 from daimon.core.rule_views import routine_destination_channel
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.routines import (
     PrivateRequester,
     create_routine,
     record_result,
     update_routine,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -88,7 +88,7 @@ async def test_dm_update_preserves_origin_and_refuses_new_source_seal(db_session
         destination_kind="dm",
     )
     assert updated is not None and updated.channel_id == "456" and updated.destination_id == "123"
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
@@ -108,7 +108,7 @@ async def test_later_restricted_dm_source_allows_only_a_pause(
     db_session: AsyncSession, private: bool
 ) -> None:
     row = await _create(db_session, channel_id="456", private=private)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
@@ -141,7 +141,7 @@ async def test_later_restricted_source_allows_leaving_dm(
     db_session: AsyncSession, private: bool, destination: str
 ) -> None:
     row = await _create(db_session, channel_id="456", private=private)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(channel_rules={"456": ChannelRule(readers="inside")}),
@@ -245,7 +245,7 @@ async def test_thread_conversion_preserves_source_and_checks_later_seals(db_sess
         db_session, destination_kind="thread", destination_id="789", channel_id="456"
     )
     policy = TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")})
-    await set_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
     with pytest.raises(StoreError, match="restricted source"):
         await update_routine(
             db_session,
@@ -254,7 +254,7 @@ async def test_thread_conversion_preserves_source_and_checks_later_seals(db_sess
             tenant_id=row.tenant_id,
             destination_kind="dm",
         )
-    await set_access_policy(db_session, tenant_id=row.tenant_id, policy=TenantAccessPolicy())
+    await seed_access_policy(db_session, tenant_id=row.tenant_id, policy=TenantAccessPolicy())
     converted = await update_routine(
         db_session,
         row.id,
@@ -264,7 +264,7 @@ async def test_thread_conversion_preserves_source_and_checks_later_seals(db_sess
     )
     assert converted is not None
     assert (converted.channel_id, converted.source_thread_id) == ("456", "789")
-    await set_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=row.tenant_id, policy=policy)
     assert keeps_routine_inside(policy, converted), "the fire-time gate retains thread provenance"
     with pytest.raises(StoreError, match="restricted source"):
         await update_routine(
@@ -356,7 +356,7 @@ async def test_source_pair_survives_changing_budget_and_clearing_delivery(db_ses
     )
     assert cleared is not None and cleared.channel_id == "999"
     assert (cleared.source_channel_id, cleared.source_thread_id) == ("456", "789")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=row.tenant_id,
         policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),

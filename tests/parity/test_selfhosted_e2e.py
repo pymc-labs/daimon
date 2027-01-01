@@ -53,7 +53,7 @@ from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.specs import SkillRef as SeededSkill
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import scoped_config_write, selfhosted_catalog
-from daimon.core.stores.access_policy import set_access_policy, set_selfhosted_models
+from daimon.core.stores.access_policy import set_selfhosted_models
 from daimon.core.stores.context_providers import set_provider
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -66,6 +66,7 @@ from daimon.core.turn.notices import render_termination_notice, selfhosted_copy
 from daimon.core.turn.state import extract_final_response
 from daimon.core.turn.steering import Attached
 from daimon.core.turn.termination import TerminationReason, termination_reason
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
 from mux.contracts.config import BackendConfig
@@ -1021,7 +1022,7 @@ async def _seal_channel_on(
         await environments.create(scope, made.model_copy(update={"name": name}), key=name)
     channel = ChannelScopeRef(tenant_id=e2e.tenant_id, channel_id=CHANNEL)
     async with e2e.sessionmaker.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=e2e.tenant_id,
             policy=TenantAccessPolicy(

@@ -51,7 +51,7 @@ from daimon.core.skills.add import SkillAddResult
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_upload
 from daimon.core.stores import agent_backends, selfhosted_catalog
 from daimon.core.stores import agent_memory_stores as bindings
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_rekey import rekey_agent
 from daimon.core.stores.domain import HostRule
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog, library_owner
@@ -59,6 +59,7 @@ from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, pe
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn import session_skills
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.settings_mock import bare_settings
@@ -103,7 +104,7 @@ async def test_convert_keeps_rules_and_archives_the_twin_raw(
 ) -> None:
     """The record takes the name and rules; the MA twin is archived, never forgotten."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules={"analyst": AgentRule(invoker_role_ids=("111",))}),

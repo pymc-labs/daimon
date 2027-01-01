@@ -428,8 +428,8 @@ async def test_config_keeps_a_channels_own_agent_inside_it(db_session: AsyncSess
     """Routing that would break channel isolation exits and writes nothing."""
     from daimon.adapters.cli.commands.config import _config_set_entry, _config_unset_entry
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.scoped_config_read import get_scope
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -439,7 +439,7 @@ async def test_config_keeps_a_channels_own_agent_inside_it(db_session: AsyncSess
     await set_fields(
         db_session, scope=other, tenant_id=tenant.id, agent_name="shared", mode="agent"
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

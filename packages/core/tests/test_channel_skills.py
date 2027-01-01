@@ -60,7 +60,6 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.specs import SkillRef
 from daimon.core.stores import agent_backends
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_changes import list_changes
 from daimon.core.stores.channel_skills import (
     add_channel_skill,
@@ -71,6 +70,7 @@ from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn.runtime_defaults import capture_template_rows
 from daimon.core.turn.runtimes import hosted_profiles
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.settings_mock import bare_settings
@@ -204,7 +204,7 @@ async def test_the_answering_agents_own_upload_is_usable_unless_isolated_elsewhe
     usable = await choose()
     assert not isinstance(usable, str) and usable.owner_agent_name == "rx"
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

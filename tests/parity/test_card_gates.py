@@ -205,6 +205,10 @@ class World:
     )
     #: Who Slack says is an admin of the workspace.
     admins: set[str] = field(default_factory=lambda: {ADMIN})
+    #: Whether the provider still has the agent, and what else happens while it is asked.
+    agent_there: bool = True
+    provider_down: bool = False
+    meanwhile: str | None = None
 
     @property
     def workspace(self) -> str:
@@ -260,10 +264,17 @@ class World:
     def adapter(self) -> Any:
         """What the chat adapters read of their runtime."""
         agents = MARouter()
-        agents.add_agent_list(ma_agent(id="agent_x", name="Researcher", tenant_id=self.tenant_id))
+        there = [ma_agent(id="agent_x", name="Researcher", tenant_id=self.tenant_id)]
+        agents.add_agent_list(*there * self.agent_there)
 
-        def dispatch(request: httpx.Request) -> httpx.Response:
+        async def dispatch(request: httpx.Request) -> httpx.Response:
             self.steps.append("agent lookup")
+            if self.meanwhile is not None:
+                async with self.sessions.begin() as session:
+                    await session.execute(text(self.meanwhile))
+                self.meanwhile = None
+            if self.provider_down:
+                return httpx.Response(503)
             return agents.dispatch(request)
 
         return SimpleNamespace(

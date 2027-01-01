@@ -32,7 +32,12 @@ from typing import Any, Final, Protocol
 import httpx
 import structlog
 from daimon.adapters.teams.identity import TeamsInbound
-from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
+from daimon.adapters.teams.lifecycle import (
+    TEAMS_SEND_ERRORS,
+    HandlerRevoked,
+    SendTerms,
+    send_terms,
+)
 from daimon.core.turn.lifecycle import Acknowledgment
 
 log = structlog.get_logger(__name__)
@@ -141,9 +146,14 @@ class TeamsReactions:
         self._queue(target, EYES, add=False)
 
     def mark_queued(
-        self, inbound: TeamsInbound, *, allowed: Callable[[], Awaitable[bool]] | None = None
+        self,
+        inbound: TeamsInbound,
+        *,
+        allowed: Callable[[], Awaitable[bool]] | None = None,
+        still: Callable[[], bool] | None = None,
     ) -> None:
-        """⌛ on a message waiting behind the turn running in its chat, once `allowed` says yes.
+        """⌛ on a message waiting behind the turn running in its chat, once `allowed` says yes
+        and if it `still` waits in the step of the call.
 
         `allowed` runs in the background, ahead of the add on the message's
         chain, so a removal queued meanwhile still waits for its answer.
@@ -151,7 +161,7 @@ class TeamsReactions:
         if self._react is None or (target := reaction_target(inbound)) is None:
             return
         self._queued[(inbound.conversation_id, inbound.activity_id)] = target
-        self._queue(target, HOURGLASS, add=True, allowed=allowed)
+        self._queue(target, HOURGLASS, add=True, allowed=allowed, still=still)
 
     def mark_waiting(
         self,
@@ -159,6 +169,7 @@ class TeamsReactions:
         *,
         on: bool,
         allowed: Callable[[], Awaitable[bool]] | None = None,
+        still: Callable[[], bool] | None = None,
     ) -> None:
         """👀 on a personal-chat message its burst holds (`on`, once `allowed` says yes), or off.
 
@@ -168,7 +179,7 @@ class TeamsReactions:
             return
         if on:
             self._waiting[target.key] = target
-            self._queue(target, EYES, add=True, allowed=allowed)
+            self._queue(target, EYES, add=True, allowed=allowed, still=still)
         elif self._waiting.pop(target.key, None) is not None:
             self._queue(target, EYES, add=False)
 
@@ -211,13 +222,16 @@ class TeamsReactions:
         add: bool,
         known: bool = True,
         allowed: Callable[[], Awaitable[bool]] | None = None,
+        still: Callable[[], bool] | None = None,
     ) -> None:
         react = self._react
         if react is None or self._closed:
             return
         key = target.key
         previous = self._chains.get(key)
-        run = self._run(react, previous, target, reaction, add=add, known=known, allowed=allowed)
+        run = self._run(
+            react, previous, target, reaction, add=add, known=known, allowed=allowed, still=still
+        )
         task = self._spawn(run)
         self._chains[key] = task
         self._running.add(task)
@@ -239,6 +253,7 @@ class TeamsReactions:
         add: bool,
         known: bool,
         allowed: Callable[[], Awaitable[bool]] | None,
+        still: Callable[[], bool] | None,
     ) -> None:
         if previous is not None:
             await asyncio.wait([previous])  # never raises: its outcome is its own
@@ -262,12 +277,18 @@ class TeamsReactions:
         self._next_slot = slot + MIN_INTERVAL_S
         if slot > now:
             await self._sleep(slot - now)
+        if still is not None and not still():
+            self._remember_absent(mark)
+            log.debug("teams.reaction.skipped", reaction=reaction, add=add, reason="too_late")
+            return
         try:
+            # This task's own terms: a removal goes out whatever its caller's sends depend on.
+            send_terms.set(SendTerms() if still is None else SendTerms(still))
             async with asyncio.timeout(CALL_TIMEOUT_S):
                 await react(target, reaction, add=add)
-        except (*TEAMS_SEND_ERRORS, TimeoutError) as err:
+        except (HandlerRevoked, *TEAMS_SEND_ERRORS, TimeoutError) as err:
             # Only a refusal is known not to have landed; a timeout may have.
-            if add and isinstance(err, httpx.HTTPStatusError):
+            if add and isinstance(err, (HandlerRevoked, httpx.HTTPStatusError)):
                 self._remember_absent(mark)
             status = getattr(getattr(err, "response", None), "status_code", None)
             log.debug(

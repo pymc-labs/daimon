@@ -27,12 +27,12 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls.cards import ALREADY_USED_MESSAGE, card_for_request, card_text
 from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import (
     create_credential_request,
     peek_credential_request,
 )
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.connection_server import (
     KEY,
     URL,
@@ -246,7 +246,7 @@ async def test_a_guest_is_not_offered_to_share_with_everyone(scene: Scene) -> No
     """The team's own people, an admin and a workspace with no internal roles notice nothing (the
     test above)."""
     async with scene.deps.upstream.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=scene.world.tenant_id,
             policy=TenantAccessPolicy.model_validate({"internal_role_ids": ["710000000000000001"]}),
         )  # fmt: skip

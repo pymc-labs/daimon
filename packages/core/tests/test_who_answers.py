@@ -11,7 +11,6 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.dm_debounce import DmAnswerIdentity, current_dm_answer_name
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spaces import SpaceSpec, from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.answering import current_answer_name, resolve_asking_person
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.thread_agent_bindings import create_binding
@@ -30,6 +29,7 @@ from daimon.core.who_answers import (
     may_carry,
     who_answers,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -203,7 +203,7 @@ async def test_applied_space_routes_an_outside_person_in_a_room_and_thread(
     room, role = "720000000000000001", "710000000000000001"
     db_session.add(ChannelConfig(tenant_id=tenant.id, channel_id=room, agent_name="room-agent"))
     db_session.add(TenantConfig(tenant_id=tenant.id, agent_name="workspace-agent"))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy.model_validate(
@@ -410,7 +410,7 @@ async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_a
     )
     assert config.agent_name == "deployment-agent"
     assert config.answer_reason is None
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy.model_validate(
@@ -439,7 +439,7 @@ async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_a
 async def test_requester_reader_gets_roles_and_outside_standing(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="700000000000000001")
     role = "710000000000000001"
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(internal_role_ids=("710000000000000002",)),

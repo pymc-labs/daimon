@@ -30,6 +30,7 @@ nav:
       - Discord restarts: discord-restarts.md
       - Slack: slack.md
       - Microsoft Teams: teams.md
+      - Teams restarts: teams-restarts.md
       - Web app: web.md
       - GitHub: github.md
       - GitHub access by person: github-person-access.md

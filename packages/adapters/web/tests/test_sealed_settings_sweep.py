@@ -23,12 +23,12 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.platform_names import ChannelSighting
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role as AccountRole
 from daimon.core.stores.platform_names import upsert_channel_names
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.ma_models import ma_environment
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -441,7 +441,7 @@ async def _sealed(
             platform="discord",
             names={SEAL: ChannelSighting("vault"), OPEN: ChannelSighting("lobby")},
         )
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=owner.tenant_id,
             policy=TenantAccessPolicy(

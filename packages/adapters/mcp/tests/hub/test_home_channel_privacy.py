@@ -22,9 +22,9 @@ from daimon.core.authz import (
     build_turn_place,
 )
 from daimon.core.membership import Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
+from daimon.testing.access_policy import seed_access_policy
 
 from .test_hub_admin_seals import (  # pyright: ignore[reportPrivateUsage]  # noqa: F401
     _TOPIC,
@@ -40,7 +40,7 @@ _POLICY = TenantAccessPolicy(
 
 
 async def _home_policy(hub: _Hub) -> None:  # noqa: F811
-    await set_access_policy(hub.db, tenant_id=hub.tenant_id, policy=_POLICY)
+    await seed_access_policy(hub.db, tenant_id=hub.tenant_id, policy=_POLICY)
     await hub.db.commit()
 
 
@@ -128,7 +128,7 @@ async def test_session_gate_alone_with_a_visible_agent(hub: _Hub) -> None:  # no
     decides: an admin reads their own sealed session and an open one of anyone's,
     never another person's sealed one, even after the channel is opened again."""
     inside = TenantAccessPolicy(channel_rules={_HOME: ChannelRule(readers="inside")})
-    await set_access_policy(hub.db, tenant_id=hub.tenant_id, policy=inside)
+    await seed_access_policy(hub.db, tenant_id=hub.tenant_id, policy=inside)
     await hub.db.commit()
     await _caller(hub, live_admin=True)
     other = uuid.uuid4()
@@ -145,7 +145,7 @@ async def test_session_gate_alone_with_a_visible_agent(hub: _Hub) -> None:  # no
     theirs = await hub.call("list_events", handle="ses_theirs")
     assert theirs.get("isError") and "not found" in str(theirs), theirs
 
-    await set_access_policy(hub.db, tenant_id=hub.tenant_id, policy=TenantAccessPolicy())
+    await seed_access_policy(hub.db, tenant_id=hub.tenant_id, policy=TenantAccessPolicy())
     await hub.db.commit()
     theirs = await hub.call("list_events", handle="ses_theirs")
     assert theirs.get("isError") and _TOPIC not in str(theirs), theirs

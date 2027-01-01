@@ -45,10 +45,11 @@ from daimon.core.routing_facts import UNROUTED_LINE
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.skills.ingest import bundle_from_markdown
 from daimon.core.specs import AgentSpec, SkillRef, SkillRepo
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
@@ -2021,7 +2022,7 @@ async def test_archive_agent_clears_scope_rows_naming_the_agent(
     channel_scope = ChannelScopeRef(tenant_id=tenant.id, channel_id="C_ARCHIVED_DEFAULT")
     await set_fields(db_session, scope=tenant_scope, tenant_id=tenant.id, agent_name="doomed")
     await set_fields(db_session, scope=channel_scope, tenant_id=tenant.id, agent_name="doomed")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules={"doomed": AgentRule(runs_in=("C_OTHER",))}),
@@ -4692,7 +4693,7 @@ async def test_fork_agent_impl_refuses_to_copy_a_pinned_agent_even_for_an_admin(
 ) -> None:
     """A copy would be the pinned agent's prompt, skills and connectors with no pin."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"acme-project": ("C_ACME",)}),

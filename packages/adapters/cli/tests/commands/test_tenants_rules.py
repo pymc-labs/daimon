@@ -12,7 +12,7 @@ from daimon.adapters.cli.commands.tenants import tenants_access_policy_rules
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.access_policy import seed_access_policy
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -45,7 +45,7 @@ async def test_rules_read_legacy_presets_back_as_readers_writers_and_runs_in(
     rt = build_cli_runtime(db_session_factory, anthropic=stub_anthropic, settings=_FakeSettings())
     await provision_tenant(db_session_factory, platform="discord", workspace_id="guild-rules")
     async with db_session_factory() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=derive_tenant_uuid(platform="discord", workspace_id="guild-rules"),
             policy=TenantAccessPolicy(

@@ -32,9 +32,9 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import workflows
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.turn_queue import TurnQueue
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.eventually import eventually
@@ -331,7 +331,7 @@ class Room:
             category_rules={str(category): rule for category in categories},
         )
         async with self.sessions.begin() as session:
-            await set_access_policy(session, tenant_id=TENANT, policy=policy)
+            await seed_access_policy(session, tenant_id=TENANT, policy=policy)
 
     async def workflow_listens(self) -> None:
         """Publish a workflow of Alice's that every mention in this server starts."""

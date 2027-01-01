@@ -24,6 +24,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import security_audit
 from daimon.core.stores.domain import HostRule
 from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import require_owned_sessionmaker
@@ -838,14 +839,13 @@ async def test_default_denial_observation_keeps_the_real_external_user_id(operat
     from datetime import UTC, datetime
 
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores import access_policy
     from daimon.core.stores.domain import Role
     from daimon.core.turn.deps import build_turn_deps
     from daimon.core.turn.errors import AdmissionDenied
 
     rt, tenant, *_ = operator
     async with rt.sessionmaker.begin() as db:
-        await access_policy.set_access_policy(
+        await seed_access_policy(
             db, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("allowed-human",))
         )
     deps = build_turn_deps(

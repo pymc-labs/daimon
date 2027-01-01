@@ -34,6 +34,7 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_lock_order import WorkspaceLock, acquire_github_locks
 from daimon.core.stores.github_panel_grants import activate_grants, stage_panel_grant
 from daimon.core.stores.github_request_choices import (
+    AgentState,
     RequestOver,
     admin_choices,
     request_refusal,
@@ -118,8 +119,8 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
     """Go on with each request in a direct message whose repo an admin has added since.
 
     No admin is asked there, so none answers its card: they add the repo in the server. This
-    grants nothing. Only a grant newer than the request counts, so an agent that asks again with
-    the repo already granted is not woken over and over.
+    grants nothing. Only access newer than the request counts (`access_start`), so an agent that
+    asks again with the repo already granted is not woken over and over.
     """
     eligible = (
         GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
@@ -169,7 +170,7 @@ async def _new_grant_by(session: AsyncSession, request: GitHubAccessRequest) -> 
     added = [granted.get(name.casefold()) for name in request.repo_names]
     if None in added:
         return None
-    return next((grant.granted_by_account_id for grant in added if grant is not None), None)
+    return next((start.by_account_id for start in added if start is not None), None)
 
 
 @dataclass(frozen=True)
@@ -339,6 +340,7 @@ async def approve_connected_request(
     request_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime | None = None,
+    agent: AgentState = "unknown",
 ) -> bool:
     """Add every requested connected repo with today's limits, then resume once.
 
@@ -365,7 +367,7 @@ async def approve_connected_request(
         request.requester_account_id,
     ):
         return False
-    choices = await admin_choices(session, request, account_id=account_id, now=current)
+    choices = await admin_choices(session, request, account_id=account_id, now=current, agent=agent)
     if not await _goes_through(session, request, choices.refused.get("approve"), current):
         return False
     for repo in choices.addable:
@@ -415,6 +417,7 @@ async def approve_connection_request(
     request_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime | None = None,
+    agent: AgentState = "unknown",
 ) -> bool:
     """Remember the one admin decision while GitHub confirmation is pending.
 
@@ -426,7 +429,7 @@ async def approve_connection_request(
     current = now or datetime.now(UTC)
     if request is None:
         return False
-    choices = await admin_choices(session, request, account_id=account_id, now=current)
+    choices = await admin_choices(session, request, account_id=account_id, now=current, agent=agent)
     if not await _goes_through(session, request, choices.refused.get("connect"), current):
         return False
     request.status = "waiting_github"

@@ -18,7 +18,6 @@ from daimon.core.confirmation import (
 )
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.stores import agent_tool_rules as store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_tool_rules import valid_tool_name
 from daimon.core.tool_safety import (
     CONFIRMED_DAIMON_TOOLS,
@@ -39,6 +38,7 @@ from daimon.core.turn.approvals import (
     resolve_bound_rule,
     unattended_decider,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import statements
 from sqlalchemy import Index, Table, inspect, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1221,7 +1221,7 @@ async def test_read_only_edit_validation_has_the_writers_refusals(
     message: str,
 ) -> None:
     tenant_id = await _tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("sealed",))
     )
     edit = dict(

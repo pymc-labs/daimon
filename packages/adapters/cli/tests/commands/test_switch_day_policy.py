@@ -12,8 +12,9 @@ import yaml
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.place_decision import Off, Operation, Placed, decide_operation
-from daimon.core.stores.access_policy import load_access_policy_and_revision, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy_and_revision
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, space_ids
+from daimon.testing.access_policy import seed_access_policy
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -84,7 +85,7 @@ async def test_switch_day_preserves_the_rest_of_the_policy_and_the_effective_spa
         }
     )
     async with w.sessions.begin() as session:
-        rev = await set_access_policy(
+        rev = await seed_access_policy(
             session,
             tenant_id=w.tenant,
             policy=policy,

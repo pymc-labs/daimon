@@ -45,6 +45,10 @@ DECISION_LABELS: Final[Mapping[Decision, str]] = {
     "connect": "Connect and add",
     "decline": "Decline",
 }
+#: What the agent's provider said of the request's agent: it is there, it was deleted, or nobody
+#: knows, because the provider did not answer or was not asked. Only "gone" refuses anything: a
+#: repo can be given without the provider.
+AgentState = Literal["there", "gone", "unknown"]
 UNAVAILABLE_TEXT: Final = "This request is unavailable."
 WAITING_TEXT: Final = "Waiting for GitHub confirmation."
 CONNECT_FIRST_TEXT: Final = "Connect the repo first."
@@ -53,6 +57,7 @@ OWN_CONNECTION_TEXT: Final = (
     "press Connect GitHub and add the repo. Then open this request again and press Approve. "
     "If it is your own request, ask the agent to continue."
 )
+AGENT_GONE_TEXT: Final = "This agent is unavailable."
 UNKNOWN_ADMIN_TEXT: Final = (
     "Daimon doesn't know you as an admin yet. Send it a message, then try again."
 )
@@ -103,11 +108,28 @@ class AdminChoices:
         order: tuple[Decision, ...] = (add, "decline")
         return tuple(decision for decision in order if decision not in self.refused)
 
+    @property
+    def adds(self) -> Decision | None:
+        """How this admin can give the agent the repos now, if at all."""
+        return next((decision for decision in self.offered if decision != "decline"), None)
+
+    @property
+    def closed(self) -> str | None:
+        """All there is to say about a request that is over or waits for someone else."""
+        over = isinstance(self.refused.get("decline"), RequestOver)
+        return self.note if over or is_person_wait(self.request) else None
+
+    @property
+    def read_only_line(self) -> str | None:
+        if not self.read_only:
+            return None
+        what = "this repo" if self.read_only == 1 else f"{self.read_only} of these repos"
+        return f"This agent can only read {what}."
+
     def lines(self, escape: Callable[[str], str] = str) -> list[str]:
         lines = [f"Repo: {escape(name)}" for name in self.names]
-        if self.read_only:
-            what = "this repo" if self.read_only == 1 else f"{self.read_only} of these repos"
-            lines.append(f"This agent can only read {what}.")
+        if self.read_only_line:
+            lines.append(self.read_only_line)
         if self.unconnected:
             some = self.unconnected != 1
             lines.append(f"{self.unconnected} repo{'s need' if some else ' needs'} a connection.")
@@ -147,12 +169,13 @@ async def admin_choices(
     *,
     account_id: uuid.UUID | None,
     now: datetime,
+    agent: AgentState = "unknown",
 ) -> AdminChoices:
     """What `account_id` can decide about this request at `now`. Writes nothing.
 
     Approve holds the request, its repos and the deciding account. Connect omits the repo locks.
     Confirmation supplies its existing decision time. An `account_id` of None is an admin of the
-    platform without an account.
+    platform without an account. `agent` is what the caller learned before it took any lock.
     """
     row = AccessRequest.model_validate(request)
     every: tuple[Decision, ...] = ("approve", "connect", "decline")
@@ -176,6 +199,9 @@ async def admin_choices(
     if row.status == "waiting_github":
         refuse(RequestOver(), "approve", "connect")
         note = WAITING_TEXT
+    elif agent == "gone" and blocked is None:
+        refuse(ValueError(AGENT_GONE_TEXT), "approve", "connect")
+        note = AGENT_GONE_TEXT
     repos = _AskedRepos()
     try:
         repos = await _asked_repos(session, row)

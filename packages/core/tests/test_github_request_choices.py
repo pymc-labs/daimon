@@ -24,8 +24,8 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.github_request_cards import requester_card
 from daimon.core.stores import github_access, github_app_installations, github_connect
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.github_access import HeldRepo
@@ -40,6 +40,7 @@ from daimon.core.stores.github_request_actions import (
 )
 from daimon.core.stores.github_request_choices import admin_choices
 from daimon.core.stores.task_continuations import record_continuation
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -196,7 +197,7 @@ class Scene:
         )  # fmt: skip
 
     async def only_some_channels(self) -> None:
-        await set_access_policy(
+        await seed_access_policy(
             self.session,
             tenant_id=self.tenant_id,
             policy=TenantAccessPolicy(agent_rules={"Helper": AgentRule(runs_in=("team",))}),
@@ -715,6 +716,41 @@ async def test_each_decision_follows_what_the_admin_is_offered(
             assert said == (False if words == GONE else words), decision
             assert await _rows(db_session) == before, decision
         await attempt.rollback()
+
+
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [
+        (some_channels, OWN_CONNECTION),
+        (some_channels_with_a_shared_repo, CHANNELS),
+        (thirteenth_account, THIRTEEN),
+        (reads_another_account, READ_ONLY_TWO),
+        (lost_change, LOST_DRAFT),
+        (invalid_change, INVALID_DRAFT),
+        (unreadable_settings, UNREADABLE),
+        (then(connected, viewer="member"), UNKNOWN_ADMIN),
+    ],
+    ids=[
+        "own-connection", "some-channels", "thirteenth", "read-only-two", "lost-change",
+        "invalid-change", "unreadable-settings", "unknown-admin",
+    ],
+)  # fmt: skip
+async def test_an_admins_own_card_in_a_thread_says_what_is_in_the_way(
+    db_session: AsyncSession, build: Build, reason: str
+) -> None:
+    """Everyone reads a thread, so the card names no repo."""
+    scene = await _scene(db_session)
+    await build(scene)
+    db_session.expire_all()
+    request = await db_session.scalar(select(GitHubAccessRequest))
+    assert request is not None
+    viewer = {"admin": scene.admin_id, "member": scene.member_id}[scene.viewer]
+    choices = await admin_choices(db_session, request, account_id=viewer, now=datetime.now(UTC))
+    card = requester_card(choices.request, choices=choices)
+    assert card.public_text == f"Helper needs GitHub access\n{reason}"
+    assert (card.text, card.primary, card.secondary) == (
+        card.public_text, None, ("Cancel request",)
+    )  # fmt: skip
 
 
 @pytest.mark.parametrize(

@@ -49,7 +49,6 @@ from daimon.core.shared_threads import (
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores import mux_state, tenant_ledger, usage_events
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.admission import Admission
@@ -60,6 +59,7 @@ from daimon.core.turn.prepare import (  # pyright: ignore[reportPrivateUsage]
     _shared_thread,
     bind_session,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import admit_chat, new_thread_session, plain_turn_deps
 from daimon.testing.factories import (
     make_account,
@@ -907,7 +907,7 @@ async def test_access_policy_and_protection_refuse_before_a_shared_thread_is_con
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     await set_channel_backend(db_session, channel_ref(tenant.id, "discord", "chan-1"), _SHARED)
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     calls: list[httpx.Request] = []
     router = resolved_agent_env_router(

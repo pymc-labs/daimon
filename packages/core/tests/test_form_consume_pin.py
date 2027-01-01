@@ -24,9 +24,10 @@ from daimon.core.agent_pins import (
 )
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.stores import credential_requests as store
-from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.agent_files import lock_agent_keys, put_agent_file_if_unchanged
 from daimon.core.stores.domain import CredentialRequestRow
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -69,7 +70,7 @@ async def _seed(db_session: AsyncSession) -> CredentialRequestRow:
 async def _pin(factory: async_sessionmaker[AsyncSession], row: CredentialRequestRow) -> None:
     async with factory.begin() as session:
         await lock_access_policy(session, tenant_id=row.tenant_id)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(agent_channel_pins={"acme": ("C_ELSEWHERE",)}),
@@ -139,7 +140,7 @@ async def _seed_policy(
         return
     async with factory.begin() as session:
         await lock_access_policy(session, tenant_id=row.tenant_id)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(agent_channel_pins={"other": ("C_OTHER",)}),
@@ -179,7 +180,7 @@ async def test_pin_waits_for_a_pending_consume_then_applies_after(
             # consume that held it first has already committed.
             peeked = await store.peek_credential_request(session, token=row.token)
             form_spent_when_pin_locked.append(peeked is not None and peeked.used_at is not None)
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=row.tenant_id,
                 policy=TenantAccessPolicy(agent_channel_pins={"acme": ("C_ELSEWHERE",)}),
@@ -229,7 +230,7 @@ async def test_pin_holding_the_lock_first_is_read_and_refuses(
 
     async with factory() as pinner, pinner.begin():
         await lock_access_policy(pinner, tenant_id=row.tenant_id)
-        await set_access_policy(
+        await seed_access_policy(
             pinner,
             tenant_id=row.tenant_id,
             policy=TenantAccessPolicy(agent_channel_pins={"acme": ("C_ELSEWHERE",)}),

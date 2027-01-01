@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.membership import Membership
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.unattended import (
@@ -18,6 +17,7 @@ from daimon.core.turn.unattended import (
     require_native_unattended_capabilities,
 )
 from daimon.core.turn.unattended_capabilities import UnattendedEntryPoint, capability_policy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
 from mux.contracts.ids import ModelRef
@@ -189,7 +189,7 @@ async def test_native_owner_gate_refuses_a_role_gated_agent_once_the_owner_lost_
 ) -> None:
     tenant = await make_tenant(db_session)
     rules = {"worker": AgentRule(invoker_role_ids=("1",))}
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=rules)
     )
     await db_session.commit()

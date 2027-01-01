@@ -18,7 +18,7 @@ from daimon.adapters.teams.identity import DENIED
 from daimon.core._models import ThreadSession
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.access_policy import seed_access_policy
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -203,7 +203,7 @@ async def test_prose_that_starts_with_a_command_word_runs_a_turn(
 async def _protect(db_factory: async_sessionmaker[AsyncSession], channel_id: str) -> None:
     policy = TenantAccessPolicy(protected_channel_ids=(channel_id,))
     async with db_factory.begin() as session:
-        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(session, tenant_id=TENANT, policy=policy)
 
 
 @pytest.mark.usefixtures("provisioned_tenant")

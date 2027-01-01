@@ -70,7 +70,7 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import agent_avatars, agent_owners
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.scoped_config_write import set_fields
@@ -79,6 +79,7 @@ from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_platform_principal, make_tenant, make_tenant_github_repo
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.slack_notices import shown_text
@@ -323,7 +324,7 @@ async def test_command_renders_agents_view_with_answering_agent_first(
     channel is what the caller is asking about, so it goes above it.
     """
     tenant_id, fernet_key = await _seed_team(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={_OTHER_AGENT: (_CHANNEL_ID,)}),

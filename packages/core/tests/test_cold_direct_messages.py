@@ -19,7 +19,6 @@ from daimon.core.direct_messages import admit_cold_dm, start_cold_dm
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import ChannelScopeRef, ResolvedConfig
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.direct_messages import (
     OwnerDmFence,
@@ -36,6 +35,7 @@ from daimon.core.stores.thread_agent_bindings import get_binding
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.turn.admission import Admission, reauthorize
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_ledger_entry,
@@ -190,7 +190,7 @@ async def test_cold_agent_restrictions_apply_to_admins(db_session_factory, restr
                 agent_rules={"private": AgentRule(runs_in=("123",))},
             )
         )
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     client = build_fake_anthropic(
         resolved_agent_env_router(admission.agent, admission.environment).dispatch
     )
@@ -392,7 +392,7 @@ async def test_dm_admission_does_not_trust_a_previously_resolved_admin(db_sessio
             session, tenant=tenant, agent_name="different", environment_name="default"
         )
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("other",))
         )
         key = dict(

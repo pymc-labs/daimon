@@ -19,7 +19,7 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.membership import Membership
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.stopped_clock import stopped_clock
 from sqlalchemy import text
 
@@ -126,7 +126,7 @@ async def _ends(
 async def _seal(real_dm: Any) -> None:
     policy = TenantAccessPolicy(channel_rules={"123": ChannelRule(readers="inside")})
     async with real_dm.factory.begin() as session:
-        await set_access_policy(session, tenant_id=real_dm.tenants[0].id, policy=policy)
+        await seed_access_policy(session, tenant_id=real_dm.tenants[0].id, policy=policy)
 
 
 async def _delete(real_dm: Any) -> None:

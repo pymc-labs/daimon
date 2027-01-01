@@ -26,9 +26,9 @@ from daimon.core.config import (
     TeamsSettings,
 )
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.teams_threads import new_setup_thread_id
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp.exceptions import ToolError
@@ -312,7 +312,7 @@ async def test_a_protected_channel_refuses_the_post_and_nothing_is_sent(
     """SYS-048: protection covers a channel and every thread under it."""
     tenant = await make_tenant(db_session, platform="teams", workspace_id=_ENTRA)
     policy = TenantAccessPolicy(protected_channel_ids=(protected,))
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     fake = _Fake()
     with pytest.raises(ToolError, match="writers to none"):

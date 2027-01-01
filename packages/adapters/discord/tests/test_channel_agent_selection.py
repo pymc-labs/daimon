@@ -13,9 +13,9 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 
 
@@ -53,7 +53,7 @@ async def test_secret_share_lookup_keeps_unknown_membership_reason(
         tenant = await make_tenant(
             db_session, platform="discord", workspace_id="700000000000000001"
         )
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy.model_validate(

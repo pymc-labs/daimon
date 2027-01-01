@@ -29,9 +29,10 @@ from daimon.core.errors import StoreError
 from daimon.core.features.registry import FEATURES
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_routine, make_tenant
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from rich.console import Console
@@ -359,7 +360,7 @@ async def test_a_deleted_agents_approvals_value_is_cleared_by_its_id(
     tenant_id = uuid.UUID(cast(str, selector.tenant_id))
     gone = AgentApprovals(approvals="off", approvals_set_by="admin-1")
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(agent_approvals={"ag_gone": gone}),

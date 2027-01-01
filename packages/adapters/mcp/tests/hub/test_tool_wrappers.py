@@ -16,8 +16,8 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.testing import AGENT_ID, build_turn_router
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import (
@@ -69,7 +69,7 @@ async def _hub_app(
     if funded:
         await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
 
     hub_tenant = HubTenant(

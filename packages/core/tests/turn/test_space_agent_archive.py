@@ -26,7 +26,6 @@ from daimon.core.space_agents import (
     spaces_this_agent_answers,
 )
 from daimon.core.stores import mux_state
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import FeatureTarget, Role, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -36,6 +35,7 @@ from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.room_spaces import TEAM_ROLE, save_space_agents
@@ -185,7 +185,7 @@ async def _workspace(
         session, tenant=tenant, agent_name="daimon", environment_name="default"
     )
     await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
-    await set_access_policy(
+    await seed_access_policy(
         session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(internal_role_ids=("710000000000000002",)),

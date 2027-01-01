@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from secrets import randbits
 
 import httpx
@@ -23,6 +25,7 @@ from daimon.core.db import (
     ensure_database_migrated,
 )
 from daimon.core.defaults.loader import parse_deployment_default
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.native_admins import GroupMembers, GroupMembersCache
@@ -33,6 +36,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.worker_ownership import OWNER_REVIVAL_LIMIT_S
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S, finish_cleanup
+from daimon.core.turn.message_endings import within
 from daimon.core.turn.outcomes import drain_outcomes
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -65,6 +69,59 @@ class TeamsRuntime:
     # This process's message admissions; `hold_owner_key` makes it read as alive.
     owner_key: int = field(default_factory=lambda: randbits(63))
     heartbeat: OwnerHeartbeat = field(default_factory=OwnerHeartbeat)
+    # `teams_message_lifecycle`, read once: this process records how its messages end.
+    writes_messages: bool = False
+
+
+# A writer's budget for the waits of its own after its turns, inside its container's 90 s. It
+# does not promise the end: disposing of the engines and Python's wait for left-over tasks
+# have no limit here.
+CLEANUP_STEPS_S = 3.5
+CLIENTS_CLOSE_S = 1.5
+
+
+class _Shares:
+    """Closing steps that share one limit: one that hangs uses up only its share, and what a
+    step leaves over goes to those after it."""
+
+    def __init__(
+        self, limit_s: float, steps: Sequence[Callable[[], Awaitable[None]] | None]
+    ) -> None:
+        self._left_s = limit_s
+        self._to_run = len(steps)
+        self._steps = steps
+
+    def __iter__(self) -> Iterator[Callable[[], Awaitable[None]]]:
+        for step in self._steps:
+            if step is not None:
+                yield partial(self.run, step)
+
+    async def run(self, step: Callable[[], Awaitable[None]]) -> None:
+        async def work() -> None:
+            await step()
+
+        now = asyncio.get_running_loop().time
+        started, share = now(), self._left_s / self._to_run
+        self._to_run -= 1
+        try:
+            await within(share, work())
+        except TimeoutError:
+            log.warning("teams.cleanup.step_timed_out", step=getattr(step, "__qualname__", "step"))
+        finally:
+            self._left_s -= min(share, now() - started)
+
+    @asynccontextmanager
+    async def bounded[T](self, opened: AbstractAsyncContextManager[T]) -> AsyncIterator[T]:
+        """`opened`, left within its share of the limit."""
+        value = await opened.__aenter__()
+
+        async def leave() -> None:
+            await opened.__aexit__(None, None, None)
+
+        try:
+            yield value
+        finally:
+            await self.run(leave)
 
 
 @asynccontextmanager
@@ -120,7 +177,13 @@ async def build_runtime(
     resolver_cache = new_resolver_cache()
     billing_config = load_billing_config()
     owner_key = randbits(63)
+    writes = deployment_on(settings, "teams_message_lifecycle", "teams")
     lock_engine = open_engine(pool_size=1, max_overflow=3, role="advisory_lock")
+    exits = _Shares(CLIENTS_CLOSE_S, (None, None, None))
+
+    def clients[T](opened: AbstractAsyncContextManager[T]) -> AbstractAsyncContextManager[T]:
+        return exits.bounded(opened) if writes else opened
+
     async with AsyncExitStack() as stack:
         stack.push_async_callback(engine.dispose)
         stack.push_async_callback(lock_engine.dispose)
@@ -129,17 +192,19 @@ async def build_runtime(
                 lock_engine,
                 owner_key,
                 "teams",
-                "reader",  # no switch yet makes a Teams process write the message record
+                "writer" if writes else "reader",
                 give_up_s=OWNER_REVIVAL_LIMIT_S,
                 silent_for_s=OWNER_REVIVAL_LIMIT_S,
             ) as heartbeat,
-            AsyncAnthropic(
-                api_key=settings.anthropic.resolved_api_key(),
-                base_url=str(settings.anthropic.base_url),
-                max_retries=MA_MAX_RETRIES,
+            clients(
+                AsyncAnthropic(
+                    api_key=settings.anthropic.resolved_api_key(),
+                    base_url=str(settings.anthropic.base_url),
+                    max_retries=MA_MAX_RETRIES,
+                )
             ) as anthropic,
-            open_legacy_client(settings.anthropic) as legacy_anthropic,
-            httpx.AsyncClient(timeout=30.0) as http_client,
+            clients(open_legacy_client(settings.anthropic)) as legacy_anthropic,
+            clients(httpx.AsyncClient(timeout=30.0)) as http_client,
         ):
             turn_deps = build_turn_deps(
                 settings,
@@ -169,9 +234,10 @@ async def build_runtime(
                     ),
                     owner_key=owner_key,
                     heartbeat=heartbeat,
+                    writes_messages=writes,
                 )
             finally:
-                await finish_cleanup(
+                steps: tuple[Callable[[], Awaitable[None]], ...] = (
                     turn_deps.running_turns.close,
                     turn_deps.context_providers.aclose,
                     turn_deps.provider_clients.aclose,
@@ -180,3 +246,4 @@ async def build_runtime(
                     drain_budget_notices,
                     lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
                 )
+                await finish_cleanup(*(_Shares(CLEANUP_STEPS_S, steps) if writes else steps))

@@ -42,10 +42,11 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import RuleRefused, runs_only_in, thread_rule_key
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.skills.ingest import bundle_from_markdown
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import skill_listed
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_tenant
@@ -214,7 +215,7 @@ async def test_own_readers_keeps_the_channels_agent_there(
     await _bind(db_session, tenant.id, "c6", "roamer")
     await _bind(db_session, tenant.id, "c8", "homebody")
     await _bind(db_session, tenant.id, "c9", "homebody")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules=RULES),
@@ -310,7 +311,7 @@ async def test_a_copy_never_takes_a_name_whose_rule_outlived_its_agent(
     await _bind(db_session, tenant.id, "c1", "shared")
     await _bind(db_session, tenant.id, "c2", "shared")
     stale = {"team-alpha": AgentRule(runs_in=("c9",))}
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=stale)
     )
     await db_session.commit()
@@ -399,7 +400,7 @@ async def test_a_copy_refused_after_the_fork_is_archived(
         copy = await fork_agent(*args, **kwargs)
         async with db_session_factory.begin() as session:
             if stale:
-                await set_access_policy(
+                await seed_access_policy(
                     session,
                     tenant_id=tenant.id,
                     policy=TenantAccessPolicy(channel_rules={"c1": OWN}),
@@ -673,7 +674,7 @@ async def test_fork_agent_copies_the_source_under_a_new_name(
     assert names == ["shared", "team-alpha"], "the copy is tagged with its new name"
     with pytest.raises(AgentNameCollision, match="already exists"):
         await fork("team-alpha")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules={"shared": AgentRule(runs_in=("C1",))}),
@@ -1048,7 +1049,7 @@ async def test_anywhere_drops_the_rule_an_archived_agent_left_behind(
     """An operator can clear a stale rule by name; anything else still needs the agent."""
     tenant = await make_tenant(db_session)
     client, _ = _client(tenant.id, ("local", False))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -1129,7 +1130,7 @@ async def test_anywhere_never_drops_a_rule_a_live_agent_answers_to(
     policy = TenantAccessPolicy(
         channel_rules={"c1": OWN}, agent_rules={alias: AgentRule(runs_in=("c1",))}
     )
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
 
     for name, reason in ((canonical, "agent_has_home"), (alias, "agent_not_found")):
@@ -1153,7 +1154,7 @@ async def test_an_agent_rule_naming_an_own_readers_channel_names_it_alone(
     )
     # Set directly: the test factory shares one connection, so a refusal's
     # rollback undoes writes since the last commit here.
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
 
     with pytest.raises(ChannelRuleRefused) as kept:

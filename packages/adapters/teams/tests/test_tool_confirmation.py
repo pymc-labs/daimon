@@ -1167,6 +1167,7 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
 
     settings = MagicMock()
     settings.crypto.keys = ()
+    settings.features = {}
 
     def build():
         return runtime.build_runtime(

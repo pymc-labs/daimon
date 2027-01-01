@@ -9,9 +9,9 @@ import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
 from daimon.core.session_preparation import PreparedReplacement
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.turn.admission import AdmissionDenied, AdmissionGrant
 from daimon.core.turn.prepare import bind_session
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -79,7 +79,7 @@ async def test_policy_change_during_transfer_is_applied_before_successor(
             else TenantAccessPolicy(sealed_channel_ids=("vault",))
         )
         async with factory() as session, session.begin():
-            await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+            await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
         return PreparedReplacement(
             extra_resources=(),
             transfer_file_id=None,

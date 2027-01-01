@@ -31,7 +31,6 @@ from daimon.adapters.slack.support_escalation import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import SupportSettings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.support import PENDING_RECEIVED
 from daimon.core.support_escalation import (
@@ -43,6 +42,7 @@ from daimon.core.support_escalation import (
     offer_text,
     received_text,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import mock_settings
 from slack_sdk.web.async_client import AsyncWebClient
@@ -87,7 +87,7 @@ async def _seed(
         session, team_id=_TEAM, encrypted_token=encrypt_token(fernet, "xoxb-test")
     )
     if policy is not None:
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     await session.commit()
     return tenant.id, fernet_key
 
@@ -415,7 +415,7 @@ async def test_submission_is_refused_when_access_was_revoked_after_the_click(
     tenant_id, key = await _seed(db_session)
     runtime = _runtime(key, db_session_factory, _support())
     async with db_session_factory() as s, s.begin():
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=tenant_id, policy=TenantAccessPolicy(invoker_user_ids=("U_OTHER",))
         )
 

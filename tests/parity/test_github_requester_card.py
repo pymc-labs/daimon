@@ -273,9 +273,13 @@ async def test_a_request_that_opens_again_while_its_card_is_written_is_left_alon
         request, connect = await _own_request(world, "connect", "acme/new")
         if world.platform == "slack":
             world.while_written = reopens
-        shown = await press(world, request, connect, own=True, while_answered=reopens)
-        link = world.sent[1:] if world.platform == "slack" else [shown]
-        assert len(link) == 1 and "/oauth/github/connect/" in str(link)
+        await press(world, request, connect, own=True, while_answered=reopens)
+        if world.platform == "slack":
+            [link] = world.sent[1:]
+        else:
+            [sent] = world.pressed.followup.send.await_args_list
+            link = sent.kwargs["view"].to_components()
+        assert "/oauth/github/connect/" in str(link)
         cards = _cards(world, ADMIN)[:1] if world.platform == "slack" else _edits(world)
         cancel = [] if world.platform == "slack" else [cancel_button(world, request)]
     else:

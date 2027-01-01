@@ -46,10 +46,10 @@ from daimon.core.config import McpSettings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import origin_stamp
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import ChatPlatform, Role
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from fastmcp.exceptions import ToolError
@@ -132,7 +132,7 @@ async def _world(
         await make_platform_principal(
             session, platform=platform, external_id="U-SYN", tenant=tenant, account=account
         )
-        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     return _World(_runtime(sessionmaker), tenant.id, account.id, sessionmaker, platform)
 
 

@@ -1011,7 +1011,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     from daimon.core.selfhosted_models import catalog_row
     from daimon.core.stores import mux_state, selfhosted_catalog
     from daimon.core.stores import selfhosted_usage as contexts
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.accounting_outbox import list_pending_usage
     from daimon.core.stores.domain import SelfHostedSetupRow
     from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -1022,6 +1021,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     from daimon.core.turn.persistence import current_persistence
     from daimon.core.turn.runtimes import build_channel_runtime, hosted_backend
     from daimon.core.turn_hold import RequesterOrg
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_account, make_platform_principal, make_tenant_config
     from mux.contracts.extensions import ExtensionConfig
     from mux.contracts.ids import SkillRef, ThreadRef
@@ -1042,7 +1042,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         )
         await make_tenant_config(db, tenant=tenant, agent_name="test", environment_name="test")
         await set_funding_mode(db, tenant_id=TENANT, funding_mode="operator_funded")
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(

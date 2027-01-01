@@ -52,6 +52,7 @@ from daimon.core.stores.github_access_requests import (
     set_status,
     shared_card_mention_allowed,
 )
+from daimon.core.stores.github_panel_grants import RepoChoice
 from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
@@ -60,6 +61,7 @@ from daimon.core.stores.github_request_actions import (
     go_on_with_granted_dms,
     lock_confirmed_request_repos,
 )
+from daimon.core.stores.github_request_choices import AdminChoices
 from daimon.core.stores.task_continuations import get_continuation, record_continuation
 from daimon.testing.factories import (
     make_account,
@@ -134,6 +136,7 @@ async def test_refused_connect_approval_creates_no_invitation(
         request_id=request.id,
         account_id=admin_id,
         origin=ConnectOrigin(None, None, None, None, None, None),
+        agent="unknown",
     )
     assert (url, changed) == ("", False)
     async with committing_sessionmaker() as session:
@@ -176,6 +179,7 @@ async def test_connect_approval_commits_link_or_rolls_back(
         request_id=request.id,
         account_id=admin_id,
         origin=ConnectOrigin(None, None, None, None, None, None),
+        agent="unknown",
     )
     if configured:
         url, changed = await approve_with_connect(committing_sessionmaker, **args)
@@ -425,18 +429,18 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     assert second.expires_at == now + timedelta(days=7)
     private = requester_card(
         second,
-        connected_names=(),
-        asker_is_admin=True,
-        ability="write",
+        choices=AdminChoices(second, unconnected=1),
     )
     assert private.primary == "Connect and add"
     assert not private.names_repos
     assert "example/second" not in private.text
     connected = requester_card(
         second,
-        connected_names=("example/second",),
-        asker_is_admin=True,
-        ability="write",
+        choices=AdminChoices(
+            second,
+            addable=(RepoChoice(1, "example/second", "write", None, None, False, False),),
+            names=("example/second",),
+        ),
     )
     assert connected.primary == "Add repo"
     assert connected.names_repos
@@ -444,9 +448,7 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     assert (
         requester_card(
             second,
-            connected_names=(),
-            asker_is_admin=False,
-            ability="read",
+            choices=None,
             admin_status="unseen",
         ).text
         == "No admin can see this channel. Ask an admin to run /github."
@@ -454,9 +456,7 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
     assert (
         requester_card(
             second,
-            connected_names=(),
-            asker_is_admin=False,
-            ability="read",
+            choices=None,
             admin_status="recent",
         ).text
         == "The request was posted without notifying an admin."

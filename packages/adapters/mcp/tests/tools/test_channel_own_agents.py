@@ -86,7 +86,7 @@ from daimon.core.routine_service import RoutineCaller, RoutineEnv
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import routines as routines_store
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import Role, RoutineDestinationKind
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
@@ -94,6 +94,7 @@ from daimon.core.stores.thread_agent_bindings import create_binding, update_life
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin, delete_origin, get_active_origin
 from daimon.core.stores.user_skills import upsert_user_skill
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -204,7 +205,7 @@ async def _world(
                 mode="agent",
             )
         if keep_own:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(
@@ -801,7 +802,7 @@ async def test_an_agent_with_a_rule_publishes_only_once_approved_even_for_an_adm
 ) -> None:
     world, runtime = await _world(committing_sessionmaker, keep_own=False)
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy(agent_rules={"local": AgentRule(runs_in=(ROOM,))}),
@@ -1118,7 +1119,7 @@ async def test_turns_running_in_two_own_agents_channels_refuse_an_unnamed_call(
 ) -> None:
     world, runtime = await _world(committing_sessionmaker)
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=world.tenant_id,
             policy=TenantAccessPolicy(

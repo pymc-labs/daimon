@@ -42,6 +42,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 _DECISIONS = {
     "Add repo": "approve",
+    "Add repos": "approve",
     "Allow": "approve",
     "Connect and add": "connect",
     "Decline": "decline",
@@ -113,10 +114,8 @@ def _discord_card(
     # that name repositories before delivery.
     if dm_parts is not None:
         title, detail = (discord.utils.escape_markdown(part) for part in dm_parts)
-    elif card.names_repos:
-        title, detail = "GitHub request", "Only the requester can use this card."
     else:
-        title, detail = _card_parts(card.text)
+        title, detail = _card_parts(card.public_text)
     return card_view(detail or None, title=title, controls=card_rows(buttons))
 
 

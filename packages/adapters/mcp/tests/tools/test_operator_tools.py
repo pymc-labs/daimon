@@ -47,12 +47,12 @@ from daimon.core.promo_codes import build_promo_code_terms, hash_promo_code, nor
 from daimon.core.promo_credit import PromoRedeemed, redeem_promo_code
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import promo_codes
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.mcp_tokens import create_mcp_token_row
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import (
     make_account,
@@ -183,7 +183,7 @@ async def test_tenant_summary_marks_channels_kept_to_their_own_agents(
 ) -> None:
     tenant, auth = await _operator(committing_sessionmaker, "tenant:read")
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(
@@ -206,7 +206,7 @@ async def test_tenant_summary_shows_readers_and_writers_and_lists_timed_credit(
     tenant, auth = await _operator(committing_sessionmaker, "tenant:read")
     now = datetime.now(UTC)
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

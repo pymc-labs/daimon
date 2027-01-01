@@ -24,7 +24,6 @@ from daimon.core.output_delivery import MAX_BYTES_CEILING
 from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores import accounts, platform_names, tenants, workflow_deliveries, workflow_runs
 from daimon.core.stores import workflows as workflows_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -45,6 +44,7 @@ from daimon.core.workflows.delivery import (
 )
 from daimon.core.workflows.engine import RunFacts
 from daimon.core.workflows.spec import parse_spec
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.workflows import NOW, World, make_world
@@ -445,7 +445,7 @@ async def test_a_workflow_made_where_content_stays_posts_nothing_by_dm(
         got = await clear_post(world.sm, dm, platform="slack", dm_policies={})
         assert got == cleared if isinstance(cleared, str) else isinstance(got, cleared), got
     # A known source whose channel keeps its content inside refuses too.
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=world.tenant_id,
         policy=TenantAccessPolicy(channel_rules={"C0HOME": ChannelRule(readers="inside")}),

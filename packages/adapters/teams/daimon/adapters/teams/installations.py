@@ -17,6 +17,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Callable
+from typing import Literal
 
 import structlog
 from daimon.adapters.teams.card import notice_card
@@ -126,21 +127,27 @@ class TeamInstalls:
         return self._entra_tenant_id is not None and conversation_tenant == self._entra_tenant_id
 
     async def refused_now(self) -> bool:
-        """Whether the list of allowed organisations refuses this organisation right now.
+        """Whether the list of allowed organisations refuses this organisation right now; one
+        that cannot be read is refused."""
+        return await self.standing() != "served"
+
+    async def standing(self) -> Literal["served", "unreadable", "withdrawn"]:
+        """Whether this process may still act for its organisation.
 
         A listed organisation, or no list, never reads the database. Otherwise the row is
-        read afresh each time (a retire must take effect on the next event), and one that
-        cannot be read is refused.
+        read afresh each time (a retire must take effect on the next event). `withdrawn`
+        was read, and only an operator lifts it; `unreadable` says nothing either way.
         """
         organisation = self._entra_tenant_id or ""
         if self._allowed.allows("teams", organisation):
-            return False
+            return "served"
         try:
             row = await get_tenant_liveness(self._sessionmaker, self._tenant_id)
         except SQLAlchemyError as err:
             log.warning("teams.tenant.read_failed", error=type(err).__name__)
-            return True
-        return self._allowed.refuses_row("teams", organisation, row)
+            return "unreadable"
+        refused = self._allowed.refuses_row("teams", organisation, row)
+        return "withdrawn" if refused else "served"
 
     async def gate(self, ctx: ActivityContext[ActivityBase]) -> None:
         """Middleware for every activity: stop one from a refused organisation, silently."""

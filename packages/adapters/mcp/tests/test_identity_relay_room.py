@@ -30,7 +30,6 @@ from daimon.core.mcp_identity import (
 )
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts as audience_facts_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import (
     Channel,
@@ -44,6 +43,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -141,7 +141,7 @@ THREAD = RoomFacts(contained=False, narrow=True)
 async def _internal_role(factory: async_sessionmaker[AsyncSession], person: _Person) -> None:
     """Role 900 is the server's internal role. Before `_facts`: a role change retires them."""
     async with factory() as db, db.begin():
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=person.tenant_id,
             policy=TenantAccessPolicy(internal_role_ids=("900",)),
@@ -938,7 +938,7 @@ async def test_a_thread_opened_for_the_answer_signs_the_message_channel_and_the_
         )
         if spaces == "on":
             policy = from_yaml_spaces({"north": {"member_roles": ["710"]}})
-            await set_access_policy(
+            await seed_access_policy(
                 db, tenant_id=person.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
             )
     for facts, guild, room in ((TEAM, NORTH, "team"), (NARROW, NARROW_NORTH, "narrow")):

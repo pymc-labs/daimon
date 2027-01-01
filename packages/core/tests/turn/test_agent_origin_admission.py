@@ -170,8 +170,8 @@ async def test_prewrite_source_projection_receives_effective_seal_and_memory_pol
     selector_host, provider, monkeypatch
 ):
     from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.turn import runtime_manifest
+    from daimon.testing.access_policy import seed_access_policy
 
     host = selector_host
     service, agent, actor = preference_for(host)
@@ -181,7 +181,7 @@ async def test_prewrite_source_projection_receives_effective_seal_and_memory_pol
         agent_rules={"test-agent": AgentRule(runs_in=("channel",))},
     )
     async with host.sessions.begin() as db:
-        await set_access_policy(db, tenant_id=TENANT, policy=policy)
+        await seed_access_policy(db, tenant_id=TENANT, policy=policy)
     seen = []
 
     async def refuse(request):

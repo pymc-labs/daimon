@@ -15,7 +15,6 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
 from daimon.core.session_preparation_gate import PreparationGate
 from daimon.core.stores import mux_state
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
@@ -36,6 +35,7 @@ from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPr
 from daimon.core.turn.persistence import BindingSuperseded
 from daimon.core.turn.run import _replace_dead_session, _replace_dead_session_locked
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.room_spaces import put_room_in_space
@@ -908,7 +908,7 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
                 else TenantAccessPolicy(sealed_channel_ids=("vault",))
             )
             async with db_session_factory.begin() as session:
-                await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+                await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
         return "reseeded member request"
 
     async def run():
@@ -1226,7 +1226,7 @@ async def _marked_turn_on_a_lost_session(db_session, db_committing_engine, way):
 
     async def set_policy(policy):
         async with factory.begin() as db:
-            await set_access_policy(db, tenant_id=tenant.id, policy=policy)
+            await seed_access_policy(db, tenant_id=tenant.id, policy=policy)
 
     async def drive(reseed, prepared=first, **changes):
         """The turn, and the release its caller makes however it ends."""

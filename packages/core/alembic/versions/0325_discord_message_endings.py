@@ -16,8 +16,8 @@ schema: contract
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0323_discord_message_endings"
-down_revision: str | None = "0322_private_session_place"
+revision: str = "0325_discord_message_endings"
+down_revision: str | None = "0324_teams_message_open_idx"
 branch_labels: str | None = None
 depends_on: str | None = None
 

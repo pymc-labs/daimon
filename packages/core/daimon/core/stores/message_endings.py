@@ -52,6 +52,7 @@ from sqlalchemy import (
     null,
     or_,
     select,
+    true,
     tuple_,
     update,
 )
@@ -104,6 +105,9 @@ class MessageRows:
     body: str | None = None
     #: The column that links a row to its card intent; None where there is none.
     intent: str | None = None
+    #: The column that names the sender on every row that can owe something; None where no
+    #: column says it. A row without one was erased: it owes nothing and gets no words back.
+    person: str | None = None
     #: Extra values `take_over` sets, in the platform's own columns. `created_at` and the key
     #: are the order in which the pass goes through the rows: nothing may ever change them.
     on_takeover: Mapping[str, Any] = field(default_factory=dict[str, Any])
@@ -698,7 +702,7 @@ async def _card_not_posted(
         session,
         rows,
         keys,
-        and_(c.handled.is_(True), c.ending == "card", c.owner_key == me),
+        and_(c.handled.is_(True), c.ending == "card", c.owner_key == me, _known(rows)),
         values,
         locked=locked,
         among=among,
@@ -730,9 +734,7 @@ async def live_failure(
     if not left:
         return LiveFailure(decided=decided, others=[], missing=missing)
     # An earlier call may have committed and lost its answer: those are still ours to tell.
-    unshown = and_(
-        c.handled.is_(True), c.ending == "failed", c.owner_key == me, c.shown_at.is_(None)
-    )
+    unshown = and_(_owes_notice(rows), c.ending == "failed", c.owner_key == me)
     found = await session.execute(
         select(*key, func.coalesce(unshown, False)).where(tuple_(*key).in_(_among(rows, left)))
     )
@@ -779,6 +781,35 @@ async def stamp(
         return None
     here = tuple_(*(c[name] for name in rows.key)).in_(_among(rows, [key]))
     return (await session.execute(select(c.pass_seen_at).where(here))).scalar_one()
+
+
+def prunable(
+    rows: MessageRows, *, me: int, before: datetime, scope: ColumnElement[bool]
+) -> ColumnElement[bool]:
+    """Which rows older than `before` may be forgotten; the table must have a `created_at`.
+
+    Those that owe nothing, whoever owns them. Those another, dead process left waiting,
+    when it was no writer: no recovery looks at them that late. And its other debts only
+    outside `scope`, where no pass will ever settle them. A debt in `scope`, or of a process
+    that still counts as alive, stays however old it is.
+    """
+    c = rows.table.c
+    theirs = and_(c.owner_key != me, not_(alive(c.owner_key)))
+    decided = func.coalesce(c.decided_at, c.created_at) < before
+    return or_(
+        and_(not_(_waiting(rows)), not_(func.coalesce(_owes_notice(rows), False)), decided),
+        and_(_waiting(rows), not_(writer(c.owner_key)), theirs, c.created_at < before),
+        # A scope that is NULL says nothing of the row: it counts as outside.
+        and_(owing(rows), not_(func.coalesce(scope, False)), theirs, decided),
+    )
+
+
+def owing(rows: MessageRows) -> ColumnElement[bool]:
+    """A debt the pass settles: a writer's waiting message, or a notice still to send."""
+    return or_(
+        and_(_waiting(rows), writer(rows.table.c.owner_key)),
+        func.coalesce(_owes_notice(rows), False),
+    )
 
 
 async def _lock(session: AsyncSession, rows: MessageRows, keys: Collection[Key]) -> list[Key]:
@@ -914,8 +945,13 @@ def _now() -> ColumnElement[Any]:
     return func.clock_timestamp(type_=DateTime(timezone=True))
 
 
+def _known(rows: MessageRows) -> ColumnElement[bool]:
+    """The sender is still on the row: nobody erased them."""
+    return true() if rows.person is None else rows.table.c[rows.person].is_not(None)
+
+
 def _waiting(rows: MessageRows) -> ColumnElement[bool]:
-    return rows.table.c.handled.is_(False)
+    return and_(rows.table.c.handled.is_(False), _known(rows))
 
 
 def _unmarked(rows: MessageRows) -> ColumnElement[bool]:
@@ -936,7 +972,7 @@ def _owes_notice(rows: MessageRows) -> ColumnElement[bool]:
     c = rows.table.c
     # Literals: a plan made for any parameters could not use a partial index on these endings.
     endings: list[ColumnElement[str]] = [literal_column(f"'{ending}'") for ending in NOTICE_ENDINGS]
-    return and_(c.handled.is_(True), c.ending.in_(endings), c.shown_at.is_(None))
+    return and_(c.handled.is_(True), c.ending.in_(endings), c.shown_at.is_(None), _known(rows))
 
 
 def _with_notice(rows: MessageRows, ending: str, *, shown: bool = False) -> dict[str, Any]:

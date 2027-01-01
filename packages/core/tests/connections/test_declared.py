@@ -47,6 +47,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import OwnCard
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.shared_helpers import settings as make_settings
@@ -153,7 +154,7 @@ async def place(world: World) -> Place:
         named = from_yaml_spaces(
             {"north": {"member_roles": [TEAM]}, "south": {"member_roles": [OTHER]}}
         )
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(named)
         )
         await put_named_spaces(s, tenant_id=tenant.id, rooms={"north": (), "south": ()})
@@ -504,7 +505,7 @@ async def test_a_share_during_an_agent_rename_waits_and_keeps_the_rename(place: 
     async with place.deps.sessions.begin() as session:
         policy = await load_access_policy(session, tenant_id=place.tenant_id)
         north = {**policy.spaces["north"], "agent": "helper"}
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=place.tenant_id,
             policy=policy.model_copy(update={"spaces": {**policy.spaces, "north": north}}),
@@ -575,7 +576,7 @@ async def test_a_refused_share_or_stop_leaves_the_room_facts_as_they_were(
     async with sessions.begin() as session:
         policy = await load_access_policy(session, tenant_id=place.tenant_id)
         marked = policy.model_copy(update={"team_room_ids": ("1001",)})
-        await set_access_policy(session, tenant_id=place.tenant_id, policy=marked)
+        await seed_access_policy(session, tenant_id=place.tenant_id, policy=marked)
     if press == "stop":
         assert isinstance(await _stop_or_share(place, share=True), Done)
     conn = (await place.rows())["ledger"]
@@ -619,7 +620,7 @@ async def test_a_share_rewrites_only_its_own_entry(place: Place) -> None:
     old = {"member_roles": [TEAM], "integrations": [], "drive": {"folders": []}}
     spaces = {"north": {**old, "mcp_servers": {"notes": {"n": None}}}, "south": old}
     async with place.deps.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=place.tenant_id,
             policy=TenantAccessPolicy.model_validate({"spaces": spaces}),
@@ -638,7 +639,7 @@ async def test_stop_says_when_settings_for_the_space_go_with_it(place: Place) ->
         {"north": {"member_roles": [TEAM], "mcp_servers": {"ledger": {"region": "north"}}}}
     )
     async with place.deps.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=place.tenant_id, policy=TenantAccessPolicy.model_validate(named)
         )
     again = await _stop_or_share(place, share=True)
@@ -658,7 +659,7 @@ async def test_an_upgrade_with_the_settings_of_today_opens_nothing(place: Place)
     else. A pack that is no connection yet makes no row."""
     listed = from_yaml_spaces({"north": {"member_roles": [TEAM], "mcp_servers": ["ledger"]}})
     async with place.deps.sessions.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=place.tenant_id, policy=TenantAccessPolicy.model_validate(listed)
         )
     old_pack = {k: v for k, v in PACK.items() if k not in ("connection", "answers_per_person")}

@@ -2257,6 +2257,14 @@ class TeamsMessageAdmission(Base):
     the restart notice, so no drain repeats it. A privacy purge clears the
     person and the words from their rows by (tenant, user) but keeps each row as
     the duplicate key; a tenant's deletion cascades to them.
+
+    `ending` says how a message ended and is written by a process that runs with
+    `teams_message_lifecycle` on, or that finishes what such a process left
+    (`stores/message_endings.py` has the rules). NULL on a handled row means a receipt or an
+    earlier release's row. `kind` is `personal` for a 1:1 chat and `channel` for everything
+    else; `sender_only` is true when only the bot could see the message, so a notice about it
+    goes to its sender alone. Both are NULL on rows of an earlier release. `picker_id` is
+    reserved and never written here.
     """
 
     __tablename__ = "teams_message_admissions"
@@ -2271,6 +2279,18 @@ class TeamsMessageAdmission(Base):
             name="fk_teams_message_admissions_tenants",
         ),
         Index("ix_teams_message_admissions_created", "tenant_id", "created_at"),
+        # What the message pass reads, oldest first (`stores/message_endings.py`, `owing`).
+        Index(
+            "ix_teams_message_admissions_open",
+            "created_at",
+            "tenant_id",
+            "channel_id",
+            "message_id",
+            postgresql_where=text(
+                "handled IS FALSE"
+                " OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'))"
+            ),
+        ),
     )
 
     tenant_id: Mapped[uuid.UUID]
@@ -2286,6 +2306,15 @@ class TeamsMessageAdmission(Base):
     notice_sent: Mapped[FalseFlag]
     sent_at: Mapped[datetime]
     created_at: Mapped[TsNow]
+    ending: Mapped[str | None]
+    decided_at: Mapped[datetime | None]
+    shown_at: Mapped[datetime | None]
+    #: The card intent of the reply it was offered to. No foreign key: intents go on their own.
+    offered_intent_id: Mapped[uuid.UUID | None]
+    pass_seen_at: Mapped[datetime | None]
+    picker_id: Mapped[uuid.UUID | None]
+    kind: Mapped[str | None]
+    sender_only: Mapped[bool | None]
 
 
 class SlackUserToken(Base):

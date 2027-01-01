@@ -14,7 +14,13 @@ from uuid import UUID
 
 from daimon.core._models import DiscordMessageAdmission, ThreadSession, TurnCardIntent
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
-from daimon.core.stores.message_endings import NOTICE_ENDINGS, Key, MessageRows, take_over
+from daimon.core.stores.message_endings import (
+    NOTICE_ENDINGS,
+    Key,
+    MessageRows,
+    owing,
+    take_over,
+)
 from daimon.core.stores.message_workers import pin_worker, register_stopped_worker, writer
 from daimon.core.stores.worker_ownership import alive, owner_is_alive
 from sqlalchemy import (
@@ -334,15 +340,8 @@ async def replay_channels(
 
 def _owes(owner_dead: ColumnElement[bool]) -> ColumnElement[bool]:
     """A dead process's debt: a writer's waiting message, or a notice nobody saw."""
-    c = DiscordMessageAdmission
-    return and_(
-        owner_dead,
-        c.shown_at.is_(None),
-        or_(
-            and_(c.handled.is_(False), writer(c.owner_key)),
-            and_(c.handled.is_(True), func.coalesce(c.ending.in_(NOTICE_ENDINGS), False)),
-        ),
-    )
+    shown = DiscordMessageAdmission.shown_at.is_not(None)
+    return and_(owner_dead, not_(shown), owing(DISCORD_ROWS))
 
 
 async def prune_old_messages(

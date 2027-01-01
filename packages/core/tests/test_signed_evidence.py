@@ -53,7 +53,7 @@ from daimon.core.signed_evidence import (
     signed_evidence_in,
 )
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import load_access_policy_and_revision, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy_and_revision
 from daimon.core.stores.audience_facts import (
     StoredChannelFact,
     StoredRoom,
@@ -73,6 +73,7 @@ from daimon.core.stores.external_ids import ExternalId, link
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.workspace_members import replace_members
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon_door import Document, Person
@@ -325,7 +326,7 @@ async def _policy(
     authored = from_yaml_spaces(
         {"north": {"member_roles": [TEAM], "rooms": list(rooms), "mcp_servers": list(attached)}}
     )
-    revision = await set_access_policy(
+    revision = await seed_access_policy(
         session,
         tenant_id=tenant,
         policy=TenantAccessPolicy.model_validate(
@@ -338,7 +339,7 @@ async def _policy(
 
 async def _set_spaces(room: CertifiedRoom, spaces: dict, **overrides: object) -> int:
     async with room.sessions.begin() as writer:
-        revision = await set_access_policy(
+        revision = await seed_access_policy(
             writer,
             tenant_id=room.tenant_id,
             policy=TenantAccessPolicy.model_validate(
@@ -1218,7 +1219,7 @@ async def test_spaces_switch_and_attachment(
             if case == "internal guest viewer":
                 north["guest_roles"] = [TEAM]
         async with room.sessions.begin() as writer:
-            await set_access_policy(
+            await seed_access_policy(
                 writer,
                 tenant_id=room.tenant_id,
                 policy=TenantAccessPolicy.model_validate(

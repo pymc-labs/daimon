@@ -39,7 +39,6 @@ from daimon.core.session_snapshot import (
     snapshot_from_created_session,
 )
 from daimon.core.stores import tenant_ledger
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.turn_card_intents import (
     TurnCardIntentRow,
@@ -47,6 +46,7 @@ from daimon.core.stores.turn_card_intents import (
 )
 from daimon.core.turn.protection import ConfirmedProtection, ProtectionState
 from daimon.core.turn_queue import TurnTicket
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_thread_session
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_channel_budget
@@ -1041,7 +1041,7 @@ class TestInvokerAccessPolicy:
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
-        await set_access_policy(
+        await seed_access_policy(
             db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("999",))
         )
         await db_session.commit()
@@ -1079,7 +1079,7 @@ class TestInvokerAccessPolicy:
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
-        await set_access_policy(
+        await seed_access_policy(
             db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("111",))
         )
         await allowance_limits.set_default_limit(
@@ -1128,7 +1128,7 @@ class TestProtectedChannelAdmission:
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await db_session.commit()
 
         bot = make_bot(_make_runtime(tenant.id, db_session_factory))
@@ -1170,7 +1170,7 @@ class TestProtectedChannelNotice:
     ) -> DaimonBot:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await db_session.commit()
         return make_bot(_make_runtime(tenant.id, db_session_factory))
 
@@ -1481,7 +1481,7 @@ class TestProtectedChannelNoticeNeedsAMatchedRule:
     ) -> DaimonBot:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await db_session.commit()
         return make_bot(_make_runtime(tenant.id, db_session_factory))
 
@@ -1585,7 +1585,7 @@ class TestProtectedChannelSilence:
     ) -> tuple[DaimonBot, uuid.UUID]:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await db_session.commit()
         return make_bot(_make_runtime(tenant.id, db_session_factory)), tenant.id
 
@@ -1717,7 +1717,7 @@ class TestProtectedChannelBeforeAnyNotice:
         archive: bool,
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(protected_channel_ids=("789",)),
@@ -1781,7 +1781,7 @@ class TestProtectedChannelBeforeAnyNotice:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         await _setup_workspace_and_config(db_session, tenant.id)
         if policy is not None:
-            await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+            await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await allowance_limits.set_default_limit(
             db_session, tenant_id=tenant.id, amount=Decimal(0), now=datetime.now(UTC)
         )
@@ -1842,7 +1842,7 @@ class TestProtectedChannelWhateverFails:
                 protected_channel_ids=("789",), protected_category_ids=("4242",)
             )
         )
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await db_session.commit()
         if failure == "provisioning":
             await set_provision_status(db_session_factory, tenant_id=tenant.id, status="pending")
@@ -1925,7 +1925,7 @@ class TestContinuationMayPost:
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
         if policy is not None:
-            await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+            await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
         await db_session.commit()
         bot = make_bot(_make_runtime(tenant.id, db_session_factory))
         thread = _make_thread_message(parent_id=789).channel

@@ -47,12 +47,10 @@ _COMBINE = {
 _INTRO = """# Features
 
 Every feature is set at one or more levels: Deployment, Workspace, Agent, Channel and
-Thread. Each level is On, Off or Default, or one of the feature's values. Default
-inherits from the level above, and at the top it is the feature's built-in default.
-Settings show which level decided.
+Thread. Each is On, Off, Default or one of the feature's values. Default inherits from
+the level above, at the top the built-in default. Settings show which level decided.
 
-An admin can lock a value at the Deployment, Workspace, Agent or Channel level. Levels
-below then cannot change it.
+An admin can lock any level above Thread; levels below cannot change it.
 
 Set the deployment level with `DAIMON_FEATURES__<KEY>`, for example
 `DAIMON_FEATURES__PROGRESS_PLANS=on:locked`; a dot in a key is an

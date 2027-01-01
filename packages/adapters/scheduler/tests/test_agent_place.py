@@ -41,7 +41,6 @@ from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
 from daimon.core.routine_files import file_key
 from daimon.core.stores import identity, tenants, workflow_deliveries, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.workflow_deliveries import DeliveryRow
@@ -60,6 +59,7 @@ from daimon.core.workflows.agent_step import (
 from daimon.core.workflows.brief import render_brief
 from daimon.core.workflows.lanes import lane_key
 from daimon.core.workflows.spec import AgentNode, node_hash
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.workflows import NOW, World, make_world
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import Provider
@@ -113,7 +113,7 @@ async def _world(
             account_id=world.owner,
         )  # fmt: skip
         if policy is not None:
-            await set_access_policy(s, tenant_id=world.tenant_id, policy=policy)
+            await seed_access_policy(s, tenant_id=world.tenant_id, policy=policy)
     return world
 
 
@@ -238,7 +238,7 @@ async def test_a_step_with_no_place_is_admitted_at_home(
     work = await _work(world)
     sealed = TenantAccessPolicy(channel_rules={HOME: ChannelRule(readers="own", writers="own")})
     async with world.sm.begin() as s:
-        await set_access_policy(s, tenant_id=world.tenant_id, policy=sealed)
+        await seed_access_policy(s, tenant_id=world.tenant_id, policy=sealed)
     ran = SimpleNamespace(name="helper", metadata={})
     monkeypatch.setattr(lane_turn, "retrieve_agent", AsyncMock(return_value=ran))
     got = await _lane(world, monkeypatch, None).admit(work)

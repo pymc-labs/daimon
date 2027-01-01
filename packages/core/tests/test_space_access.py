@@ -50,7 +50,6 @@ from daimon.core.space_access import (
 )
 from daimon.core.spaces import WORKSPACE, Audience, from_yaml_spaces
 from daimon.core.stores import agent_tool_rules
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.spaces import (
     named_space_id,
     put_named_spaces,
@@ -60,6 +59,7 @@ from daimon.core.stores.spaces import (
     workspace_space_id,
 )
 from daimon.core.tool_safety import ResolvedAgentToolRule
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -530,7 +530,7 @@ async def test_resolve_place_reads_what_a_place_reaches_by_space(db_session: Asy
     assert set(in_kept.grants) == {3, 4}
     assert rule_for(in_kept, "find/lookup", FIND) == ResolvedAgentToolRule(rule="deny")
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(internal_role_ids=("730000000000000001",)),
@@ -596,7 +596,7 @@ async def test_spaces_stored_while_the_switch_is_off_change_nothing_a_place_reac
     before = await reach()
     assert any(credentials and grants for _, _, credentials, grants, _ in before)
     north = from_yaml_spaces({"north": {"member_roles": ["730000000000000002"], "rooms": [pinned]}})
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(north)
     )
     await put_named_spaces(db_session, tenant_id=tenant.id, rooms={"north": (pinned,)})
@@ -624,7 +624,7 @@ async def test_a_space_taken_out_of_the_policy_stops_resolving(db_session: Async
 
     async def write(spaces: dict[str, object]) -> None:
         part = from_yaml_spaces(spaces)
-        await set_access_policy(
+        await seed_access_policy(
             db_session, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(part)
         )
         rooms = {n: tuple(cast("dict[str, Any]", s)["rooms"]) for n, s in part["spaces"].items()}

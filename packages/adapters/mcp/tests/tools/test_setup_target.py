@@ -17,10 +17,10 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.thread_agent_bindings import create_binding, get_binding
 from daimon.core.stores.turn_origins import create_origin, get_active_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -63,7 +63,7 @@ async def test_switch_target_updates_shared_binding_and_only_requesting_snapshot
         configuration_target_name="original",
         creator_account_id=caller.id,
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"new": ("parent",)}),
@@ -380,7 +380,7 @@ async def test_setup_target_refuses_in_a_historical_handoff_thread_without_namin
         responder_name="research-bot",
         kind="handoff",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"new": ("parent",)}),
@@ -435,7 +435,7 @@ async def test_setup_target_refusal_in_ordinary_chat_keeps_configuration_open(
     configured here' costs the caller the turn and the next one too."""
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"new": ("parent",)}),

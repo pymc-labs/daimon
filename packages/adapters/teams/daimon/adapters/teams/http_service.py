@@ -50,7 +50,12 @@ from daimon.adapters.teams.help import send_help
 from daimon.adapters.teams.here import show_here
 from daimon.adapters.teams.identity import GraphSource
 from daimon.adapters.teams.installations import TeamInstalls
-from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TimedSender
+from daimon.adapters.teams.lifecycle import (
+    TEAMS_SEND_ERRORS,
+    HandlerRevoked,
+    TimedSender,
+    send_terms,
+)
 from daimon.adapters.teams.member_sync import TeamMembers, sdk_roster
 from daimon.adapters.teams.memory import show_memory
 from daimon.adapters.teams.model_search import AGENT_DATASET, THREAD_DATASET
@@ -92,9 +97,10 @@ from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG
 from daimon.core.stores.domain import TeamsChannelSubscriptionRow, TeamsInstallationRow
 from daimon.core.stores.teams_channel_subscriptions import get_teams_channel_subscription
 from daimon.core.stores.teams_installations import list_teams_installations
-from daimon.core.teams_bot_framework import SERVICE_URL, retry_throttled
+from daimon.core.teams_bot_framework import SERVICE_URL, retry_after, retry_throttled
 from daimon.core.teams_graph import GRAPH_SCOPE, GraphClient, GraphMessage, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
+from daimon.core.turn.message_endings import within
 from daimon.core.workflows import chat_cards
 from daimon.core.workspace_admission import AllowedWorkspaces
 from fastapi import FastAPI
@@ -103,24 +109,58 @@ from microsoft_teams.api import SearchInvokeActivity, SearchInvokeResponse, Unin
 from microsoft_teams.api.auth.cloud_environment import PUBLIC
 from microsoft_teams.apps import ActivityContext, App, FastAPIAdapter
 from microsoft_teams.common import Client, ClientOptions
-from microsoft_teams.common.http import MiddlewareContext, MiddlewareNext
+from microsoft_teams.common.http import (
+    Interceptor,
+    InterceptorRequestContext,
+    MiddlewareContext,
+    MiddlewareNext,
+)
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_TEAMS_HTTP_BODY_BYTES = 64 * 1024
+# A writer does not wait for the SDK longer than this (`app._drain_writer`).
+SDK_STOP_S = 1.0
 log = structlog.get_logger(__name__)
 
 
 class _RetryThrottled:
-    """SDK HTTP middleware: every Bot Framework call gets one retry after a 429."""
+    """SDK HTTP middleware: every Bot Framework call gets one retry after a 429, and a guarded
+    one (`sending_while`) asks before each try whether it may still go out (`_StillWanted`)."""
 
     async def send(self, context: MiddlewareContext, next: MiddlewareNext) -> httpx.Response:
-        return await retry_throttled(next)
+        terms = send_terms.get()
+        if not terms.live():
+            raise HandlerRevoked
+        if terms.throttled is None:
+
+            def wanted() -> bool:
+                if not terms.live():  # not the 429: that would have the caller try another way
+                    raise HandlerRevoked
+                return True
+
+            return await retry_throttled(next, wanted=wanted)
+        try:
+            return await next()
+        except httpx.HTTPStatusError as exc:
+            if (wait_s := retry_after(exc)) is not None:
+                terms.throttled(wait_s)
+            raise
+
+
+class _StillWanted(Interceptor):
+    """Asks a guarded call once more, when its token and headers are there and nothing but the
+    request itself is left."""
+
+    def request(self, ctx: InterceptorRequestContext) -> None:
+        if not send_terms.get().live():
+            raise HandlerRevoked
 
 
 def bot_client(client: Client | ClientOptions | None = None) -> Client:
     """The SDK's HTTP client, with the throttle retry after any middleware it already has."""
     built = client.clone() if isinstance(client, Client) else Client(client or ClientOptions())
     built.use(_RetryThrottled())
+    built.use_interceptor(_StillWanted())
     return built
 
 
@@ -231,7 +271,16 @@ def create_teams_http_service(
             mark_shutting_down()
             ready.clear()
             await turns.drain(timeout=DRAIN_GRACE_S)
-            await teams_app.stop()
+            if runtime.writes_messages:
+                try:
+                    await within(SDK_STOP_S, _stop_sdk())
+                except TimeoutError:
+                    log.warning("teams.sdk.stop_timed_out")
+            else:
+                await teams_app.stop()
+
+    async def _stop_sdk() -> None:
+        await teams_app.stop()
 
     async def _healthz() -> dict[str, str]:
         return {"status": "live"}
@@ -565,7 +614,10 @@ def create_teams_http_service(
 
     teams_app.on_card_search(search_models)
     wizards = TeamsWizards(
-        runtime, start_turn=turns.start_wizard_turn, draining=lambda: turns.draining
+        runtime,
+        start_turn=turns.start_wizard_turn,
+        draining=lambda: turns.draining,
+        rows=turns.form_rows,
     )
     teams_app.on_card_action_execute(wizard.VERB, wizards.on_action)
     if support is not None:

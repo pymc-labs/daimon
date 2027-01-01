@@ -28,10 +28,11 @@ from daimon.core.errors import DaimonError
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import TenantScopeRef
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
 from mux.testing.drivers.anthropic.ma import (
@@ -294,7 +295,7 @@ async def test_delete_agent_clears_tenant_default_naming_the_agent(
     tenant = await make_tenant(db_session, platform="slack", workspace_id="T_DELETE_SCOPE")
     scope = TenantScopeRef(tenant_id=tenant.id)
     await set_fields(db_session, scope=scope, tenant_id=tenant.id, agent_name="doomed")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_rules={"doomed": AgentRule(runs_in=("C_OTHER",))}),
