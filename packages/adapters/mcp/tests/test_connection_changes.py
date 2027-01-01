@@ -25,7 +25,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import connections, mux_state
 from daimon.core.stores.domain import Role, WriteProofRow
-from daimon.core.turn import persistence, run
+from daimon.core.turn import finalizers, persistence
 from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_origin import turn_origin
@@ -272,7 +272,7 @@ class Chat:
             )
         assert outcome.state.error is None
         await asyncio.gather(
-            *presses, *run._PENDING_FINALIZERS, *persistence._PENDING_FINALIZERS,
+            *presses, *finalizers.PENDING_FINALIZERS, *persistence._PENDING_FINALIZERS,
             drain_outcomes(), drain_ops_events(),
         )  # fmt: skip
 

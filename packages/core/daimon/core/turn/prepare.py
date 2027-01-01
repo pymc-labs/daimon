@@ -20,6 +20,7 @@ every adapter test patches.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import functools
 import time
@@ -107,6 +108,7 @@ from daimon.core.turn.admission import (
     Admission,
     is_direct_mention_admission,
     reauthorize,
+    require_prepared_settings,
     restrict_inherited_memory,
     room_call,
 )
@@ -120,9 +122,14 @@ from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
+from daimon.core.turn.finalizers import finalize
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
 from daimon.core.turn.posture import UsageRecorder
-from daimon.core.turn.runtimes import hosted_backend, scope_channel_runtimes
+from daimon.core.turn.runtimes import (
+    ScopedTurnRuntimes,
+    hosted_backend,
+    scope_channel_runtimes,
+)
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
@@ -775,12 +782,9 @@ async def create_ma_session(
                     )
                 )
         current = await restrict_inherited_memory(deps, current, frozenset(final_seal))
-        if (
-            final_seal != seal
-            or current.origin_seal_ids != built.origin_seal_ids
-            or current.memory_read_only != built.memory_read_only
-            or current.asks_before_publishing != built.asks_before_publishing
-        ):
+        # The approval gate is no part of a session: the check before the send asks for it.
+        require_prepared_settings(built, current, attended=False)
+        if final_seal != seal:
             raise SessionBusyError(
                 pending_reasons=("seal",),
                 retry_after=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1),
@@ -1647,12 +1651,9 @@ async def bind_session_impl(
 
     async def _complete(preparing: Awaitable[PreparedTurn]) -> PreparedTurn:
         result = await preparing
-        try:
-            if _on_prepared is not None:
-                await _on_prepared(result)
-            return result
-        except BaseException:
-            raise
+        if _on_prepared is not None:
+            await _on_prepared(result)
+        return result
 
     if profile != "anthropic.managed_agents":
         from daimon.core.turn.runtime_manifest import fixed_plan_origin_allowed
@@ -1675,24 +1676,48 @@ async def bind_session_impl(
 
             require_shared_agent_thread(profile, shared=True, agent_choice=True)
             request = replace(request, scope=owner_turn_scope(scope, str(admission.shared_owner)))
-        request, runtimes = scope_channel_runtimes(request)
 
         async def _prepare_provider() -> PreparedTurn:
             from daimon.core.turn.runtime_manifest import serves_source
 
-            if serves_source(admission):
+            # As `_bind` does: what was learned since `admit()` applies to this turn. Before
+            # the runtime is made, because it signs the turn's credential from this admission.
+            current = await reauthorize(deps, admission)
+            if current != admission:
+                # The pin is the native copy of the settings `admit` decided, not of these.
+                current = replace(current, backend_counterpart=None)
+            scoped, runtimes = scope_channel_runtimes(replace(request, admission=current))
+            if serves_source(current):
                 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 
-                selected = await read_preparation_counterpart(request)
+                selected = await read_preparation_counterpart(scoped)
             else:
-                selected = await with_recorded(request)
+                selected = await with_recorded(scoped)
             selected = replace(
                 selected,
                 space_binding=await room_space_for_turn(
                     deps, selected.admission, tenant_id=tenant_id, platform=platform, now=now
                 ),
             )
-            result = await prepare(selected)
+            prepared = await prepare(selected)
+            try:
+                # The runtime and all it made are `current`'s; anything newer waits.
+                require_prepared_settings(current, prepared.admission, attended=False)
+                result = _checked(selected, prepared, runtimes)
+                if _on_prepared is not None:
+                    await _on_prepared(result)
+                return result
+            except BaseException:
+                # Nobody runs this turn, so nobody else ends it. Its own failure is logged.
+                with contextlib.suppress(Exception):
+                    await finalize(prepared._finalize)  # pyright: ignore[reportPrivateUsage]
+                raise
+
+        def _checked(
+            selected: ProviderPreparationRequest,
+            result: PreparedTurn,
+            runtimes: ScopedTurnRuntimes | None,
+        ) -> PreparedTurn:
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.
             native_spec = (
@@ -1749,7 +1774,7 @@ async def bind_session_impl(
 
         try:
             timeout = remaining_s(effective_deadline, now=now(), refuse_expired=False)
-            return await asyncio.wait_for(_complete(_prepare_provider()), timeout=timeout)
+            return await asyncio.wait_for(_prepare_provider(), timeout=timeout)
         except TimeoutError as error:
             raise ceiling_error() from error
 

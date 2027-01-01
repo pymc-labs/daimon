@@ -236,6 +236,7 @@ def at_fire_place(
             admission,
             origin_thread_id=origin_place.thread_id,
             origin_seal_ids=admission.origin_seal_ids | origin_place.seal_ids,
+            source_sealed=admission.source_sealed or bool(origin_place.seal_ids),
         )
     return replace(admission, memory_read_only=True)
 

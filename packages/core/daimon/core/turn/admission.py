@@ -3351,7 +3351,10 @@ async def decide_next_input(deps: TurnDeps, who: WhoMay) -> Admission:
         github, tenant_id=grant.tenant_id, channel_id=grant.channel_id, agent=admission.agent.name
     )
     seal_ids = admission.origin_seal_ids | limiting_ids_at(
-        policy, channel_id=grant.channel_id, thread_id=grant.thread_id
+        policy,
+        channel_id=grant.channel_id,
+        # A routine's grant names only its channel; the thread it posts to is the admission's.
+        thread_id=grant.thread_id or admission.origin_thread_id,
     )
     # Memory posture is decided from the policy as it is now, not only from
     # new seals: a DM turn picks up `dm_memory_read_only` switched on since

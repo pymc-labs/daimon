@@ -20,7 +20,7 @@ from daimon.core.session_compat import ChangeReason, ReplaceSession, resolve_spa
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
-from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.admission import reauthorize, require_prepared_settings
 from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
@@ -108,6 +108,8 @@ async def prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedTu
 
 async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedTurn:
     admission = await reauthorize(request.deps, request.admission)
+    # Before a replacement, whose carried conversation only the turn that made it sends.
+    require_prepared_settings(request.admission, admission, attended=False)
     config = admission.backend_revision
     runtime = request.deps.turn_runtimes.get(PROFILE)
     if config is None or runtime is None or config.profile != PROFILE:
@@ -519,12 +521,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             tenant_id=request.tenant_id,
         )
     current = await reauthorize(request.deps, admission)
-    if (
-        current.origin_seal_ids != admission.origin_seal_ids
-        or current.memory_read_only != admission.memory_read_only
-        or current.asks_before_publishing != admission.asks_before_publishing
-        or current.backend_revision != config
-    ):
+    require_prepared_settings(admission, current, attended=False)
+    if current.backend_revision != config:
         raise UnsupportedCapability(("gemini_changed_admission",), PROFILE)
     # The keys file each reply reads, placed (or emptied) by hash before the send.
     env = await turn_env_file(request)

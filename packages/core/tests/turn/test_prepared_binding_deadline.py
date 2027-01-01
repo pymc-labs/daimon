@@ -10,7 +10,9 @@ import pytest
 from daimon.core import session_preparation
 from daimon.core.errors import TurnError
 from daimon.core.turn import prepare
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import TurnObservation
+from daimon.core.turn_hold import TurnHold
 from mux.state.memory import MemoryStateStore
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -161,3 +163,62 @@ async def test_disabled_preparation_never_waits_on_the_binding_owner(
     )
     assert result is prepared
     assert store.calls == 0 and not store.cancelled
+
+
+@pytest.mark.parametrize("ends", ["held", "refused", "deadline", "cancelled"])
+async def test_a_prepared_turn_nobody_runs_is_ended_once(monkeypatch, completed_preparation, ends):
+    """Its credential and its provider key's place go back, and its own error is the one told,
+    also when giving them back fails."""
+    current = replace(admission(), origin_channel_id="channel")
+    decided = current
+    if ends == "held":
+        decided = replace(current, hold=TurnHold("slack", "channel", client=False))
+    ended: list[bool] = []
+    waiting = asyncio.Event()
+
+    async def end() -> None:
+        ended.append(True)
+        raise RuntimeError("the revocation failed")
+
+    async def completed(*args, **kwargs):
+        return replace(completed_preparation(decided, native=True), _finalize=end)
+
+    async def publish(_prepared) -> None:
+        if ends == "refused":
+            raise PermissionError("not here")
+        waiting.set()
+        await asyncio.Event().wait()
+
+    patch_hosted(monkeypatch, prepare=completed)
+    store = MemoryStateStore()
+    preparing = asyncio.create_task(
+        prepare.bind_session_impl(
+            replace(
+                deps_for_pinned_mux(None, async_sessionmaker()),
+                channel_backends=True,
+                state_store=store,
+            ),
+            current,
+            tenant_id=TENANT,
+            platform="slack",
+            external_user_id="caller",
+            thread_id="thread",
+            session_account_id=ACCOUNT,
+            reuse_existing=True,
+            deadline=_NOW + timedelta(seconds=0.2 if ends == "deadline" else 30),
+            now=lambda: _NOW,
+            _on_prepared=publish,
+        )
+    )
+    if ends == "cancelled":
+        await waiting.wait()
+        preparing.cancel()
+    told = {
+        "held": SessionBusyError,
+        "refused": PermissionError,
+        "deadline": TurnError,
+        "cancelled": asyncio.CancelledError,
+    }
+    with pytest.raises(told[ends]):
+        await preparing
+    assert ended == [True]

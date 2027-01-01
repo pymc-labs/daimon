@@ -127,6 +127,8 @@ async def setup(db_session, db_committing_engine, *, room="vault"):
     async def policy(change):
         if change == "pin":
             value = TenantAccessPolicy(agent_channel_pins={"daimon": ("elsewhere",)})
+        elif change == "tied":
+            value = TenantAccessPolicy(agent_channel_pins={"daimon": (room,)})
         elif change == "dm_read_only":
             async with factory.begin() as session:
                 await set_workspace_feature(
@@ -1349,20 +1351,24 @@ async def test_recovery_create_rechecks_after_transcript_replay(
         )
 
 
-@pytest.mark.parametrize("change", ["pin", "seal"])
+@pytest.mark.parametrize("change", ["pin", "seal", "guest"])
 async def test_create_rechecks_right_before_sessions_create(
     db_session, db_committing_engine, monkeypatch, change
 ):
+    """A requester marked as an outside guest counts also for an agent tied to the room, where
+    the turn asked before publishing already and nothing else it is made with changes."""
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
     )
     from daimon.core.turn import prepare
 
     original = prepare.agent_key_file
+    if change == "guest":
+        await policy("tied")
 
     async def env_hash_then_change(*args, **kwargs):
         result = await original(*args, **kwargs)
-        await policy(change)
+        await (_mark_foreign(factory, tenant) if change == "guest" else policy(change))
         return result
 
     monkeypatch.setattr(prepare, "agent_key_file", env_hash_then_change)

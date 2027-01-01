@@ -29,7 +29,7 @@ from daimon.core.session_compat import ReplaceSession, resolve_space_label
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
-from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.admission import reauthorize, require_prepared_settings
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
@@ -57,6 +57,7 @@ from daimon.core.turn.provider_env import PATH, EnvFile, turn_env_file
 from daimon.core.turn.replace_binding import (
     ENV_FILE_REF,
     ENV_REF,
+    REPLACEMENT_LEASE_TTL,
     BindingFacts,
     OldSession,
     adopt_space_binding,
@@ -312,7 +313,10 @@ async def _create(
     if replacing is None:
         _, era = adopted_identity(await store.get_binding(slot, include_released=True), "")
     else:
-        _, era, _ = replacing
+        _, era, held = replacing
+        # Carrying the conversation may have outlasted the lease. Nothing is recorded without
+        # one: a create recorded and then refused could not be ended (`_free_create_key`).
+        await store.renew_lease(held, now=request.now(), ttl=REPLACEMENT_LEASE_TTL)
     key = await _create_key(
         store,
         request.scope,
@@ -352,16 +356,21 @@ async def _create(
             None if replacing is None else (replacing[0].id, replacing[0].generation)
         ):
             raise ScopeViolation("preparation", "OpenAI slot was bound during preparation")
-        final = await reauthorize(request.deps, request.admission)
-        if final != request.admission:
-            raise AdmissionDenied(reason="backend_unsupported")
         file: ResourceRef | None = None
-        if env is not None:
-            # Uploaded before the claim: a failed upload leaves the create to retry.
-            spec, file = await _with_env(request.scope, backend, spec, env, key=f"{key}:env")
-            if uploaded is not None:
-                uploaded.append((backend, file))
-        await store.claim_send(request.scope, key, now=request.now(), fence=lease)
+        try:
+            final = await reauthorize(request.deps, request.admission)
+            require_prepared_settings(request.admission, final, attended=False)
+            if final != request.admission:
+                raise AdmissionDenied(reason="backend_unsupported")
+            if env is not None:
+                # Uploaded before the claim: a failed upload leaves the create to retry.
+                spec, file = await _with_env(request.scope, backend, spec, env, key=f"{key}:env")
+                if uploaded is not None:
+                    uploaded.append((backend, file))
+            await store.claim_send(request.scope, key, now=request.now(), fence=lease)
+        except BaseException:
+            await _free_create_key(request, store, key, lease)
+            raise
         try:
             # Bound this create call within the lease and the turn deadline.
             async with asyncio.timeout(
@@ -442,11 +451,32 @@ async def _delete_env(scope: Scope, uploaded: list[tuple[OpenAIDriver, ResourceR
     uploaded.clear()
 
 
-async def _create_key(store: StateStore, scope: Scope, base: str) -> str:
-    """The slot's create key: past each create OpenAI rejected outright, a fresh one.
+async def _free_create_key(
+    request: ProviderPreparationRequest, store: StateStore, key: str, lease: Lease
+) -> None:
+    """End a create refused before its claim: nothing was sent, so the slot's next try gets a
+    fresh key (`_create_key`) and may plan differently, as after a definite rejection."""
+    try:
+        await store.advance_operation(
+            request.scope,
+            key,
+            "failed",
+            now=request.now(),
+            fence=lease,
+            result={"rejected": True},
+            expected_status="pending",  # a claim that went through is not taken back
+        )
+    except Exception as error:
+        # The refusal is what the caller hears.
+        log.warning("openai_host.create_key_not_freed", error=type(error).__name__)
 
-    A rejected create (`failed`, `rejected`) proves no session exists, so a new key
-    may send again; any other recorded state keeps its key and its digest check.
+
+async def _create_key(store: StateStore, scope: Scope, base: str) -> str:
+    """The slot's create key: past each create OpenAI rejected outright, or that was refused
+    here before its claim (`_free_create_key`), a fresh one.
+
+    Such a create (`failed`, `rejected`) proves no session exists, so a new key may send
+    again; any other recorded state keeps its key and its digest check.
     """
     key, attempt = base, 0
     while (record := await store.get_operation(scope, key)) is not None and (
@@ -533,6 +563,8 @@ async def _prepare_with_runtime(
     ):
         raise ScopeViolation("preparation", "OpenAI thread differs from admitted scope")
     current = await reauthorize(request.deps, request.admission)
+    # Before a replacement, whose carried conversation only the turn that made it sends.
+    require_prepared_settings(request.admission, current, attended=False)
     # A read-only or sealed turn's origin is stamped read-only (`turn.run`); its
     # seals and Slack context ride its turn credential (`template_mcp`).
     request = replace(request, admission=current)
