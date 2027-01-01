@@ -14,7 +14,7 @@ from typing import Any, Final, cast
 
 from daimon.adapters.discord.agent_setup.hydrate import panel_location
 from daimon.adapters.discord.card import notice_card
-from daimon.adapters.discord.checks import event_roles, is_guild_admin, is_platform_admin
+from daimon.adapters.discord.checks import event_roles, is_platform_admin, read_guild_admin
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
@@ -62,7 +62,7 @@ async def setup_standing(interaction: discord.Interaction[Any]) -> SetupStanding
                 user_id=str(interaction.user.id),
                 event_role_ids=event_roles(interaction.user),
             )
-        is_admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
+        is_admin = await read_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
         refusal = None if is_admin else setup_door_refusal(asking.person)
         standing = SetupStanding(is_admin=is_admin, refusal=refusal, person=asking.person)
     interaction.extras[_SETTLED] = standing
@@ -73,7 +73,7 @@ async def ask_setup_door(interaction: discord.Interaction[Any]) -> SetupStanding
     """Who came in; None when the panel stays shut, and they have then been told why."""
     try:
         standing = await setup_standing(interaction)
-    except (DaimonError, SQLAlchemyError) as exc:
+    except (DaimonError, SQLAlchemyError, ValueError) as exc:
         # A press has no handler above it: shut, and say why, as the command does.
         words = render_error(exc, request_id=generate_request_id())
     else:

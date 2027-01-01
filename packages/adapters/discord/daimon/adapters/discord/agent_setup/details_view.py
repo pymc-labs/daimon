@@ -36,7 +36,7 @@ from daimon.adapters.discord.agent_setup.coding_keys_view import (
 from daimon.adapters.discord.agent_setup.conversations import open_setup_conversation
 from daimon.adapters.discord.agent_setup.door import setup_standing
 from daimon.adapters.discord.agent_setup.mcp_access import send_coding_tools_access
-from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
+from daimon.adapters.discord.agent_setup.navigation import PANEL_TIMEOUT_SECONDS, PanelViewBase
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_container, notice_card
 from daimon.adapters.discord.errors import generate_request_id, render_error
@@ -498,7 +498,10 @@ class DetailsView(PanelViewBase):
                 search_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
                 search_row.add_item(
                     search_button(
-                        state.model_query, self._on_model_search, check=self.interaction_check
+                        state.model_query,
+                        self._on_model_search,
+                        check=self.interaction_check,
+                        timeout=PANEL_TIMEOUT_SECONDS,
                     )
                 )
                 container.add_item(search_row)

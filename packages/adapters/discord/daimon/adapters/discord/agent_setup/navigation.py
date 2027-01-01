@@ -202,18 +202,16 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
 
 
 class SetupModal(discord.ui.Modal):
-    """A form of the set-up panel, opened from `page`: its submit asks the door, as every
-    button does, and writes nothing once the person's authority is not the page's any more."""
+    """A form of the set-up panel, opened from `page`, whose own check its submit asks: it
+    writes nothing once the page would not act. It lives as long as the panel, and a refused
+    one is over."""
 
     def __init__(self, page: PanelViewBase, *, title: str = discord.utils.MISSING) -> None:
-        super().__init__(title=title)
+        super().__init__(title=title, timeout=PANEL_TIMEOUT_SECONDS)
         self.page = page
 
     async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
-        standing = await ask_setup_door(interaction)
-        if standing is None:
-            return False
-        if standing.is_admin != self.page.state.is_admin:
-            await self.page.show_roster(interaction, is_admin=standing.is_admin)
-            return False
-        return True
+        allowed = await self.page.interaction_check(interaction)
+        if not allowed:
+            self.stop()
+        return allowed

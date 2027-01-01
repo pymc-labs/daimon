@@ -553,10 +553,12 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     assert interaction.edit_original_response.await_count == edits_before_timeout
 
     member_state = _state(agents=(_agent("helper"),), is_admin=False)
-    interaction.user = MagicMock(spec=discord.Member)
-    interaction.user.id, interaction.user.roles = 42, []
-    interaction.user.guild_permissions = discord.Permissions(administrator=True)
-    promoted_page = await load_home(member_state, interaction, runtime=runtime)
+    promoted = _clicker(responded=True)
+    promoted.client.runtime = runtime
+    promoted.guild, promoted.channel = None, interaction.channel
+    promoted.user.id, promoted.user.roles = 42, []
+    promoted.user.guild_permissions = discord.Permissions(administrator=True)
+    promoted_page = await load_home(member_state, promoted, runtime=runtime)
     assert "hidden" in _text(promoted_page)
     assert len(member_state.roster_agents) == 1
 

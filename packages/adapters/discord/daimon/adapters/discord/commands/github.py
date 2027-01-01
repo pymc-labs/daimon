@@ -7,7 +7,7 @@ from typing import cast
 import anthropic
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.agent_setup.github_home import connect_controls, open_home
-from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
+from daimon.adapters.discord.agent_setup.hydrate import load_roster_state, panel_location
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import (
     admin_caller,
@@ -15,9 +15,11 @@ from daimon.adapters.discord.checks import (
     require_registered_guild,
     resolve_tenant_for_interaction,
 )
+from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid, list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.github_connect_cards import resolve_connect_card
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.github_panel import can_manage_agent_github, connect_root
@@ -32,12 +34,20 @@ from daimon.core.stores.github_connect import (
 )
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.security_audit import append_event
+from sqlalchemy.exc import SQLAlchemyError
 
 import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
 BotInteraction = Interaction[commands.Bot]
+
+
+async def _say_failed(interaction: BotInteraction, error: Exception) -> None:
+    """Answer a deferred command that failed; nothing above it would."""
+    await interaction.followup.send(
+        view=notice_card(render_error(error, request_id=generate_request_id())), ephemeral=True
+    )
 
 
 @app_commands.guild_only()
@@ -67,28 +77,31 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
             return
         runtime = cast(DiscordRuntime, interaction.client.runtime)  # type: ignore[attr-defined]
         await interaction.response.defer(ephemeral=True, thinking=True)
-        tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
-        if tenant_id is None:
-            await interaction.followup.send(
-                view=notice_card("GitHub is unavailable here."), ephemeral=True
+        try:
+            tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
+            if tenant_id is None:
+                await interaction.followup.send(
+                    view=notice_card("GitHub is unavailable here."), ephemeral=True
+                )
+                return
+            home = await open_home(interaction, runtime=runtime, tenant_id=tenant_id)
+            message = await interaction.edit_original_response(
+                view=home.bind_render_interaction(interaction, panel=home.state),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
-            return
-        home = await open_home(interaction, runtime=runtime, tenant_id=tenant_id)
-        message = await interaction.edit_original_response(
-            view=home.bind_render_interaction(interaction, panel=home.state),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        home.attach_message(message)
-        if home.platform_admin:
-            from daimon.adapters.discord.agent_setup.github_new_repo import (
-                send_pending_notice as send_pending_new_repo_notice,
-            )
-            from daimon.adapters.discord.agent_setup.github_removal import (
-                send_pending_notice as send_pending_removal_notice,
-            )
+            home.attach_message(message)
+            if home.platform_admin:
+                from daimon.adapters.discord.agent_setup.github_new_repo import (
+                    send_pending_notice as send_pending_new_repo_notice,
+                )
+                from daimon.adapters.discord.agent_setup.github_removal import (
+                    send_pending_notice as send_pending_removal_notice,
+                )
 
-            await send_pending_new_repo_notice(runtime, interaction, tenant_id=tenant_id)
-            await send_pending_removal_notice(runtime, interaction, tenant_id=tenant_id)
+                await send_pending_new_repo_notice(runtime, interaction, tenant_id=tenant_id)
+                await send_pending_removal_notice(runtime, interaction, tenant_id=tenant_id)
+        except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
+            await _say_failed(interaction, exc)
 
     @app_commands.command(name="connect", description=DESCRIPTIONS["github"])
     @app_commands.describe(agent="Agent to connect")
@@ -103,14 +116,16 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
                 view=notice_card("GitHub setup is unavailable."), ephemeral=True
             )
             return
-        tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
-        if tenant_id is None:
-            await interaction.followup.send(
-                view=notice_card("This server is not set up yet."), ephemeral=True
-            )
-            return
         try:
+            tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
+            if tenant_id is None:
+                await interaction.followup.send(
+                    view=notice_card("This server is not set up yet."), ephemeral=True
+                )
+                return
             if agent is None:
+                if panel_location(interaction)[0] is None:
+                    raise UserFacingError("Run `/github connect` in a server channel.")
                 state = await load_roster_state(
                     runtime, interaction, tenant_id=tenant_id, is_admin=admin
                 )
@@ -218,6 +233,8 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
             await interaction.followup.send(
                 view=notice_card("GitHub setup is unavailable. Try again."), ephemeral=True
             )
+        except (DaimonError, SQLAlchemyError) as exc:
+            await _say_failed(interaction, exc)
 
     @staticmethod
     async def _owns_target(

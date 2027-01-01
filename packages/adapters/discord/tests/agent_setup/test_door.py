@@ -22,7 +22,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.discord import agent_setup
-from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView, open_home
+from daimon.adapters.discord.agent_setup.github_home import GitHubHomeView
 from daimon.adapters.discord.agent_setup.github_new_repo import NewRepoCard
 from daimon.adapters.discord.agent_setup.mcp_access import (
     _McpAccessView,  # pyright: ignore[reportPrivateUsage]
@@ -35,7 +35,6 @@ from daimon.adapters.discord.commands.here import HereCog
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.config import Settings
 from daimon.core.discord_card import component_text
-from daimon.core.errors import UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.model_switch import ModelPicker
@@ -58,6 +57,7 @@ from daimon.testing.room_spaces import save_unreadable_policy
 from daimon.testing.shared_helpers import role_and_invitations
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_roster_view import (  # pyright: ignore[reportPrivateUsage]
@@ -79,6 +79,7 @@ NOT_KNOWN = "I couldn't check your access just now.\n\nTry again in a minute."
 MOVED_ON = "This panel has moved on. Use the controls currently shown."
 #: What the stored roles and the Daimon-admin grants are read with.
 MEMBERSHIP, GRANT = "SELECT workspace_members.role_ids", "SELECT daimon_admins.subject_id"
+UNREAD = "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
 ROOM_PANEL = ["## Agents in #acme-room", "**room-agent**", "-# answers here"]
 
 
@@ -147,7 +148,12 @@ class _Server:
         )
 
     def click(
-        self, user: MagicMock, *, in_thread: bool = False, answered: bool = False
+        self,
+        user: MagicMock,
+        *,
+        in_thread: bool = False,
+        answered: bool = False,
+        nowhere: bool = False,
     ) -> MagicMock:
         """An interaction Discord is still waiting on, or one `answered` already."""
         interaction = _clicker()
@@ -186,6 +192,8 @@ class _Server:
         if in_thread:
             interaction.channel = _mock(discord.Thread, THREAD_ID)
             interaction.channel.parent = room  # a mock takes `parent=` for itself
+        if nowhere:
+            interaction.channel = _mock(discord.DMChannel, THREAD_ID)
         return interaction
 
     async def run(self, cog: Any, command: str, user: MagicMock, **where: bool) -> MagicMock:
@@ -250,6 +258,21 @@ class _Server:
             yield reads
         finally:
             event.remove(connection, "after_cursor_execute", seen)
+
+    @contextmanager
+    def failing(self, marker: str) -> Iterator[None]:
+        """The database refuses each statement that holds `marker`."""
+
+        def refuse(*call: Any) -> None:
+            if marker in call[2]:
+                raise OperationalError(call[2], None, Exception("connection lost"))
+
+        connection = self.sessions.kw["bind"].sync_connection
+        event.listen(connection, "before_cursor_execute", refuse)
+        try:
+            yield
+        finally:
+            event.remove(connection, "before_cursor_execute", refuse)
 
     async def make_daimon_admin(self, *, user: int = USER_ID, revoke: bool = False) -> None:
         """Give the person the Daimon-admin grant, which is not a server admin's standing."""
@@ -486,21 +509,27 @@ async def test_a_model_search_sent_by_an_outside_person_changes_nothing(server: 
     )
     details.state.model_picker = ModelPicker(choices=choices, current=choices[0].model)
     details = details._details_view()
-    opened = await here.press(details, _button(details, "Search models"), staff)
-    form = opened.response.send_modal.await_args.args[0]
-    sent = [{"type": 4, "custom_id": form.query.custom_id, "value": "model 3"}]
+
+    async def search() -> tuple[Any, list[Any]]:
+        opened = await here.press(details, _button(details, "Search models"), staff)
+        form = opened.response.send_modal.await_args.args[0]
+        field = {"type": 4, "custom_id": form.query.custom_id, "value": "model 3"}
+        assert form.timeout == 600, "as long as the panel"
+        return form, [{"type": 1, "components": [field]}]
 
     for answered in (False, True):
+        form, sent = await search()
         refused = here.click(guest, answered=answered)
-        await form._scheduled_task(refused, [{"type": 1, "components": sent}], {})
+        await form._scheduled_task(refused, sent, {})
         assert _told(refused) == [OUTSIDE]
         assert details.state.model_query == ""
         refused.edit_original_response.assert_not_awaited()
         refused.response.edit_message.assert_not_awaited()
-        assert not form.is_finished(), "the form's own check refused it"
+        assert form.is_finished(), "a refused form is over"
 
+    form, sent = await search()
     searched = here.click(staff)
-    await form._scheduled_task(searched, [{"type": 1, "components": sent}], {})
+    await form._scheduled_task(searched, sent, {})
     assert _told(searched) == [] and details.state.model_query == "model 3"
     [models] = [item for item in _controls(_shown(searched)) if item.type.name == "select"]
     assert [option.value for option in models.options] == [
@@ -625,23 +654,31 @@ async def test_an_open_panel_is_drawn_again_when_the_persons_authority_has_chang
     )
 
 
-async def test_a_form_sent_after_a_demotion_makes_nothing_and_shows_the_roster(
-    server: Build,
-) -> None:
+@pytest.mark.parametrize("roster", ["not-yet-drawn-again", "drawn-again-by-another-press"])
+async def test_a_form_sent_after_a_demotion_makes_nothing(server: Build, roster: str) -> None:
     here = await server()
     staff = _member(TEAM_ROLE)
     await here.make_daimon_admin()
     panel = await here.open(staff)
     opened = await here.press(panel, _button(panel, "➕ New agent"), staff)
     form = opened.response.send_modal.await_args.args[0]
+    form.name_label.component._value = "scout"
+    model = form.model_label.component
+    model._values = [model.options[0].value]
+    assert form.timeout == 600, "as long as the panel"
     await here.make_daimon_admin(revoke=True)
+    if roster == "drawn-again-by-another-press":
+        await here.press(panel, _button(panel, "🔍 Details"), staff)
     here.provider_reads.clear()
 
     sent = here.click(staff)
     await form._scheduled_task(sent, [], {})  # pyright: ignore[reportPrivateUsage]
 
-    assert "POST /v1/agents" not in here.provider_reads
-    assert _text(_shown(sent)).splitlines() == ROOM_PANEL
+    assert "POST /v1/agents" not in here.provider_reads and form.is_finished()
+    if roster == "drawn-again-by-another-press":
+        assert _told(sent) == [MOVED_ON]
+    else:
+        assert _text(_shown(sent)).splitlines() == ROOM_PANEL
 
 
 async def test_a_panel_that_cannot_be_drawn_again_stays_shut_until_it_can(server: Build) -> None:
@@ -660,6 +697,32 @@ async def test_a_panel_that_cannot_be_drawn_again_stays_shut_until_it_can(server
     assert told.splitlines()[0] == "Daimon's AI service couldn't accept the request."
     refused.edit_original_response.assert_not_awaited()
     assert _text(shown).splitlines() == ROOM_PANEL
+
+
+@pytest.mark.parametrize("unread", [MEMBERSHIP, GRANT], ids=["membership", "grant"])
+@pytest.mark.parametrize(
+    "who", [GUEST_ROLE, TEAM_ROLE], ids=["a-daimon-admin-with-a-guest-role", "staff"]
+)
+@pytest.mark.parametrize("way_in", ["command", "a-button"])
+async def test_a_database_that_fails_during_the_read_is_said_and_is_no_refusal(
+    server: Build, way_in: str, who: int, unread: str
+) -> None:
+    here = await server()
+    await here.store_role(who)
+    await here.make_daimon_admin(revoke=who == TEAM_ROLE)
+    # Only a click without roles reads the stored ones, and then there is no grant to read.
+    opener, person = _member(who), _member(None if unread == MEMBERSHIP else who)
+    panel = await here.open(opener)
+
+    with here.failing(unread):
+        if way_in == "command":
+            pressed = await here.run(AgentSetupCog, "agent_setup", person)
+        else:
+            pressed = await here.press(panel, _button(panel, "🔍 Details"), person)
+
+    [told] = _told(pressed)
+    assert told.startswith(UNREAD)
+    pressed.edit_original_response.assert_not_awaited()
 
 
 @pytest.mark.parametrize("marker", [MEMBERSHIP, GRANT], ids=["membership", "grant"])
@@ -710,17 +773,21 @@ async def test_an_expired_github_page_names_the_command_that_opens_it_for_everyo
     )
 
 
-async def test_github_home_in_a_place_without_a_channel_names_its_own_command(
-    server: Build,
+@pytest.mark.parametrize("command", ["home", "connect"])
+async def test_a_github_command_that_fails_answers_instead_of_thinking(
+    server: Build, command: str
 ) -> None:
     here = await server()
-    click = here.click(_member(GUEST_ROLE))
-    click.channel = None
+    here.runtime = replace(here.runtime, settings=_github_app_settings())
+    guest = _member(GUEST_ROLE)
 
-    with pytest.raises(UserFacingError) as refused:
-        await open_home(click, runtime=here.runtime, tenant_id=here.tenant_id)
+    nowhere = await here.run(GitHubCog, command, guest, nowhere=True)
+    with here.failing("FROM platform_principals"):
+        unread = await here.run(GitHubCog, command, guest)
 
-    assert str(refused.value) == "Run `/github home` in a server channel."
+    [told], [failed] = _told(nowhere), _told(unread)
+    assert told.startswith(f"Run `/github {command}` in a server channel.")
+    assert failed.startswith(UNREAD)
 
 
 async def test_github_on_an_open_panel_is_about_who_presses_it_now(server: Build) -> None:
@@ -1013,7 +1080,8 @@ def _name(call: ast.Call) -> str:
 
 def stands_behind_the_door(screen: type) -> bool:
     check = inspect.getsource(screen.interaction_check)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownArgumentType, reportUnknownMemberType]
-    asks = DOOR in {_name(call) for call in _calls(textwrap.dedent(check))}
+    asked = {_name(call) for call in _calls(textwrap.dedent(check))}
+    asks = DOOR in asked or "interaction_check" in asked  # a form asks the page it stands on
     return asks and getattr(screen, "behind_door", True)
 
 
@@ -1031,6 +1099,8 @@ def test_every_screen_and_form_of_the_panel_asks_the_door_before_it_acts() -> No
 def _made(screen: type, panel: RosterView) -> Any:
     """`screen` with only what its check reads, standing on `panel`."""
     made = screen.__new__(screen)
+    if issubclass(screen, discord.ui.Modal):
+        discord.ui.Modal.__init__(made, title="A form")  # a refused form is stopped
     made.allowed_user_id, made.state, made.runtime = USER_ID, panel.state, panel.runtime
     made.page = panel
     return made

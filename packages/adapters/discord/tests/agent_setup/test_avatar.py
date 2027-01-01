@@ -26,7 +26,8 @@ def _png() -> bytes:
 
 def _interaction(user_id: int = 42, *, server_admin: bool = True) -> MagicMock:
     interaction = MagicMock(extras={}, channel=None, guild_id=123)
-    interaction.user = MagicMock(spec=discord.Member, id=user_id, roles=[])
+    interaction.user = MagicMock(spec=discord.Member, roles=[])
+    interaction.user.id = user_id
     interaction.user.guild_permissions = discord.Permissions(administrator=server_admin)
     return interaction
 
