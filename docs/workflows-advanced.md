@@ -82,6 +82,16 @@ An item has no steps to go to, so `routes`, `binds` and `otherwise` are refused.
 lists its answers in `options`. Approval items may run up to 200 at once, other items
 10.
 
+## Retry a For each
+
+A retried For each keeps the items that visit started with and runs only the ones that did
+not succeed. If its list was never built, the retry builds it.
+
+To build the list again, start a new run from the step that makes it. That is the For each
+itself when `items` reads saved state or the clock, or the earlier step whose output it
+reads. Every item in the new list runs, including ones that succeeded before, and their
+writes repeat.
+
 ## Mentions
 
 A mention trigger starts a run when someone tags Daimon in one of its `channels`, or in

@@ -172,6 +172,7 @@ _TOO_FEW = (
     _W + "test_waits.py::test_an_approval_that_needs_more_approvals_than_there_are_approvers_fails",
     _W + "test_fan_out.py::test_too_many_failures_fail_the_for_each_and_cancel_the_rest",
 )
+_FORK_LIST = _W + "test_fan_out.py::test_a_fork_builds_the_list_again_and_a_redrive_does_not"
 _IDENTITY = tuple(
     f"packages/adapters/{p}/tests/test_workflow_delivery.py::{t}"
     for p, t in [
@@ -507,6 +508,16 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_runs.py::test_redrive_reruns_the_failed_step_on_the_same_run",
         _W + "test_runs.py::test_fork_copies_upstream_outputs_and_starts_at_the_node",
     ),
+    "A retried For each keeps the items": _W
+    + "test_fan_out.py::test_redrive_keeps_the_items_when_the_list_shifted",
+    "If its list was never built": _W
+    + "test_fan_out.py::test_redrive_builds_a_list_that_never_was",
+    "To build the list again, start a new run": _FORK_LIST,
+    "That is the For each itself when `items` reads": (
+        _FORK_LIST,
+        _W + "test_runs.py::test_fork_copies_upstream_outputs_and_starts_at_the_node",
+    ),
+    "Every item in the new list runs": _FORK_LIST,
     "active limit queue": _W + "test_runs.py::test_runs_over_the_active_limit_queue",
     "passes its deadline or spends its budget": _W
     + "test_runs.py::test_deadline_and_budget_end_the_run",

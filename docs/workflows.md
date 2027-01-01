@@ -47,7 +47,7 @@ Deployment caps on steps, runs, items and webhooks are under
 | Action | Calls one of the default agent's tools with fixed arguments, signed in as the agent, reads [company data](workflow-access.md#company-data-in-a-step), or calls [`read_window`](workflows-advanced.md#read-a-chat-window), `artifact_db_query` or `artifact_db_write` as the run's person |
 | Approval | Asks people to approve, choose, or answer |
 | Wait | Waits for a time, a date or an event |
-| For each | Runs one step for each item of a list |
+| For each | Runs one step for each item of a list. A [retry](workflows-advanced.md#retry-a-for-each) keeps its items |
 | Workflow | Runs another workflow and takes its output |
 | Post | Posts a message and carries on |
 | Finish | Ends the run and can post the result |
