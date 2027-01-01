@@ -28,7 +28,7 @@ from typing import Any, Final
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
-from daimon.adapters.mcp.contained_access import admitted_identity
+from daimon.adapters.mcp.contained_access import ContainedDecision, admitted_identity
 from daimon.adapters.mcp.middleware.listing_mark import mark_undecided
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import ProxiedApprovalRefused
@@ -136,6 +136,29 @@ def absent_refusal(tool: str) -> str:
 _UNREADABLE: Final = (
     "Couldn't check whether this tool is turned on here. Nothing was done. Try again."
 )
+
+
+#: A provider that does not answer and an agent that is gone read the same (`read_agent_source`).
+_AGENT_UNREAD: Final = (
+    "Couldn't find this run's agent, or couldn't read it just now. Nothing was done. Try again, "
+    "and if it stays like this, ask the routine's owner to start it again."
+)
+
+
+def _contained_refusal(decision: ContainedDecision | None, tool: str) -> str | None:
+    """What a contained run is told of a tool it may not call now; None when it may. The run is
+    gone only when its grant, fire, place or authority is, or its agent was archived: a tool
+    turned off while it runs is one tool less. No provider shows an agent a tool that is off, so
+    there are no words of an ordinary call for it, and these are those of a tool this place has
+    not."""
+    if decision is not None and decision.permits(DAIMON_SERVER_NAME, tool):
+        return None
+    if decision is not None and decision.undecided == "agent":
+        return _AGENT_UNREAD
+    # A run that may use nothing now is decided without its grant.
+    if decision is None or (decision.grant is None and decision.undecided != "read"):
+        return RUN_UNAVAILABLE
+    return absent_refusal(tool) if decision.undecided is None else _UNREADABLE
 
 
 def _origin_place(auth: AuthIdentity, origin: TurnOriginRow) -> FeaturePlace:
@@ -514,8 +537,8 @@ class CapabilityGateMiddleware(Middleware):
             auth = await admitted_identity(
                 self._runtime, auth, tool=tool, arguments=context.message.arguments
             )
-            if auth is None:
-                raise ToolError(RUN_UNAVAILABLE)
+            if refused := _contained_refusal(auth.contained_decision, tool):
+                raise ToolError(refused)
             await ctx.set_state("auth", auth, serializable=False)
         if isinstance(auth, AuthIdentity) and (
             refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
@@ -627,7 +650,10 @@ class CapabilityGateMiddleware(Middleware):
             # The skill loader is found by search only, so the catalogue stays as it was. A
             # private job has no search: it lists the loader where it has skills to load.
             absent = await _connection_cards_off(self._runtime, auth)
-            if not (private and await _loads_skills(self._runtime, auth)):
+            # A contained run's list above already says whether it has the loader.
+            if auth.contained_claim is None and not (
+                private and await _loads_skills(self._runtime, auth)
+            ):
                 absent |= SKILL_LOADER_TOOLS
             tools = [t for t in tools if t.name not in absent]
             return [without_pages(t) for t in tools] if pageless else tools
@@ -650,7 +676,9 @@ class CapabilityGateMiddleware(Middleware):
         # and its session is read only where a skill feature is Dynamic now. So a conversation
         # started under Dynamic whose place later leaves it no longer finds the loader by
         # search, but a direct call still serves its recorded skills.
-        if not dynamic or not await _loads_skills(self._runtime, auth):
+        if auth.contained_claim is None and (
+            not dynamic or not await _loads_skills(self._runtime, auth)
+        ):
             tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
         # Where pages are absent or off, the watch tools never name pages, and off Discord
         # they are gone, as without pages.

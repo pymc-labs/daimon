@@ -3104,6 +3104,7 @@ class PrivateRun:
     agent_id: str
     skills: tuple[str, str]
     runtime: Any
+    skill_client: Any
     grant: Any
     target: Any
     source: Any
@@ -3214,7 +3215,10 @@ def private_agent(
         setup.saved
         | {
             "mcp_servers": [{"type": "url", "name": "tools", "url": url}] if declared else [],
-            "tools": [toolset] if declared else [],
+            "tools": [
+                {**toolset, "mcp_server_name": "daimon-mcp", "default_config": ALLOWED},
+                *([toolset] if declared else []),
+            ],
             "skills": [{"type": "custom", "skill_id": skill, "version": "1"} for skill in skills],
             "metadata": {**setup.saved["metadata"], **(metadata or {})},
         }
@@ -3294,9 +3298,10 @@ async def private_run(
             provider="anthropic" if record == "agent_" else PERSISTENT_WORKSPACE.provider,
             id="example",
         ),
-        tools=(ToolSpec(name="tools", kind="mcp_toolset", permission="auto"),)
-        if connector != "connection"
-        else (),
+        tools=tuple(
+            ToolSpec(name=name, kind="mcp_toolset", permission="auto")
+            for name in ("daimon-mcp", *(("tools",) if connector != "connection" else ()))
+        ),
         mcp_servers=(MCPConnection(name="tools", url=wire.url),)
         if connector != "connection"
         else (),
@@ -3597,7 +3602,8 @@ async def private_run(
     try:
         yield PrivateRun(
             setup, settings, app, wire, live, contained, ordinary, access,
-            connection.id, routine.id, agent_id, (skill_id, secret_skill_id), runtime, grant, target, source, key,
+            connection.id, routine.id, agent_id, (skill_id, secret_skill_id), runtime,
+            skill_runtime.client, grant, target, source, key,
             execution, dm_relay,
         )  # fmt: skip
     finally:
@@ -3703,10 +3709,7 @@ async def test_a_contained_call_never_reaches_a_person(
             )
             with statements(read_setup.engine) as seen:
                 done, said = await run.text(run.contained, name, arguments)
-            assert (done, said) == (
-                False,
-                "This routine run is no longer available. Ask its owner to start it again.",
-            )
+            assert (done, said) == (False, f"{name} isn't available here. Nothing was done.")
             assert [
                 one for one in seen if "host_call_cards" in one or "FROM artifacts" in one
             ] == []

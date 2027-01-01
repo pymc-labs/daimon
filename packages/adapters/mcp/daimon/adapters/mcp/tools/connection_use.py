@@ -63,6 +63,11 @@ NOT_SHARED = (
     "with everyone can be added. Ask an admin to share it with everyone."
 )
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
+#: Of a read a contained run was given. Several rules and the data server's own route can close it.
+CONTAINED_READ_CLOSED = (
+    "This run can't use this read now: it was closed here, or Daimon couldn't check it. "
+    "Nothing was done."
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -75,6 +80,8 @@ class _Approved(Connection):
     asking: Asking
     policy: ToolSafetyPolicy
     proof_missing: bool = False
+    given: frozenset[str] = frozenset()
+    """A contained run's reads of it, also those that are closed to it now."""
 
     async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
         listed = await Connection._listed(self)
@@ -103,7 +110,7 @@ class _Approved(Connection):
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         if self.contained and (self.only is None or tool not in self.only):
-            raise ToolError(RUN_UNAVAILABLE)
+            raise ToolError(CONTAINED_READ_CLOSED if tool in self.given else self.refusal)
         # With nobody there to approve, `calls` refuses what asks first itself.
         if self.auth.routine_id is not None:
             live = await routine_privacy(self.runtime, self.auth)
@@ -171,13 +178,22 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
     caller = caller_of(deps, runtime.settings.tool_safety, asking)
 
-    def using(reach: Reach) -> _Approved | None:
-        visible = None
+    def using(reach: Reach, *, called: bool = False) -> _Approved | None:
+        """`called` by its name, a connection the run was given stays there with no tool, so
+        that the call is told that the read is closed."""
+        visible, given = None, frozenset[str]()
         if decision is not None:
+            row = reach.connection
+            if decision.grant is not None:
+                reads = dict(decision.grant.connector_reads)
+                given = reads.get(row.signed_server or row.key, given)
             target = decision.connection_for(reach)
-            if target is None:
+            if target is not None:
+                reach, visible = target.reach, target.tools
+            elif called and given:
+                visible = frozenset[str]()
+            else:
                 return None
-            reach, visible = target.reach, target.tools
         only = None
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
@@ -187,11 +203,11 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
             return None
         if visible is not None:
             only = visible if only is None else only & visible
-            if not only:
+            if not only and not called:
                 return None
         return _Approved(
             deps, caller, reach, reach.handle,
-            only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
+            only=only, given=given, runtime=runtime, auth=auth, asking=asking, policy=policy,
             proof_missing=private and not proven, contained=decision is not None,
             **({"refusal": PRIVATE_CONNECTION_TOOL_REFUSAL} if private else {}),
         )  # fmt: skip
@@ -221,7 +237,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         )
         if isinstance(found, Refused):
             return Refused(missing) if private or decision is not None else found
-        return using(found) or Refused(missing)
+        return using(found, called=True) or Refused(missing)
 
     missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing
     # What ends an ordinary list names connections outside a contained run's grant.

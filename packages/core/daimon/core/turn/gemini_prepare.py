@@ -56,6 +56,7 @@ from daimon.core.turn.replace_binding import (
 from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.core.turn.session_skills import (
     SessionSkillFiles,
+    contained_skills,
     fetches_skill_files,
     session_channel_skills,
     tell_left_out,
@@ -240,9 +241,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
     split = session_channel_skills(request)
     if check is not None:
+        assert admission.contained is not None, "a contained run has its policy"
         installs_skills = False
-        split = replace(split, attached=(), loadable=(), left_out=())
-    downloads = bool(split.loadable) and fetches_skill_files(request, INLINE_REUSE)
+        split = contained_skills(split, admission.contained, check.granted())
+    # A contained run's environment stays empty: it has no shell to fetch a skill's files.
+    downloads = (
+        check is None and bool(split.loadable) and fetches_skill_files(request, INLINE_REUSE)
+    )
     if split.attached and (
         deployment.max_output_tokens is not None
         if installs_skills

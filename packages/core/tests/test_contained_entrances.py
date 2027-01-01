@@ -68,7 +68,11 @@ from daimon.core.contained_run import (
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.execution_grant import current_execution, current_routine_start_private
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import bind_execution_session, mint_agent_mcp_token
+from daimon.core.mcp_auth import (
+    NO_CONFIRMATION_LABEL,
+    bind_execution_session,
+    mint_agent_mcp_token,
+)
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, identity_signer
 from daimon.core.mcp_identity import relay_url as signed_relay_url
 from daimon.core.mcp_tool_call import McpToolSession, mcp_tool_session
@@ -129,22 +133,22 @@ def provider_agent(
     metadata: Mapping[str, str] | None = None,
     archived: bool = False,
 ) -> BetaManagedAgentsAgent:
-    """An agent the first provider keeps, with one connector and custom skills pinned at v1."""
+    """An agent the first provider keeps, with Daimon's tools, one connector and custom skills
+    pinned at v1."""
     return ma_agent(
         id=agent_id,
         name=name,
         tenant_id=tenant_id,
         metadata=metadata,
         mcp_servers=[] if url is None else [{"type": "url", "name": "records", "url": url}],
-        tools=[]
-        if url is None
-        else [
+        tools=[
             {
                 "type": "mcp_toolset",
-                "mcp_server_name": "records",
-                "default_config": default,
+                "mcp_server_name": server,
+                "default_config": ALLOWED if server == DAIMON_SERVER_NAME else default,
                 "configs": [],
             }
+            for server in (DAIMON_SERVER_NAME, *(() if url is None else ("records",)))
         ],
         skills=[{"type": "custom", "skill_id": skill, "version": "v1"} for skill in skills],
         archived_at=datetime.now(UTC) if archived else None,
@@ -1193,9 +1197,42 @@ async def test_real_contained_credential_at_each_bearer_route(
                 assert len(upstream_requests) == before
 
 
+async def test_a_new_turn_has_the_channels_skills_kept_under_either_name_of_its_agent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The name the agent is found by, here "bound", or its definition's."""
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        pin = {"tenant_id": tenant.id, "platform": tenant.platform, "channel_id": "channel"}
+        await add_channel_skill(
+            session,
+            **pin,
+            skill_id="guide",
+            version="v1",
+            name="Guide",
+            owner_agent_name="bound",
+            actor_account_id=account.id,
+        )
+    named = provider_agent("agent_pins", tenant.id).model_copy(update={"name": "analyst"})
+    for owner, held in (("bound", ["guide"]), ("analyst", ["guide"]), ("another", [])):
+        async with db_session_factory.begin() as session:
+            await session.execute(
+                update(ChannelSkill).filter_by(**pin).values(owner_agent_name=owner)
+            )
+        prepared = await turn_channel_skills(
+            db_session_factory,
+            no_agents(),
+            agent=named,
+            agent_names=build_agent_ref(named.name, named.metadata, "bound").names,
+            **pin,
+        )
+        assert [skill.skill_id for skill in prepared.kept] == held, owner
+
+
 @pytest.mark.parametrize("record", [False, True], ids=["kept_elsewhere", "local_record"])
 @pytest.mark.parametrize("agent_pin", [False, True], ids=["channel_pin", "agent_pin"])
-async def test_live_skill_pin_still_limits_the_frozen_grant(
+async def test_a_running_contained_run_keeps_the_skills_it_was_given(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     record: bool,
@@ -1292,7 +1329,8 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             account_id=account.id,
             tenant_id=tenant.id,
             agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
-            label="turn",
+            label=NO_CONFIRMATION_LABEL,  # the run executes on hosted Gemini
+            template_turn=True,
             secret=_SECRET,
             now=now,
             ttl_days=120 / 86400,
@@ -1362,31 +1400,6 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             assert closed is not None and closed.grant is None
             assert (closed.declared, closed.skills) == ((), frozenset())
         live.agent = kept
-        if not agent_pin:
-            # A channel keeps a skill under any name of its agent: the one it is found by, here
-            # "bound", or its definition's. A new turn is prepared with it under the same names.
-            live.agent = named = provider_agent(agent_id, tenant.id).model_copy(
-                update={"name": "analyst"}
-            )
-            pin = {"tenant_id": tenant.id, "platform": tenant.platform, "channel_id": channel}
-            for owner, held in (("bound", ["guide"]), ("analyst", ["guide"]), ("another", [])):
-                async with db_session_factory.begin() as session:
-                    await session.execute(
-                        update(ChannelSkill).filter_by(**pin).values(owner_agent_name=owner)
-                    )
-                prepared = await turn_channel_skills(
-                    db_session_factory,
-                    no_agents(),
-                    agent=named,
-                    agent_names=build_agent_ref(named.name, named.metadata, "bound").names,
-                    **pin,
-                )
-                assert [skill.skill_id for skill in prepared.kept] == held, owner
-                assert [skill for skill, _ in await pins()] == held, owner
-            async with db_session_factory.begin() as session:
-                await session.execute(
-                    update(ChannelSkill).filter_by(**pin).values(owner_agent_name="bound")
-                )
     if agent_pin:
         async with db_session_factory.begin() as session:
             if record:
@@ -1436,7 +1449,7 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             local.spec = {**local.spec, "skills": []}
         elif agent_pin:
             live.agent = provider_agent(agent_id, tenant.id)
-        elif not agent_pin:
+        else:
             await session.execute(
                 delete(ChannelSkill).where(
                     ChannelSkill.tenant_id == tenant.id,
@@ -1445,29 +1458,8 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
                     ChannelSkill.skill_id == "guide",
                 )
             )
-            await add_channel_skill(
-                session,
-                tenant_id=tenant.id,
-                platform=tenant.platform,
-                channel_id=channel,
-                skill_id="guide",
-                version="v1",
-                name="Guide",
-                owner_agent_name="another-agent",
-                actor_account_id=account.id,
-            )
-            await add_channel_skill(
-                session,
-                tenant_id=tenant.id,
-                platform=tenant.platform,
-                channel_id=channel,
-                skill_id="new",
-                version="v1",
-                name="New",
-                owner_agent_name="bound",
-                actor_account_id=account.id,
-            )
-    assert await pins() == frozenset()
+    # As a session keeps the skills it was made with.
+    assert await pins() == frozenset({("guide", "v1")})
 
 
 async def test_local_private_isolation_follows_the_connections_switch_and_offers_no_memory(
@@ -1483,7 +1475,11 @@ async def test_local_private_isolation_follows_the_connections_switch_and_offers
     now = datetime.now(UTC)
     agent_id = "dm_agent_isolation"
     own_url = str(settings.mcp.public_url)
-    spec = AgentSpec(name="bound", model=ModelRef(provider="selfhosted", id="model"))
+    spec = AgentSpec(
+        name="bound",
+        model=ModelRef(provider="selfhosted", id="model"),
+        tools=(ToolSpec(name=DAIMON_SERVER_NAME, kind="mcp_toolset", permission="auto"),),
+    )
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
@@ -1577,7 +1573,12 @@ async def test_local_private_isolation_follows_the_connections_switch_and_offers
     async with db_session_factory.begin() as session:
         local = await session.get(SelfHostedAgentRecord, agent_id)
         assert local is not None
-        local.spec = {**local.spec, "metadata": {MA_METADATA_KEY_ISOLATED: "true"}}
+        # It names no tool of Daimon's: an isolated agent is given those for connections.
+        local.spec = {
+            **local.spec,
+            "metadata": {MA_METADATA_KEY_ISOLATED: "true"},
+            "tools": None,
+        }
         await set_feature_value(
             session,
             tenant_id=tenant.id,

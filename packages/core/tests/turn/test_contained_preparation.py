@@ -109,19 +109,26 @@ STAND_IN = {
 }
 
 
-@pytest.fixture
-async def source_mcp(switched_request):
-    """The server as it is deployed: its own verifier, gate, listing and tools."""
+def deployed_server(switched_request, **configured):
+    """The server as it is deployed: its own verifier, gate, listing and tools. What is
+    `configured` beside the least it needs registers more of them."""
     from daimon.adapters.mcp.server import create_mcp_app
 
     request, _, _, _, _, router, *_ = switched_request
     router.add_agent_list(request.admission.agent)
     deps = request.deps
     rules = ToolSafetyPolicy(enabled=True, agent_rules=True)
-    settings = bare_settings().model_copy(update={"mcp": deps.mcp, "tool_safety": rules})
+    settings = bare_settings().model_copy(
+        update={"mcp": deps.mcp, "tool_safety": rules, **configured}
+    )
     return create_mcp_app(
         settings=settings, sessionmaker=deps.sessionmaker, anthropic=deps.anthropic
     )
+
+
+@pytest.fixture
+async def source_mcp(switched_request):
+    return deployed_server(switched_request)
 
 
 async def contained(request, *, tools=frozenset({"now"})):
@@ -279,12 +286,13 @@ async def test_a_contained_credential_signs_the_grant_it_was_prepared_with(templ
     [{**PARAMS, "agent_id": "agent_contained", "isolated": True, "connections": "on"}],
     indirect=True,
 )
-async def test_an_isolated_agents_run_is_granted_only_what_such_an_agent_keeps(template) -> None:
+async def test_an_isolated_agents_run_is_granted_what_its_policy_names(template) -> None:
+    """Its policy took from it what such an agent does without (`private_tool_names`)."""
     ordinary, *_ = template
     request, _ = await contained(ordinary, tools=frozenset({"now", "use_tool"}))
     selected, _ = await _prepared(request)
     grant = request.admission.contained.granted(selected.target_spec)
-    assert grant.daimon_tools == frozenset({"use_tool"})
+    assert grant.daimon_tools == frozenset({"now", "use_tool"})
 
 
 async def test_a_grant_without_a_tool_signs_no_credential(template) -> None:
@@ -297,7 +305,7 @@ async def test_a_grant_without_a_tool_signs_no_credential(template) -> None:
         credential = TemplateMCPCredential(
             request, request.scope, label=NO_CONFIRMATION_LABEL, contained=hold
         )
-        credential.catalogue = consented_catalogue(selected.source, selected.target_spec)
+        credential.catalogue = frozenset()  # Its agent mounts no server of Daimon's.
         async with request.deps.sessionmaker() as db:
             before = {row.jti for row in await _tokens(db, request)}
         with pytest.raises(ValueError, match="an empty contained grant has no credential"):

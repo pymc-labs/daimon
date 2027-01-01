@@ -57,6 +57,7 @@ from daimon.core.connector_relay import ToolsCache
 from daimon.core.contained_run import ContainedGrant, RunIdentity
 from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.execution_grant import current_execution
+from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
@@ -676,13 +677,25 @@ async def test_a_run_nobody_attends_is_left_no_tool_that_asks_first(scene: Scene
     runtime, identity = scene.turns.runtime, scene.identity()
     asking = await live_asker(runtime, identity)
     assert asking is not None
-    tenant, ana = scene.turns.tenant.id, scene.turns.ana.id
+    tenant, ana, own_url = scene.turns.tenant.id, scene.turns.ana.id, "https://mcp.invalid/mcp"
     grant = ContainedGrant(
-        "future_step", frozenset({"make_change", "now"}), frozenset(), (), (), (), AGENT,
-        binding=RunIdentity("future_step", uuid.uuid4(), tenant, ana, AGENT, "discord", DM),
+        "private_job", frozenset({"make_change", "now"}), frozenset(), (), (), (), AGENT,
+        binding=RunIdentity("private_job", uuid.uuid4(), tenant, ana, AGENT, "discord", DM),
+        own_url=own_url,
     )  # fmt: skip
-    agent = ma_agent(id=AGENT, name="Analyst", tenant_id=tenant)
-    own = await _live_own(runtime, identity, asking, grant, agent, "selfhosted", _Unread())
+    every = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    agent = ma_agent(
+        id=AGENT, name="Analyst", tenant_id=tenant,
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": own_url}],
+        tools=[
+            {
+                "type": "mcp_toolset", "mcp_server_name": "daimon-mcp",
+                "default_config": every, "configs": [],
+            }
+        ],
+    )  # fmt: skip
+    here = FeaturePlace.of(tenant, "discord", DM, agent_id=AGENT, backend="selfhosted")
+    own = await _live_own(runtime, identity, asking, grant, agent, here, _Unread())
     assert (own.names, own.connections_open) == (frozenset({"now"}), True)
 
 

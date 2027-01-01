@@ -104,6 +104,7 @@ _BUILDS = {
     ("core/contained_run.py", "granted", "ContainedGrant"),
     ("core/contained_run.py", "from_record", "cls"),
     ("core/contained_run.py", "verified_grant", "replace(grant)"),
+    ("core/private_run.py", "private_run_policy", "ContainedRun"),
 }
 
 

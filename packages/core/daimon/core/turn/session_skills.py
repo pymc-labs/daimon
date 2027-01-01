@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsCustomSkill
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.loader import parse_skill_markdown
 from daimon.core.defaults.ma_index import download_skill_version
@@ -60,6 +61,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.contained_run import ContainedGrant, ContainedRun
     from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.session_snapshot import MaSkill
     from daimon.core.turn.prepare import ProviderPreparationRequest
@@ -649,21 +651,11 @@ async def latest_version(anthropic: AsyncAnthropic, scope: Scope, attached: Skil
     return pin.version
 
 
-async def measure_carried_skills(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    anthropic: AsyncAnthropic,
-    *,
-    scope: Scope,
-    tenant_id: uuid.UUID,
-    carried: Sequence[SkillRef],
-    record: Agent | None,
-    manifests: bool = True,
-) -> tuple[tuple[SkillRef, ...], dict[tuple[str, str], SkillSizeRow]]:
-    """A capture's carried skills pinned to concrete versions, and each one's size.
-
-    A skill whose latest version can't be read keeps `latest` and goes unmeasured:
-    a named loss of that skill alone. A blip propagates instead (`read_blip`).
-    """
+async def pinned_skills(
+    anthropic: AsyncAnthropic, scope: Scope, carried: Iterable[SkillRef]
+) -> tuple[SkillRef, ...]:
+    """Each skill at a concrete version; one whose latest can't be read keeps `latest`, which
+    the caller takes for a loss of that skill alone. A blip propagates (`read_blip`)."""
 
     async def pinned(attached: SkillRef) -> SkillRef:
         if attached.version not in (None, "latest"):
@@ -681,7 +673,26 @@ async def measure_carried_skills(
             return SkillRef(id=attached.id, version=attached.version)
         return SkillRef(id=attached.id, version=version)
 
-    pins = tuple(await asyncio.gather(*(pinned(s) for s in carried)))
+    return tuple(await asyncio.gather(*(pinned(s) for s in carried)))
+
+
+async def measure_carried_skills(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    anthropic: AsyncAnthropic,
+    *,
+    scope: Scope,
+    tenant_id: uuid.UUID,
+    carried: Sequence[SkillRef],
+    record: Agent | None,
+    manifests: bool = True,
+) -> tuple[tuple[SkillRef, ...], dict[tuple[str, str], SkillSizeRow]]:
+    """A capture's carried skills pinned to concrete versions, and each one's size.
+
+    A skill whose latest version can't be read keeps `latest` and goes unmeasured:
+    a named loss of that skill alone. A blip propagates instead (`read_blip`).
+    """
+
+    pins = await pinned_skills(anthropic, scope, carried)
     sizes = await measure_skills(
         sessionmaker,
         anthropic,
@@ -704,6 +715,8 @@ class ChannelSkills:
     loadable: tuple[MaSkill, ...]
     left_out: tuple[MaSkill, ...] = ()
     """Past the attached limit (`fit_attached`), named to a new conversation's agent."""
+    unread: tuple[str, ...] = ()
+    """What a contained run goes without for another reason (`contained_skills`), by id."""
 
 
 def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills:
@@ -734,6 +747,24 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
         identity = replace(identity, values={**identity.values, "agent_skills": "on"})
     split = new_session_skills(identity, admission)
     return ChannelSkills(identity, split.extra, split.loadable, split.left_out)
+
+
+def contained_skills(
+    split: ChannelSkills, run: ContainedRun, grant: ContainedGrant
+) -> ChannelSkills:
+    """`split` for a contained run: nothing attached, and the loader serves what it was granted.
+    What it is told it goes without is, once, all that was selected and is not served: past the
+    attached limit as its session would be, or not readable (`ContainedRun.skills_left_out`)."""
+    held = tuple(
+        BetaManagedAgentsCustomSkill(type="custom", skill_id=skill_id, version=version)
+        for skill_id, version in grant.skills
+    )
+    served = {skill.skill_id for skill in held}
+    over = tuple(skill for skill in split.left_out if skill.skill_id not in served)
+    told = served | {skill.skill_id for skill in over}
+    missing = dict.fromkeys((*run.skills_left_out, *(skill_id for skill_id, _ in run.skills)))
+    unread = tuple(skill_id for skill_id in missing if skill_id not in told)
+    return replace(split, attached=(), loadable=held, left_out=over, unread=unread)
 
 
 async def channel_session_skills(
@@ -874,11 +905,11 @@ async def tell_skill_notices(
     request: ProviderPreparationRequest, split: ChannelSkills, native: JsonValue
 ) -> None:
     """Tell a new conversation, once, the skills it loads (`loadable_notice`) and those it
-    goes without past the attached limit (`left_out_notice`): only on mux's created mark,
-    as `tell_left_out`."""
+    goes without: past the attached limit (`left_out_notice`), and those a contained run
+    cannot read. Only on mux's created mark, as `tell_left_out`."""
     from daimon.core.turn.prepare import left_out_notice, loadable_notice
 
-    if not (split.loadable or split.left_out) or not _created(native):
+    if not (split.loadable or split.left_out or split.unread) or not _created(native):
         return
     deps, admission, tenant_id = request.deps, request.admission, request.tenant_id
     texts = [
@@ -886,6 +917,7 @@ async def tell_skill_notices(
         for text in (
             await loadable_notice(deps, admission, tenant_id, split.loadable),
             await left_out_notice(deps, admission, tenant_id, split.left_out),
+            missing_skills_notice(split.unread) if split.unread else None,
         )
         if text is not None
     ]

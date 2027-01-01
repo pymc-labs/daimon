@@ -497,8 +497,11 @@ async def loadable_notice(
     held = skill_versions(loadable)
     found = await fetch_loadable_skills_within(deps.anthropic, scope, held)
     if found is None:
-        return loadable_skills_notice(len(held))
-    return loadable_skills_notice([(skill.name, skill.description) for skill in found])
+        return loadable_skills_notice(len(held), listed=admission.contained is not None)
+    return loadable_skills_notice(
+        [(skill.name, skill.description) for skill in found],
+        listed=admission.contained is not None,
+    )
 
 
 def private_routine_receiver(admission: Admission, thread_id: str) -> bool:

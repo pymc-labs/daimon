@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
+from daimon.core.agent_record_ids import is_record
 from daimon.core.capability_tools import CAPABILITY_KEYS, ISOLATED_AGENT_TOOLS
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
@@ -321,6 +322,34 @@ def builtin_enabled(tools: list[Tool], tool: str) -> bool | None:
                 break
         found = on or bool(found)
     return found
+
+
+def builtin_asks(tools: Sequence[Mapping[str, Any]], tool: str) -> bool:
+    """Whether an agent's built-in `tool` waits for a person before each call, so that a run
+    nobody attends is refused it. Its own setting counts before its toolset's default."""
+    for entry in tools:
+        if not str(entry.get("type", "")).startswith("agent_toolset"):
+            continue
+        configs = cast(Sequence[Mapping[str, Any]], entry.get("configs") or ())
+        settings = [config for config in configs if config.get("name") == tool]
+        settings.append(cast(Mapping[str, Any], entry.get("default_config") or {}))
+        policies = [cast(Mapping[str, Any], c.get("permission_policy") or {}) for c in settings]
+        said = [str(policy["type"]) for policy in policies if "type" in policy]
+        if said[:1] == ["always_ask"]:
+            return True
+    return False
+
+
+def may_read_skills(agent: BetaManagedAgentsAgent) -> bool:
+    """Whether a run of `agent` that nobody attends may read its skills: not when its read tool
+    asks a person first. Asked where a contained run is given them and at each load of one.
+
+    An agent in Daimon's own records has a tool it was denied as off and asking
+    (`agent_record_facts`), which nobody chose, so one that is off does not count there. At
+    Claude it does: a session with skills turns read on again under the policy it had."""
+    tools = [tool.model_dump(mode="json") for tool in agent.tools]
+    off = builtin_enabled(cast(list[Tool], tools), "read") is False
+    return (off and is_record(agent.id)) or not builtin_asks(tools, "read")
 
 
 def with_read_kept(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:

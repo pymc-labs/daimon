@@ -33,14 +33,18 @@ from daimon.core._models import (
     TaskContinuation,
     TurnOrigin,
 )
+from daimon.core.agent_record_facts import agent_facts
 from daimon.core.config import McpIdentitySettings, McpSettings, SignedIdentityServer
 from daimon.core.connections.agent_safety import connection_rule
+from daimon.core.connections.agent_use import UNCHECKED
 from daimon.core.connector_relay import connectors_of, relay_url, relay_verdict
 from daimon.core.contained_run import (
     _KINDS,  # pyright: ignore[reportPrivateUsage]
+    AgentIdentity,
     ContainedGrant,
     ContainedRun,
     declares_servers,
+    definition_now,
 )
 from daimon.core.continuity.watch_turn import watch_posture
 from daimon.core.defaults.metadata import (
@@ -48,6 +52,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
 )
+from daimon.core.features.model_input import DEFAULT_TOOLSET
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     OPENAI_TEMPLATE_MCP_LABEL,
@@ -59,6 +64,7 @@ from daimon.core.mcp_identity import relay_url as signed_relay_url
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession, mcp_tool_session
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.private_job import PRIVATE_DAIMON_TOOLS
+from daimon.core.private_run import private_run_policy
 from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores import connection_approvals
@@ -79,10 +85,11 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.ma import no_agents
 from daimon.testing.shared_helpers import door_settings
 from mux.contracts.ids import ModelRef, Scope
-from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.contracts.resources import Agent, AgentSpec, MCPConnection, ToolSpec
 from mux.profiles import PERSISTENT_WORKSPACE
 from pydantic import HttpUrl, JsonValue, SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
@@ -1297,6 +1304,19 @@ async def test_a_connections_tool_that_a_rule_refuses_is_not_shown(
                     )
                 )
         assert await seen() == _CONNECTION_RULES[rule]
+        if not _CONNECTION_RULES[rule][1]:
+            use = {"connection": "tools", "tool": "read", "arguments": {}}
+            # An ask is a refusal too: nobody is there.
+            said = "A rule stops this tool here. Ask an admin."
+            assert await run.text(run.ordinary, "use_tool", use) == (False, said)
+            said = (
+                "This run can't use this read now: it was closed here, or Daimon couldn't check "
+                "it. Nothing was done."
+            )
+            # A contained run with nothing left to use has no `use_tool` either.
+            if rule == "deny_every_tool":
+                said = "use_tool isn't available here. Nothing was done."
+            assert await run.text(run.contained, "use_tool", use) == (False, said)
 
 
 _LISTERS_AND_USES = (
@@ -1313,9 +1333,10 @@ _ENCLOSING_RULES: dict[str, tuple[bool, bool, list[str], bool, bool, bool]] = {
     "deny daimon-mcp/load_skill": (True, True, ["read", "summary"], False, False, False),
     "ask daimon-mcp/load_skill": (True, True, ["read", "summary"], False, False, False),
     "deny daimon-mcp/*": (False, False, [], False, False, False),
-    # Taken off the agent's own list after the run was prepared: the grant is cut to it.
     "unlisted daimon-mcp/use_tool": (True, False, [], True, True, True),
-    "unlisted daimon-mcp/load_skill": (True, True, ["read", "summary"], True, False, False),
+    # It carries skills, so it has the loader whatever its agent lists. A rule closes that too.
+    "unlisted daimon-mcp/load_skill": (True, True, ["read", "summary"], True, True, True),
+    "unlisted_deny daimon-mcp/load_skill": (True, True, ["read", "summary"], False, False, False),
     "operator daimon-mcp/use_tool": (False, False, [], True, True, True),
     "operator daimon-mcp/load_skill": (True, True, ["read", "summary"], False, False, False),
 }
@@ -1362,7 +1383,7 @@ async def test_nothing_is_shown_whose_way_in_a_rule_closed(
         first = await seen()
         if level != "operator":
             assert first == (True, True, ["read", "summary"], True, True, True)
-        if level in {"allow", "ask", "deny"}:
+        if level in {"allow", "ask", "deny", "unlisted_deny"}:
             async with read_setup.sessions.begin() as session:
                 session.add(
                     _rule(
@@ -1370,10 +1391,10 @@ async def test_nothing_is_shown_whose_way_in_a_rule_closed(
                         run.agent_id,
                         key,
                         str(run.settings.mcp.public_url),
-                        rule=level,
+                        rule=level.removeprefix("unlisted_"),
                     )
                 )
-        if level == "unlisted":
+        if level.startswith("unlisted"):
             async with read_setup.sessions.begin() as session:
                 session.add(
                     AgentDaimonToolAllowlist(
@@ -1388,6 +1409,245 @@ async def test_nothing_is_shown_whose_way_in_a_rule_closed(
         # The tool that lists is closed by its own rule alone.
         answered, _ = await run.text(run.contained, "what_can_i_use", {})
         assert answered is (rule != "deny daimon-mcp/*")
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("default", [True, False], ids=["every-tool-on", "named-tools-on"])
+async def test_a_private_job_loses_a_tool_its_agent_turns_off_while_it_runs(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object, default: bool
+) -> None:
+    """What the server recorded of the agent's tools is as old as its last session, so the
+    credential made before the edit is checked against the agent itself."""
+    names = ("what_can_i_use", "use_tool")
+    async with private_run(read_setup, signed_call, wire, call_log, own_tools=names) as run:
+        whole = run.live.agent.model_dump(mode="json")
+
+        def turn(what_can_i_use: bool) -> None:
+            daimon = {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {"enabled": default, "permission_policy": _ALWAYS},
+                "configs": [
+                    {"name": name, "enabled": on, "permission_policy": _ALWAYS}
+                    for name, on in (("what_can_i_use", what_can_i_use), ("use_tool", True))
+                ],
+            }
+            run.live.agent = type(run.live.agent).model_validate({**whole, "tools": [daimon]})
+
+        turn(True)
+        assert (await run.text(run.contained, "what_can_i_use", {}))[0] is True
+        turn(False)
+        assert await run.text(run.contained, "what_can_i_use", {}) == (
+            False,
+            "what_can_i_use isn't available here. Nothing was done.",
+        )
+        assert await run.read(run.contained) == (True, 1)
+        # Nobody can tell whether its agent is gone.
+        there, run.live.agent = run.live.agent, None
+        assert await run.text(run.contained, "what_can_i_use", {}) == (
+            False,
+            "Couldn't find this run's agent, or couldn't read it just now. Nothing was done. Try "
+            "again, and if it stays like this, ask the routine's owner to start it again.",
+        )
+        run.live.agent = there
+        # Its agent is gone, and so is the run.
+        run.live.agent = run.live.agent.model_copy(update={"archived_at": datetime.now(UTC)})
+        assert await run.text(run.contained, "what_can_i_use", {}) == (
+            False,
+            "This routine run is no longer available. Ask its owner to start it again.",
+        )
+
+
+_ALWAYS = {"type": "always_allow"}
+
+
+_NO_RULES = (
+    'Refused: could not check this agent\'s tool rules for "Check the time". Nothing was done.'
+)
+_NO_SETTINGS = "Couldn't check whether this tool is turned on here. Nothing was done. Try again."
+_SETTINGS = "SELECT tenants.feature_revision"
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("unread", "tool", "ordinary", "contained"),
+    [
+        ("agent_tool_rules", "now", _NO_RULES, _NO_RULES),
+        (_SETTINGS, "read_daimon_docs", _NO_SETTINGS, _NO_SETTINGS),
+        # No feature controls it, so an ordinary call reads no setting for it.
+        (_SETTINGS, "now", None, _NO_SETTINGS),
+        ("FROM connections", "use_tool", UNCHECKED, _NO_SETTINGS),
+    ],
+    ids=["rules", "settings-of-the-tool", "settings-of-other-tools", "connections"],
+)
+async def test_a_tool_that_cannot_be_checked_is_not_said_to_be_off(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    unread: str,
+    tool: str,
+    ordinary: str | None,
+    contained: str | None,
+) -> None:
+    """None where the tool still answers."""
+    own = ("now", "read_daimon_docs", "use_tool")
+    use = {"connection": "tools", "tool": "read", "arguments": {}} if tool == "use_tool" else {}
+    async with private_run(read_setup, signed_call, wire, call_log, own_tools=own) as run:
+        run.settings.tool_safety = ToolSafetyPolicy(enabled=True, agent_rules=True)
+        run.app = create_mcp_app(
+            settings=run.settings, sessionmaker=read_setup.sessions, anthropic=run.live.client
+        )
+        assert (await run.text(run.contained, "now", {}))[0] is True
+        met: list[bool] = []
+
+        def unreadable(_c: object, _cursor: object, statement: str, *_rest: object) -> None:
+            if unread in statement:
+                met[-1] = True
+                raise SQLAlchemyError("it cannot be read")
+
+        event.listen(read_setup.engine.sync_engine, "before_cursor_execute", unreadable)
+        try:
+            said: list[str | None] = []
+            for credential in (run.ordinary, run.contained):
+                met.append(False)
+                done, words = await run.text(credential, tool, use)
+                said.append(None if done else words)
+        finally:
+            event.remove(read_setup.engine.sync_engine, "before_cursor_execute", unreadable)
+        assert said == [ordinary, contained]
+        assert met == [ordinary is not None, contained is not None], "each refusal met the block"
+
+
+def _custom(version: str) -> dict[str, str]:
+    return {"type": "custom", "skill_id": "", "version": version}
+
+
+_READ_ASKS = [_custom("1")]
+_READ_ASKS_FIRST = {
+    "type": "agent_toolset_20260401",
+    "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    "configs": [
+        {"name": "read", "enabled": True, "permission_policy": {"type": "always_ask"}},
+    ],
+}
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("after", "off", "loads"),
+    [
+        ([], None, True),
+        ([_custom("2")], None, True),
+        ([_custom("1")], "agent_skills", True),
+        (_READ_ASKS, None, False),
+        # The run's provider opens no skill with the read tool, unlike its agent's own.
+        ([_custom("1")], "tool.read", True),
+    ],
+    ids=["removed", "at-another-version", "turned-off", "read-now-asks", "read-off"],
+)
+async def test_a_granted_skill_loads_as_a_session_keeps_it(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    after: list[dict[str, str]],
+    off: str | None,
+    loads: bool,
+) -> None:
+    """Admission selected the run's skills once, as a session is made with its own: an edit of
+    the agent takes none away. Its read tool set to ask does, for nobody is there to say yes."""
+    async with private_run(read_setup, signed_call, wire, call_log) as run:
+        skill, provider = run.skills[0], run.live
+        whole = provider.agent.model_dump(mode="json")
+
+        def give(skills: list[dict[str, str]]) -> None:
+            now = {
+                "skills": [{**one, "skill_id": one["skill_id"] or skill} for one in skills],
+                "tools": [_READ_ASKS_FIRST] if skills is _READ_ASKS else whole["tools"],
+            }
+            provider.agent = type(provider.agent).model_validate({**whole, **now})
+
+        async def load(credential: str) -> tuple[bool, bool]:
+            done, said = await run.text(credential, "load_skill", {"name": skill})
+            return done, "Read the guide." in said
+
+        give([_custom("1")])
+        assert await load(run.contained) == (True, True)
+        give(after)
+        if off is not None:
+            async with read_setup.sessions.begin() as session:
+                await set_feature_value(
+                    session, tenant_id=read_setup.room.tenant_id, key=off, value="off",
+                    target=FeatureTarget("workspace"), set_by=None, surface="chat",
+                )  # fmt: skip
+        assert await load(run.contained) == (loads, loads)
+        assert await load(run.ordinary) == (True, True), "an ordinary conversation keeps it too"
+
+
+_DAIMON = ToolSpec(name="daimon-mcp", kind="mcp_toolset", permission="auto")
+_BASH = ToolSpec(name="bash", kind="builtin", permission="auto")
+_READ_ASK = ToolSpec(name="read", kind="builtin", permission="ask")
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("provider", "tools", "ordinary", "contained"),
+    [
+        ("selfhosted", (_DAIMON,), True, True),
+        ("gemini", (_DAIMON, _BASH), True, True),
+        ("openai", (_DAIMON, _BASH), True, True),
+        ("selfhosted", (_DAIMON, _READ_ASK), True, False),
+        ("gemini", (_DAIMON, _READ_ASK), True, False),
+        # Of Daimon's tools the run then has the loader alone, for the skill.
+        ("gemini", None, True, True),
+        ("selfhosted", None, True, True),
+    ],
+    ids=[
+        "selfhosted-no-read", "gemini-no-read", "openai-no-read", "selfhosted-read-asks",
+        "gemini-read-asks", "gemini-no-tool-list", "selfhosted-no-tool-list",
+    ],
+)  # fmt: skip
+async def test_an_agent_daimon_keeps_has_its_skill_unless_read_asks_a_person(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    provider: str,
+    tools: tuple[ToolSpec, ...] | None,
+    ordinary: bool,
+    contained: bool,
+) -> None:
+    """The same saved agent, at the grant and then at one load, beside an ordinary session.
+    A tool its list leaves out is off, and that is nobody's wish to be asked."""
+    async with private_run(read_setup, signed_call, wire, call_log, record="local") as run:
+        room, skill, place = (
+            read_setup.room,
+            run.skills[0],
+            run.access.claims[CONTAINED_GRANT_KEY].binding,
+        )
+        model = ModelRef(provider=provider, id="example")
+        spec = run.source.model_copy(update={"tools": tools, "model": model})
+        async with read_setup.sessions.begin() as session:
+            await save_local_agent(session, room.tenant_id, run.agent_id, spec)
+        kept = await definition_now(
+            read_setup.sessions, AgentIdentity(room.tenant_id, run.agent_id)
+        )
+        assert isinstance(kept, Agent)
+        agent = agent_facts(kept, tenant_id=str(room.tenant_id))
+        policy, _ = await private_run_policy(
+            read_setup.sessions, run.settings, run.skill_client, tenant_id=room.tenant_id,
+            account_id=room.caller.person, agent=agent, skills=agent.skills,
+            toolset=DEFAULT_TOOLSET,
+            routine_id=run.routine_id, execution_id=place.id, platform="discord",
+            scope_id=place.channel_id,
+        )  # fmt: skip
+        assert policy.skills == (((skill, "1"),) if contained else ())
+        loaded = [
+            "Read the guide." in (await run.text(token, "load_skill", {"name": skill}))[1]
+            for token in (run.ordinary, run.contained)
+        ]
+        assert loaded == [ordinary, contained]
 
 
 class _Unread(dict[str, object]):

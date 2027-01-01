@@ -18,7 +18,7 @@ from cachetools import LRUCache, TTLCache
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.anthropic_guard import AnthropicDisabled
-from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS, SKILL_LOADER_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.model_input import is_isolated
@@ -63,6 +63,9 @@ def isolated_tools(identity: AuthIdentity) -> frozenset[str]:
     turn keeps what any held turn may use, so it never asks where outsiders read."""
     memory = HOST_MEMORY_TOOLS if identity.daimon_builtins else ()
     own = ISOLATED_AGENT_TOOLS | {*memory}
+    if identity.contained_grant is not None and identity.contained_grant.skills:
+        # Its own skills, which another provider attaches to the session.
+        own |= SKILL_LOADER_TOOLS
     return own if identity.hold is None else held_catalogue(own)
 
 

@@ -54,6 +54,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.isolated_chat import isolated_chat, isolated_target
 from daimon.core.turn.provider_env import carries_keys
 from daimon.core.turn.stage_timing import stage_timer
+from daimon.core.turn.unattended import dm_private_run
 from daimon.core.turn.unattended_capabilities import session_reads_windows
 from mux.contracts.config import CapabilityRequirement, ConfigRevision, ThreadMode
 from mux.contracts.extensions import ExtensionConfig
@@ -672,10 +673,10 @@ async def _selfhosted_template_models(
     return pickable_models(offer, LOOP.provider)
 
 
-def _with_isolated_toolset(spec: AgentSpec) -> AgentSpec:
+def _with_fixed_toolset(spec: AgentSpec) -> AgentSpec:
     """`spec` with Daimon's server as an isolated agent has it: a fixed few of its tools
     (`SessionToolset.isolated_tools`), whatever the agent's own setup says of that server,
-    but for a tool it turned off by name."""
+    but for a tool it turned off by name. A contained run's few are its policy's."""
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 
     allowed = {"enabled": True, "permission_policy": {"type": "always_allow"}}
@@ -851,8 +852,11 @@ async def _capture_source_capabilities(
                 daimon_mounted=loop_record,
             )
         isolated = not request.admission.toolset.daimon_tools
-        if isolated:
-            spec = _with_isolated_toolset(spec)
+        contained = request.admission.contained
+        private_fire = dm_private_run.get()
+        if isolated or contained is not None:
+            # A contained run's names were decided when it was prepared, whatever the setup says.
+            spec = _with_fixed_toolset(spec)
         pin = source_preservation_pin(source)
         represented: list[SourceRepresentation] = []
         candidates: list[tuple[dict[str, JsonValue], SourceCapabilities | _TemplateInputs]] = []
@@ -1025,11 +1029,14 @@ async def _capture_source_capabilities(
                     # Daimon's gating (tool safety, asking before publishing) adds an
                     # ask or off config per gated tool, listed or not. One the
                     # catalogue lacks restricts nothing; an unlisted grant still fails.
+                    # Not for a private job, asked here before it is contained: its policy
+                    # names its tools, and a chat's catalogue lacks a run's own.
                     configs = [
                         config
                         for config in mcps[0].configs or ()
                         if config.name in catalogue
-                        or not (
+                        or not private_fire
+                        and not (
                             config.enabled is False
                             or (
                                 config.permission_policy is not None
@@ -1098,9 +1105,12 @@ async def _capture_source_capabilities(
                 )
                 for name, permission in permissions.items()
             }
-            # With nothing left to run, an isolated agent's reply mounts no Daimon server.
+            if contained is not None:
+                # Decided already, those its agent asks a person about first included.
+                permissions = dict.fromkeys(sorted(contained.daimon_tools), "auto")
+            # With nothing left to run, such a reply mounts no Daimon server.
             serves = any(permission == "auto" for permission in permissions.values())
-            if not serves and not isolated:
+            if not serves and not isolated and contained is None and not private_fire:
                 raise ValueError("source has no automatically executable MCP tools")
             # URL fetching has no native hosted-Agents tool. Keep the exact
             # source capability visible as a declared loss instead of silently
@@ -1155,8 +1165,11 @@ async def _capture_source_capabilities(
                     # Tools it can't map (custom tools, a partial toolset) go whole.
                     mapped_tools, unavailable_builtin_tools = (), ()
                     template_losses = ("tools",)
-                carried = carried_skills(spec)
-                built_ins = tuple(s.id for s in spec.skills or () if is_builtin_skill(s))
+                # A contained run installs none: its loader's grant is all it has and is told of
+                # (`contained_skills`).
+                own_skills = spec if contained is None else spec.model_copy(update={"skills": ()})
+                carried = carried_skills(own_skills)
+                built_ins = tuple(s.id for s in own_skills.skills or () if is_builtin_skill(s))
                 if (carried or built_ins) and not attaches_session_skills(profile):
                     template_losses, carried = ("skills", *template_losses), ()
                 elif built_ins:
@@ -1238,21 +1251,16 @@ async def _capture_source_capabilities(
                 "routine", platform=request.platform, hold=request.admission.hold
             ) and list_reads_rooms(inputs.mcp_tools):
                 step_tools |= ROOM_WINDOW_TOOLS - hidden
-            # A contained run's credential lists its own tools by name, as a step's does, not
-            # the search pair a chat's catalogue holds.
-            if request.admission.contained is not None:
-                named = request.admission.contained.daimon_tools - hidden
-                # `hidden` takes an isolated agent's names from that catalogue alone.
-                step_tools |= named & toolset.isolated_tools if isolated else named
+            added = step_tools - set(inputs.mcp_tools)
+            if contained is not None:
+                # Its credential lists its own tools by name (`private_run_policy`), not the
+                # search pair a chat's catalogue holds.
+                added = contained.daimon_tools
+            running = [name for name in inputs.mcp_tools if permissions.get(name) == "auto"]
             connection = servers[0].model_copy(
                 update={
                     "credential_ref": reference,
-                    "tool_policy": {
-                        "allowed_tools": [
-                            *(name for name in inputs.mcp_tools if permissions.get(name) == "auto"),
-                            *sorted(step_tools - set(inputs.mcp_tools)),
-                        ]
-                    },
+                    "tool_policy": {"allowed_tools": [*running, *sorted(added - set(running))]},
                 }
             )
             relay_on = (

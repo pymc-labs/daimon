@@ -30,6 +30,7 @@ __all__ = [
     "hidden_for_set",
     "hidden_own_tools",
     "list_reads_rooms",
+    "offers_room_reads",
     "reads_room_windows",
     "replacement_of",
 ]
@@ -123,7 +124,12 @@ def list_reads_rooms(names: Collection[str]) -> bool:
     """Whether an agent with only `names` of Daimon's tools can read a room, so that its
     routine's run is offered `ROOM_WINDOW_TOOLS` beside them. An agent whose list leaves
     out every reader is given none."""
-    return not _ROOM_READERS.isdisjoint(names)
+    return offers_room_reads(frozenset(names).__contains__)
+
+
+def offers_room_reads(offers: Callable[[str], bool]) -> bool:
+    """`list_reads_rooms` for a toolset known only by what it offers."""
+    return any(offers(name) for name in _ROOM_READERS)
 
 
 def hidden_own_tools(
