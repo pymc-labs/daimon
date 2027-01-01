@@ -219,6 +219,7 @@ async def test_every_daimon_tool_has_one_title(
     assert registered | synthetic == DAIMON_TOOL_TITLES.keys(), "one title per tool, none stale"
     # The label a closed step's other calls are recorded under is no tool's name, old or new.
     names = registered | synthetic | RENAMED_DAIMON_TOOLS.keys() | REPLACED_OWN_TOOLS
+    assert UNLISTED_TOOL == "unlisted_tool", "PRIVACY.md and docs/operations.md name this label"
     assert UNLISTED_TOOL not in names | CLOSED_TOOL_NAMES and names >= CLOSED_TOOL_NAMES
 
 

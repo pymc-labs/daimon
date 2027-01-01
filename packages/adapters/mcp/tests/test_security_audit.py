@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 import sentry_sdk
-from daimon.adapters.mcp.middleware.content_free_request import UNLISTED_TOOL
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
     drain_identity_writers,
@@ -25,6 +24,7 @@ from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import db as db_fixtures
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_tenant
@@ -622,6 +622,8 @@ async def test_a_closed_step_keeps_only_declared_tool_names(
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
             mcp=McpSettings(jwt_secret=SecretStr(secret), public_url=HttpUrl("https://x/mcp")),
             log=LogSettings(level="DEBUG"),
+            # The operator refuses one real tool for every caller.
+            tool_safety=ToolSafetyPolicy(denied=("daimon-mcp/post_update",)),
         ),
         sessionmaker=committing_sessionmaker,
         anthropic=no_agents(),
@@ -648,7 +650,9 @@ async def test_a_closed_step_keeps_only_declared_tool_names(
         for name in (f"made_up_{marker}", f"not a plain name {marker}", "tools/list", "use_tool"):
             await call(name, {"connection": marker, "tool": marker})
             await call("call_tool", {"name": name, "arguments": {"tool": marker}})
-        await call("call_tool", {"name": UNLISTED_TOOL, "arguments": {"text": marker}})
+        await call("call_tool", {"name": "unlisted_tool", "arguments": {"text": marker}})
+        await call("post_update", {"text": marker})
+        await call("call_tool", {"name": "post_update", "arguments": {"text": marker}})
         await call("search_tools", {"query": marker})
         for method, params in (
             ("resources/read", {"uri": f"memory://{marker}"}),
@@ -660,22 +664,30 @@ async def test_a_closed_step_keeps_only_declared_tool_names(
     async with committing_sessionmaker() as session:
         rows = await list_events(session, tenant_id=tenant)
     kept = Counter(row.tool_name for row in rows)
+    stored = Counter((row.tool_name, row.outcome, row.reason) for row in rows)
     printed = capsys.readouterr()
     if not closed:
         assert kept[f"made_up_{marker}"] == 2, "other credentials keep the name they called"
-        assert kept["call_tool"] == 6 and UNLISTED_TOOL in kept, "and the one they asked for"
+        assert kept["call_tool"] == 7 and "unlisted_tool" in kept, "and the one they asked for"
+        assert stored[("post_update", "denied", "operator_tool_deny")] == 2, "direct and proxied"
         assert marker in printed.out + printed.err and marker in report.rendered()
         return
     assert all("The mail tool arguments are invalid." in reply for reply in reached), reached
-    assert kept == {
-        "tools/list": 1,
-        "lead_intake_read_source": 1,
-        "lead_intake_decide": 2,  # called directly, and run through the proxy
-        UNLISTED_TOOL: 11,  # the proxy's own call among them
+    assert stored == {
+        ("tools/list", "allowed", "completed"): 1,
+        ("lead_intake_read_source", "error", "tool_error"): 1,
+        # Called directly and run through the proxy; both reached the tool, which refused
+        # the wrong arguments.
+        ("lead_intake_decide", "error", "tool_error"): 2,
+        # Every other call is refused on purpose and says so, whether the name was made up,
+        # proxied, a real tool's, or one the operator denies for everyone.
+        ("unlisted_tool", "denied", "closed_step_tool"): 12,
+        # The proxy's own call that carried the decide tool.
+        ("unlisted_tool", "error", "tool_error"): 1,
     }
     # Behind the identity check a call is a declared tool's, or has no name or argument left.
     proxied = {"name": "lead_intake_decide", "arguments": wrong}
-    assert [each for each in behind.calls if each != (UNLISTED_TOOL, {})] == [
+    assert [each for each in behind.calls if each != ("unlisted_tool", {})] == [
         ("lead_intake_read_source", wrong),
         ("lead_intake_decide", wrong),
         ("call_tool", proxied),

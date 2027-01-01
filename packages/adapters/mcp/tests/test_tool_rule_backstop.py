@@ -13,7 +13,6 @@ from typing import Literal
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.auth.verifier import SCOPES_CLAIM, TOKEN_KIND_CLAIM
-from daimon.adapters.mcp.middleware.content_free_request import UNLISTED_TOOL
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
 )
@@ -545,7 +544,7 @@ async def test_a_rule_refusal_logs_no_name_a_closed_step_made_up(
                 await through(world, made_up)
     event = "tool_safety.server_rule_" + ("read_failed" if unreadable else "denied")
     tools = [line["tool"] for line in logs if line["event"] == event]
-    unlisted = f"daimon-mcp/{UNLISTED_TOOL}"
+    unlisted = "daimon-mcp/unlisted_tool"
     assert tools == (
         [unlisted] * 2 if closed else [f"daimon-mcp/{made_up}", "daimon-mcp/call_tool"]
     )

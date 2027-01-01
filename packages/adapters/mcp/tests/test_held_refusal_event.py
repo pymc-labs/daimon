@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.middleware.content_free_request import UNLISTED_TOOL
 from daimon.adapters.mcp.middleware.held_tools import report_held_refusal
 from daimon.core.mcp_auth import CONTENT_FREE_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim
@@ -68,6 +67,6 @@ async def test_a_closed_step_leaves_no_made_up_name_in_the_runs_ledger(
                     await client.call_tool(made_up, {})
     finally:
         auth_context_var.reset(signed_in)
-    name = UNLISTED_TOOL if closed else made_up
+    name = "unlisted_tool" if closed else made_up
     assert [e["tool"] for e in logs if e["event"] == "mcp.held_tool_refused"] == [name]
     assert [warning["tool"] for warning in await world.warnings()] == [name]
