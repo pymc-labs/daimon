@@ -81,6 +81,7 @@ _READERS = {
     ("core/connections/named_context.py", "__call__"): "`turn.run._connections` skips it",
     ("core/connections/turn_line.py", "app_reads_company_data"): "a person's coding tool",
     ("core/workflows/connected.py", "behind"): "a workflow step",
+    ("core/workflows/connected.py", "step_server"): "a workflow step",
 }
 
 

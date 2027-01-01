@@ -11,7 +11,7 @@ read there is no card.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime
 from typing import Final
 
@@ -31,7 +31,7 @@ from daimon.core.connections.agent_use import (
     for_yes,
     turn_on_record,
 )
-from daimon.core.connections.calls import Verdict, not_here
+from daimon.core.connections.calls import Stop, Verdict, not_here
 from daimon.core.connections.chat_cards import shared_facts
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.declared import own_card_server
@@ -143,13 +143,33 @@ async def safety_of(
     a tool the operator says writes is tightened. The verdict's effect stays true.
     A rule or list for a name the connection had on some agent still holds
     (`connections.move`): each name is judged and the strictest answer counts."""
+    found, unread = await _each(sessions, policy, turn, reach, call, reads)
+    verdict = min(found, key=lambda each: _STRICTEST.index(each.outcome))
+    if unread:
+        return read_error_verdict(verdict, attended=turn.place.attended)
+    # Whichever name's answer wins, a rule that was not read for another is not hidden by it.
+    return verdict.model_copy(update={"unread": any(each.unread for each in found)})
+
+
+async def _each(
+    sessions: Sessions,
+    policy: ToolSafetyPolicy,
+    turn: AgentTurn,
+    reach: Reach,
+    call: ToolCall,
+    reads: bool,
+    *,
+    declared: str | None = None,
+) -> tuple[list[ToolVerdict], bool]:
+    """The verdict on the call by each name the connection has or had, and by its `declared` one,
+    and whether those names could not be read."""
     unread = False
     try:
         names = await names_of(sessions, reach)
     except Exception:  # named boundary: as a rule that cannot be read, it refuses or asks
         log.warning("connection.names_read_failed", exc_info=True)
         names, unread = [reach.handle], True
-    found = [
+    return [
         await _judged(
             sessions,
             policy,
@@ -158,13 +178,39 @@ async def safety_of(
             reach.connection.url,
             reads,
         )
-        for name in names
-    ]
-    verdict = min(found, key=lambda each: _STRICTEST.index(each.outcome))
-    if unread:
-        return read_error_verdict(verdict, attended=turn.place.attended)
-    # Whichever name's answer wins, a rule that was not read for another is not hidden by it.
-    return verdict.model_copy(update={"unread": any(each.unread for each in found)})
+        for name in dict.fromkeys((*names, declared or names[0]))
+    ], unread
+
+
+def step_verdict(
+    sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn, approved: Collection[str]
+) -> Verdict:
+    """Tool safety for a contained step's own tools. Nobody is there to ask, and publishing answered
+    once for the changes it `approved`: a rule that asks stops a read and not those. What refuses
+    wins over that yes, and the operator's lists count with tool safety off too, and under the
+    name the server is declared by, as publishing reads them. A rule that cannot be read is no
+    answer: a later try may have one."""
+
+    async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
+        call = ToolCall(
+            tool_use_id="connection",
+            server_name=reach.handle,
+            tool_name=tool.name,
+            input=dict(arguments),
+        )
+        yes = not tool.reads and f"{reach.handle}/{tool.name}" in approved
+        mine = {"enabled": True, "unattended_writes": ("*",) if yes else ()}
+        found, unread = await _each(
+            sessions, policy.model_copy(update=mine), turn, reach, call, tool.reads,
+            declared=reach.connection.signed_server,
+        )  # fmt: skip
+        if unread or any(each.unread for each in found):
+            raise Stop("rule_denied", UNCHECKED, again=True)
+        if yes and all(e.outcome == "allow" or e.reason == "agent_rule_ask" for e in found):
+            return "alone"
+        return "allow" if all(each.outcome == "allow" for each in found) else "deny"
+
+    return verdict
 
 
 async def names_of(sessions: Sessions, reach: Reach) -> list[str]:
@@ -375,4 +421,5 @@ __all__ = [
     "names_of",
     "runs_alone",
     "safety_of",
+    "step_verdict",
 ]

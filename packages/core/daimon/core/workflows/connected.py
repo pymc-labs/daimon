@@ -8,21 +8,33 @@ record hold in a run as they do in chat.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
-from daimon.core.connections.agent_safety import inner_verdict, runs_alone, safety_of
+from daimon.core.connections.agent_safety import (
+    inner_verdict,
+    runs_alone,
+    safety_of,
+    step_verdict,
+)
 from daimon.core.connections.agent_use import LIVE_STEP, AgentTurn, RunStep, agent_use, owner_turn
-from daimon.core.connections.calls import ByAgent, CallDeps, find_here, no_answer, own_tools
+from daimon.core.connections.calls import (
+    ByAgent,
+    CallDeps,
+    find_here,
+    no_answer,
+    own_tools,
+    step_let_through,
+)
 from daimon.core.connections.decide import Rule, decide_call
 from daimon.core.connections.declared import within
-from daimon.core.connections.model import Offered, Refused, lists_per_person
-from daimon.core.connections.review import level_of
+from daimon.core.connections.model import Offered, Reach, Refused, lists_per_person
+from daimon.core.connections.review import level_of, tool_kind
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
 from daimon.core.stores import identity, tenants, workflows
@@ -33,10 +45,9 @@ from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, ToolVerdict
 from daimon.core.workflows.place import workflow_subject
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import Sessions, StepWork
-from daimon.core.workflows.signed_step import signed_tools
+from daimon.core.workflows.signed_step import kept_tools, signed_tools
 from daimon.core.workflows.spec import ActionNode, AgentNode
 from daimon.core.workflows.taint import reads_company_data
-from daimon.core.workflows.unattended import company_tools
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Daimon's tools that show an agent its connections, or read what is not a tool.
@@ -50,6 +61,7 @@ CONNECTION_CALLS: Final = frozenset({"use_tool", "make_change"})
 LISTED_STEP_TOOLS: Final = frozenset({"what_can_i_use", "find_tools", "use_tool"})
 
 _ADDRESS: Final = "connection:"
+NO_END: Final = "None of the tools it may use ends the step."
 
 
 def address_of(conn: ConnectionRow) -> str:
@@ -128,9 +140,46 @@ async def turn_of_run(
         step = "action"
     task: tuple[TaskKind, str] = ("workflow", str(run.workflow_id))
     turn = await owner_turn(session, place, agent_id, task=task, step=step)
-    if step != "closed" or not isinstance(work.node, AgentNode):
-        return turn
-    return replace(turn, step_tools=frozenset(company_tools(work.spec, work.node, work.catalog)))
+    return replace(turn, step_tools=kept_tools(work.node)) if step == "closed" else turn
+
+
+async def step_server(deps: CallDeps, caller: ByAgent) -> Reach | Refused:
+    """The one connection whose tools a contained step lists, by the name its agent calls it now.
+    `Refused.again` where its place or its person's Spaces could not be read."""
+    turn, up = caller.turn, deps.upstream
+    use = await agent_use(up.sessions, deps.settings, turn, now=up.clock())
+    if isinstance(use, Refused):
+        return use
+    found = use.find(next(iter(turn.step_tools), "").partition("/")[0])
+    if isinstance(found, Reach):
+        return found
+    return replace(found, again=use.room.kind == "unreadable" or use.spaces_unread)
+
+
+async def tools_now(
+    deps: CallDeps,
+    work: StepWork,
+    agent_id: str,
+    policy: ToolSafetyPolicy,
+    approved: Collection[str],
+) -> dict[str, Literal["read", "write"]] | Refused:
+    """What a contained step that starts may use of its company server, each tool with its kind: all
+    that it lists (`kept_tools`), by the gate that each call then asks, else why not."""
+    sessions = deps.upstream.sessions
+    async with sessions() as session:
+        turn = await turn_of_run(session, work, agent_id)
+    caller = ByAgent(turn, step_verdict(sessions, policy, turn, approved))
+    reach = await step_server(deps, caller)
+    if isinstance(reach, Refused):
+        return reach
+    listed, refused = await step_let_through(deps, caller, reach)
+    if refused is not None:
+        return refused
+    held: dict[str, Literal["read", "write"]] = {
+        f"{reach.handle}/{tool['name']}": "read" if tool_kind(tool) == "read" else "write"
+        for tool in listed
+    }
+    return held if "write" in held.values() else Refused(NO_END)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,5 +269,7 @@ __all__ = [
     "connection_address",
     "connection_at",
     "data_server_name",
+    "step_server",
+    "tools_now",
     "turn_of_run",
 ]

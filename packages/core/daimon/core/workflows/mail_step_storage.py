@@ -31,11 +31,20 @@ HELD_MESSAGE: Final = (
     "This step is closed, but its channel is limited to itself, so it can't run. "
     "Move it to another channel."
 )
+TOOLS_GONE_REASON: Final = "step_tools_refused"
+TOOLS_GONE: Final = (
+    "This step may no longer use its server here, or one of the tools it lists, so it did not "
+    "start. Check the connection and its agent's tool rules, then publish the workflow again."
+)
+TOOLS_UNREAD_REASON: Final = "step_tools_unread"
+TOOLS_UNREAD: Final = "Daimon could not check this step's server, so it did not start. Try again."
 #: The failures whose own fixed sentence tells the owner what to do. Each is stored as the
 #: sentence declared here, never as the text the failure arrived with.
 OWNER_SENTENCES: Final = {
     PATH_UNSUPPORTED_REASON: PATH_UNSUPPORTED_MESSAGE,
     HELD_REASON: HELD_MESSAGE,
+    TOOLS_GONE_REASON: TOOLS_GONE,
+    TOOLS_UNREAD_REASON: TOOLS_UNREAD,
 }
 
 

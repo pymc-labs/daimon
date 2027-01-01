@@ -15,6 +15,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_servers import AgentServer, definition_servers
 from daimon.core.config import Settings
 from daimon.core.connections.agent_safety import connection_rule
+from daimon.core.connections.declared import step_use
 from daimon.core.defaults.loader import load_environment_specs
 from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
@@ -186,7 +187,9 @@ async def tool_catalog(
         },
         company={
             agent_key(a): {
-                name: server.steps
+                name: {
+                    tool: step_use(policy, [name], tool, use) for tool, use in server.steps.items()
+                }
                 for name, server in company_servers(policy, _open(held_by.get(a.id, ()))).items()
             }
             for a in listed

@@ -26,7 +26,7 @@ from daimon.core.tool_safety import (
     operator_denied_key,
 )
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.signed_step import signed_tools
+from daimon.core.workflows.signed_step import kept_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -159,20 +159,18 @@ def preapproved(node: AgentNode, tool: str) -> bool:
 def company_tools(
     spec: Spec, node: object, catalog: Catalog | None
 ) -> dict[str, Literal["read", "write"]]:
-    """The company data tools a contained step may use now, each with its kind: those it lists that
-    its agent's company server declares for such steps in this workspace, less what the operator,
-    an admin (`declared_policy`), the agent's own rules (`step_tools`) or the step's own `writes`
-    keep from it. A write needs the yes of publishing. Validation, its turn, its session and each
-    call all ask this, and nothing else decides it. Empty without a catalog, and for every other
+    """The company data tools a contained step could use as it is published, each with its kind:
+    those it lists that its agent's company server declares for such steps in this workspace, less
+    what the operator, an admin (`declared_policy`), the agent's own rules (`step_tools`) or the
+    step's own `writes` keep from it. A write needs the yes of publishing. Once it runs, the
+    connections gate says it (`connected.tools_now`). Empty without a catalog, and for every other
     node."""
-    if not isinstance(node, AgentNode) or not (listed := signed_tools(node)):
+    if not isinstance(node, AgentNode):
         return {}
     known, held = step_tools(catalog, agent_of(spec, node)), dict[str, Literal["read", "write"]]()
-    rules = node.writes if isinstance(node.writes, dict) else {}
-    refused = {tool for tool, rule in rules.items() if rule == "refuse"}
-    for tool in listed:
+    for tool in kept_tools(node):
         use = known.get(tool, "unusable")
-        if use == "read" and tool not in refused or use == "write" and preapproved(node, tool):
+        if use == "read" or use == "write" and preapproved(node, tool):
             held[tool] = use
     return held
 

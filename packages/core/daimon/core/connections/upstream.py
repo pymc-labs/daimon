@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Final, Protocol, assert_never
@@ -408,6 +408,16 @@ def _operator_server(
     if not agrees(server, conn):
         return Refused(f"{conn.name} is being set up. Try again in a moment.", again=True)
     return server
+
+
+def unsettled(deps: UpstreamDeps, person: Person | None, conn: ConnectionRow) -> Refused | None:
+    """Why a call of a signed connection would not be sent while a deploy is on, for a process that
+    sends none itself. A row this process's settings do not name is withdrawn once all agree, so
+    until then it may still be served."""
+    if person is None or conn.signed_server is None:
+        return None
+    server = _operator_server(deps.identity, conn, person)
+    return replace(server, again=True) if isinstance(server, Refused) else None
 
 
 async def _person_token(

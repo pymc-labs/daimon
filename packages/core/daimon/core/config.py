@@ -3052,6 +3052,7 @@ def card_refusal(error: ValidationError) -> str | None:
 #: No `*` or `/`, as a workflow reads `server/*` as every tool, and no space, as Daimon keeps a
 #: server's own instructions as the tool "Server instructions".
 _STEP_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_STEP_TOOL_NAMES: Final = "step_tools: a name has 1 to 64 letters, digits, `_`, `.` or `-`"
 
 
 class StepTool(BaseModel):
@@ -3138,9 +3139,7 @@ class DoorSettings(BaseModel):
         except ValueError:
             raise ValueError("invalid door step_tools") from None
         if not all(_STEP_TOOL_NAME.fullmatch(name) for name in names):
-            raise ValueError(
-                "invalid door step_tools: a name has 1 to 64 letters, digits, `_`, `.` or `-`"
-            )
+            raise ValueError(f"invalid door {_STEP_TOOL_NAMES}")
         # A person's own data is never a step's.
         taken = {UNLISTED_TOOL, PROXY_TOOL_NAME, *PERSONAL_GOOGLE_TOOLS}
         if names & (taken | dict(info.data.get("tools", ())).keys()):
@@ -3296,6 +3295,8 @@ def _identity_server_item(raw: object) -> object:
             category = "private_answers"
         elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
             category = "from_apps"
+        elif message.endswith(_STEP_TOOL_NAMES):
+            category = _STEP_TOOL_NAMES
         elif location[:2] in (("door", "titles"), ("door", "step_tools")):
             category = str(location[1])
         elif location[:1] == ("door",):

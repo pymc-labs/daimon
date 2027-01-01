@@ -117,8 +117,7 @@ class Catalog(BaseModel):
     #: Each agent's own model, by key; an agent absent here has the deployment's default.
     models: dict[str, str] = Field(default_factory=dict[str, str])
     #: Each agent's company data servers that it may use now, by its name for them, and what a
-    #: contained step may do with the tools each keeps for one. An agent absent here comes from a
-    #: saved version, which keeps no connection.
+    #: contained step may do with the tools each keeps for one. A saved version has none.
     company: dict[str, dict[str, StepTools]] = Field(
         default_factory=dict[str, dict[str, StepTools]]
     )
@@ -264,16 +263,12 @@ def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write",
 def step_tools(catalog: Catalog | None, agent: str | None) -> StepTools:
     """The same of the tools kept for contained steps by the company data servers of this agent,
     the default one for None, less what the agent's own rules keep from a step that nobody
-    watches. Of an agent from a saved version, those of the workspace's own signed connections by
-    the names they have there: the call itself finds the connection."""
+    watches. A saved version keeps no connection, so its catalog says nothing of them: a step that
+    starts asks the gate (`connected.tools_now`)."""
     if catalog is None:
         return {}
     key = agent or catalog.default_agent or ""
-    servers = catalog.company.get(key)
-    if servers is None:
-        policy = catalog.policy
-        known = policy.company.values() if isinstance(policy, DeclaredPolicy) else ()
-        servers = {n: each.steps for each in known for n in each.called.get(key, each.names)}
+    servers = catalog.company.get(key, {})
     found: StepTools = {
         f"{name}/{tool}": use for name, steps in servers.items() for tool, use in steps.items()
     }

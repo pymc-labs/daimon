@@ -15,10 +15,18 @@ TEST_REFUSED: Final = "A test run can't use this step: its server records what t
 
 def signed_tools(node: object) -> frozenset[str]:
     """The company data tools a contained step lists, so whether it is such a step; empty for every
-    other node. What it may use of them is `unattended.company_tools`."""
+    other node. What it may use of them is for publishing (`unattended.company_tools`) and, as it
+    runs, for the connections gate (`connected.tools_now`) to say."""
     if not isinstance(node, AgentNode) or not isinstance(node.tools, list):
         return frozenset()
     return frozenset(tool for tool in held_tools(node, node.tools) if not own_tool(tool))
+
+
+def kept_tools(node: object) -> frozenset[str]:
+    """Those of them that its own `writes` do not refuse: all that it asks the gate for."""
+    writes = node.writes if isinstance(node, AgentNode) else None
+    rules = writes if isinstance(writes, dict) else {}
+    return frozenset(tool for tool in signed_tools(node) if rules.get(tool) != "refuse")
 
 
 def signed_names(node: object) -> frozenset[str]:

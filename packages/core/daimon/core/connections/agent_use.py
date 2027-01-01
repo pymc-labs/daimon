@@ -715,7 +715,7 @@ async def agent_use(
         return await _read(sessions, settings, turn, now)
     except Exception:  # named boundary: what can't be read is never used
         log.warning("connection.agent_use_read_failed", exc_info=True)
-        return Refused(UNCHECKED)
+        return Refused(UNCHECKED, again=True)
 
 
 async def _read(
