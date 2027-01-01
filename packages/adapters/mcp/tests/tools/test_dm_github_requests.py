@@ -2162,6 +2162,26 @@ async def test_a_request_that_the_release_before_queued_is_finished(
     assert await run_queue(dm) == ([WORK] if entry == "pending" else [])
 
 
+@pytest.mark.parametrize("only_this_agent", [True, False], ids=["agent's repo", "server's repo"])
+async def test_an_approval_of_the_release_before_is_finished_without_its_queue_entry(
+    person_dm: Dm, only_this_agent: bool
+) -> None:
+    """A short retention can delete the work that ran before the person signs in."""
+    dm = person_dm
+    first = await dm.ask()
+    assert first.request_id is not None
+    await approved_by_the_release_before(dm, first.request_id, "delivered")
+    async with dm.runtime.session_factory.begin() as session:
+        if not only_this_agent:
+            await session.execute(text("UPDATE tenant_github_repos SET scope_agent_id = NULL"))
+        await session.execute(text("DELETE FROM task_continuations"))
+
+    assert await sign_in(dm) == "Linked as @maya."
+
+    assert await request_status(dm, first.request_id) == "ready"
+    assert await entries(dm) == []
+
+
 @pytest.mark.parametrize(
     ("mode", "entry"),
     [

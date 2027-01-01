@@ -131,17 +131,18 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
             continue
         if await finished_by_release_before(session, request, now=now):
             continue  # Seen here only when its approver's account is gone.
-        if not await _credit_new_grant(session, request):
+        by = await _new_grant_by(session, request)
+        if by is None:
             continue
         await continue_or_abort(
-            session, tenant_id=request.tenant_id, request_id=request.id, now=now
+            session, tenant_id=request.tenant_id, request_id=request.id, now=now, approved_by=by
         )
         count += 1
     return count
 
 
-async def _credit_new_grant(session: AsyncSession, request: GitHubAccessRequest) -> bool:
-    """Record who gave the agent the request's repos since it was made, if someone did."""
+async def _new_grant_by(session: AsyncSession, request: GitHubAccessRequest) -> uuid.UUID | None:
+    """Who gave the agent the request's repos since it was made, if someone did."""
     mode = await github_person_mode(session, request.tenant_id, request.agent_id)
     granted = await github_access.granted_repositories(
         session,
@@ -152,11 +153,9 @@ async def _credit_new_grant(session: AsyncSession, request: GitHubAccessRequest)
         granted_since=request.created_at,
     )
     added = [granted.get(name.casefold()) for name in request.repo_names]
-    by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
-    if None in added or by is None:
-        return False
-    request.approved_by_account_id = by
-    return True
+    if None in added:
+        return None
+    return next((grant.granted_by_account_id for grant in added if grant is not None), None)
 
 
 @dataclass(frozen=True)
@@ -242,9 +241,12 @@ async def settle_wait_before_answer(
     if own and same_repo and answer == "ready":
         if requested_work:
             row.requested_work = requested_work[:500]
+        by = None
         if row.approved_by_account_id is None and not is_person_wait(row):
-            await _credit_new_grant(session, row)
-        await continue_or_abort(session, tenant_id=tenant_id, request_id=row.id, now=now)
+            by = await _new_grant_by(session, row)
+        await continue_or_abort(
+            session, tenant_id=tenant_id, request_id=row.id, now=now, approved_by=by
+        )
         return SettledWait(handed_out=row.id, now=True)
     if not (own and same_repo) and (
         not is_person_wait(row)
@@ -384,9 +386,10 @@ async def approve_connected_request(
         account_id=account_id,
         agent_name=request.agent_name,
     )
-    request.approved_by_account_id = account_id
     # Linked or not: the turn itself applies what the asker may reach.
-    await continue_or_abort(session, tenant_id=tenant_id, request_id=request_id, now=current)
+    await continue_or_abort(
+        session, tenant_id=tenant_id, request_id=request_id, now=current, approved_by=account_id
+    )
     await append_event(
         session,
         tenant_id=tenant_id,

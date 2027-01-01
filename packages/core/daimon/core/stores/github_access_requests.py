@@ -526,14 +526,20 @@ async def has_queue_entry(session: AsyncSession, key: uuid.UUID) -> bool:
 async def finished_by_release_before(
     session: AsyncSession, row: GitHubAccessRequest, *, now: datetime
 ) -> bool:
-    """Close a locked request whose work the release before this one queued; whether it was one.
+    """Close a locked request that the release before this one finished; whether it was one.
 
-    That release left the request open. Its entry stands, whatever became of it: work that waits
-    runs on its own, and work that started, or that a newer message replaced, must not start
-    again. So nothing more is queued for the request, and no later work is saved on it."""
-    if (
-        row.status not in _ACTIVE
-        or await get_continuation(session, idempotency_key=grant_wake_key(row.id)) is None
+    That release recorded the approver, queued the work and left the request open. This one never
+    does: it records an approver only with `ready` or `waiting_github`. So an open request with an
+    approver is finished, also when retention has deleted its queue entry. The entry tells it once
+    the approver's account is erased.
+
+    The entry stands, whatever became of it: work that waits runs on its own, and work that
+    started, or that a newer message replaced, must not start again. So nothing more is queued for
+    the request, and no later work is saved on it."""
+    if row.status not in _ACTIVE:
+        return False
+    if (row.status != "open" or row.approved_by_account_id is None) and (
+        await get_continuation(session, idempotency_key=grant_wake_key(row.id)) is None
     ):
         return False
     row.status = "ready"
@@ -707,11 +713,12 @@ async def ready_and_continue(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     now: datetime | None = None,
+    approved_by: uuid.UUID | None = None,
 ) -> bool:
     """Close one pending request and enqueue its remaining work atomically.
 
     False when the request was over already, or the release before this one finished it
-    (`finished_by_release_before`).
+    (`finished_by_release_before`). `approved_by` is recorded only here, with the closing.
 
     `now` is when the caller judged the request. The work counts from the clock here, after the
     last lock: a message the person wrote while the decision waited does not replace it.
@@ -733,6 +740,8 @@ async def ready_and_continue(
         row.updated_at = current
         return False
     row.status = "ready"
+    if approved_by is not None:
+        row.approved_by_account_id = approved_by
     row.updated_at = current
     if row.requested_work:
         await record_continuation(
@@ -763,10 +772,17 @@ class RequestTransitionRefused(Exception):
 
 
 async def continue_or_abort(
-    session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, now: datetime
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    now: datetime,
+    approved_by: uuid.UUID | None = None,
 ) -> None:
     """`ready_and_continue` for a caller that has already written on the decision."""
-    if not await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id, now=now):
+    if not await ready_and_continue(
+        session, tenant_id=tenant_id, request_id=request_id, now=now, approved_by=approved_by
+    ):
         raise RequestTransitionRefused(f"GitHub request {request_id} did not become ready")
 
 
