@@ -94,19 +94,6 @@ async def lock_confirmed_request_repos(
     return tuple(request.id for request in requests)
 
 
-async def _go_on_approved(
-    session: AsyncSession, request: GitHubAccessRequest, *, by: uuid.UUID, now: datetime
-) -> None:
-    """Close a request whose agent has its repo now, and hand its work out once.
-
-    The same whether or not the asker has linked GitHub: the turn itself applies what they may
-    reach. The approver is written last, since an open request that has one is from before this
-    rule, when its work was handed out without closing it.
-    """
-    await continue_or_abort(session, tenant_id=request.tenant_id, request_id=request.id, now=now)
-    request.approved_by_account_id = by
-
-
 async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
     """Go on with each request in a direct message whose repo an admin has added since.
 
@@ -149,7 +136,10 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
         by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
         if None in added or by is None:
             continue
-        await _go_on_approved(session, request, by=by, now=now)
+        request.approved_by_account_id = by
+        await continue_or_abort(
+            session, tenant_id=request.tenant_id, request_id=request.id, now=now
+        )
         count += 1
     return count
 
@@ -267,7 +257,9 @@ async def approve_connected_request(
         account_id=account_id,
         agent_name=request.agent_name,
     )
-    await _go_on_approved(session, request, by=account_id, now=current)
+    request.approved_by_account_id = account_id
+    # Linked or not: the turn itself applies what the asker may reach.
+    await continue_or_abort(session, tenant_id=tenant_id, request_id=request_id, now=current)
     await append_event(
         session,
         tenant_id=tenant_id,

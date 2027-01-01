@@ -534,6 +534,10 @@ async def test_a_ready_answer_retires_the_old_wait_in_the_lock_order(
         ("github-agent-grants", "exclusive"),
         ("github-tenant-grants", "exclusive"),
         ("tenants", "SHARE"),
+        # Whether this turn's work was queued meanwhile, then the end of the old wait: both
+        # take the same two locks, in the same order, in one transaction.
+        ("github-access", "exclusive"),
+        ("github_access_requests", "UPDATE"),
         ("github-access", "exclusive"),
         ("github_access_requests", "UPDATE"),
         ("github-request-card", "exclusive"),  # its own transaction, after the commit

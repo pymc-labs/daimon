@@ -44,7 +44,6 @@ from daimon.core.authz import Subject
 from daimon.core.config import HubSettings
 from daimon.core.continuity.continuation import HumanMessage, RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
-from daimon.core.continuity.wakes import claim_wake, settle_wake, start_wake
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.github_request_decisions import approve_connected
@@ -60,7 +59,6 @@ from daimon.core.stores.github_access_requests import (
     cancel_request,
     claim_due_expiry_group,
     get_delivery,
-    grant_wake_key,
     list_asker_requests,
     lookup_request,
     request_access,
@@ -72,10 +70,9 @@ from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.turn_origins import create_origin, delete_origin, get_active_origin
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.factories import (
-    approve_github_request_before_release,
     make_account,
     make_broken_github_sign_in,
     make_github_account_access,
@@ -1278,7 +1275,10 @@ async def test_a_retry_answered_ready_leaves_nothing_to_continue(
 async def test_a_wait_cancelled_meanwhile_keeps_its_card(
     person_dm: Dm, chat: Any, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """Maya cancels between the read of her wait and its end: "continuing" would be untrue."""
+    """Maya cancels just before the call locks her wait: "continuing" would be untrue.
+
+    From that lock on, a cancel waits for the call.
+    """
     dm = person_dm
     first = await wait_then_switch(dm, chat, mode=mode, room=False)
     if mode == "on":
@@ -1290,18 +1290,18 @@ async def test_a_wait_cancelled_meanwhile_keeps_its_card(
             )  # fmt: skip
     assert first.request_id is not None
     request_id, words = first.request_id, dm.words()
-    retire = github_requests.retire_open_request
+    look = github_requests.handed_out_since
 
-    async def cancelled_first(session: AsyncSession, **kwargs: Any) -> bool:
+    async def cancelled_first(session: AsyncSession, **kwargs: Any) -> uuid.UUID | None:
         async with dm.runtime.session_factory.begin() as other:
             assert await cancel_request(
                 other, tenant_id=dm.auth.tenant_id, request_id=request_id,
                 account_id=dm.auth.account_id,
             )  # fmt: skip
-        return await retire(session, **kwargs)
+        return await look(session, **kwargs)
 
     monkeypatch.setattr(  # patch-ok: the real call runs, after what another press did
-        github_requests, "retire_open_request", cancelled_first
+        github_requests, "handed_out_since", cancelled_first
     )
     second = await dm.ask()
     assert (second.status, second.message) == (
@@ -1425,7 +1425,6 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
     person_dm: Dm, chat: Any, limits: dict[str, str], pinned: bool, room: bool
 ) -> None:  # fmt: skip
     """However the repo is connected to the agent, the admin's approval holds after sign-in."""
-    # The approval's own turn asked again, which is a new request: the first one is closed.
     dm = person_dm
     await connect_for(dm, **limits)
     async with dm.runtime.session_factory.begin() as session:
@@ -1444,6 +1443,8 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
         request_id=first.request_id, account_id=await make_admin(dm),
     )  # fmt: skip
     assert await request_status(dm, first.request_id) == "ready"
+    # The turn the approval started asks again, which is a new request: the first is closed.
+    await next_turn(dm)
     second = await dm.ask()
     assert second.request_id is not None and second.request_id != first.request_id
     assert second.status == "personal_link"
@@ -1462,6 +1463,26 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
         True,
     )
     assert "✓ Linked as @maya" in dm.words(card) and dm.buttons(card) == {}
+
+
+async def next_turn(dm: Dm) -> None:
+    """The turn that asked is over, and another one runs in the same conversation."""
+    now = datetime.now(UTC)
+    async with dm.runtime.session_factory.begin() as session:
+        over = await get_active_origin(
+            session, origin_id=dm.origin.id, tenant_id=dm.auth.tenant_id,
+            account_id=dm.auth.account_id, platform="discord", now=now,
+        )  # fmt: skip
+        assert over is not None
+        await delete_origin(session, origin_id=over.id)
+        dm.origin = await create_origin(
+            session, tenant_id=over.tenant_id, account_id=over.account_id, platform="discord",
+            parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
+            responder_ma_agent_id=over.responder_ma_agent_id, responder_name=over.responder_name,
+            configuration_target_ma_agent_id=None, configuration_target_name=None, role=Role.USER,
+            expires_at=now + timedelta(minutes=10), now=now, sender_foreign=False,
+            shared_channel=False, chat_session_id=over.chat_session_id,
+        )  # fmt: skip
 
 
 WORK = "Fix the footer of the site"
@@ -1487,13 +1508,11 @@ async def request_status(dm: Dm, request_id: uuid.UUID) -> str:
     return saved.status
 
 
-async def queued_work(dm: Dm, request_id: uuid.UUID) -> dict[str, str]:
-    """The state of every entry queued in the conversation. Approvals queued "before release"
-    entries until the one entry of a request closed it."""
-    names = {grant_wake_key(request_id): "before release", request_id: "request"}
+async def queued_work(dm: Dm) -> dict[uuid.UUID, str]:
+    """The state of every entry queued in the conversation, by its request."""
     async with dm.runtime.session_factory() as session:
         rows = await session.execute(text("SELECT idempotency_key, status FROM task_continuations"))
-        return {names[key]: status for key, status in rows}
+        return {key: status for key, status in rows}
 
 
 async def run_queue(dm: Dm, *, wrote_at: datetime | None = None) -> list[str]:
@@ -1546,9 +1565,112 @@ async def test_an_approval_closes_the_request_and_queues_its_work_once(
         request_id=asked.request_id, account_id=await make_admin(dm),
     )  # fmt: skip
     assert await request_status(dm, asked.request_id) == "ready"
-    assert await queued_work(dm, asked.request_id) == {"request": "pending"}
+    assert await queued_work(dm) == {asked.request_id: "pending"}
     assert await run_queue(dm) == [WORK]
     assert await run_queue(dm) == []
+
+
+IN_ITS_OWN_REPLY = (
+    "This request went through. The work starts in its own reply here. Don't start it now."
+)
+
+
+async def request_rows(dm: Dm) -> int:
+    async with dm.runtime.session_factory() as session:
+        return int(await session.scalar(text("SELECT count(*) FROM github_access_requests")) or 0)
+
+
+@pytest.mark.parametrize("room", [False, True], ids=["direct message", "thread"])
+@pytest.mark.parametrize("linked", [False, True], ids=["signed out", "signed in"])
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+async def test_the_turn_that_asked_does_not_start_or_repeat_work_an_approval_queued(
+    person_dm: Dm, chat: Any, mode: str, linked: bool, room: bool
+) -> None:
+    dm = person_dm
+    if room:
+        chat.type = 11
+        async with dm.runtime.session_factory.begin() as session:
+            await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
+        dm.origin = dm.origin.model_copy(update={"thread_id": "555"})
+    if linked:
+        await link(dm)
+    await connect_for(dm, agent="write")
+    first = await dm.ask()
+    assert first.request_id is not None
+    async with dm.runtime.session_factory.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+        if linked:
+            now = datetime.now(UTC)
+            await make_github_repo_facts(
+                session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=now
+            )
+            await make_github_account_access(
+                session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id, repo_id=701,
+                level="write", checked_at=now, fresh_until=now + timedelta(hours=1),
+            )  # fmt: skip
+    assert await approve_connected(
+        dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
+        request_id=first.request_id, account_id=await make_admin(dm),
+    )  # fmt: skip
+    cards = dict(dm.cards)
+
+    again = await dm.ask()
+
+    assert (again.status, again.message) == ("waiting", IN_ITS_OWN_REPLY)
+    assert await request_rows(dm) == 1 and dm.cards == cards
+    if not linked:
+        assert await sign_in(dm) == "Linked as @maya."
+    assert await queued_work(dm) == {first.request_id: "pending"}
+    assert await run_queue(dm) == [WORK]
+    assert await run_queue(dm) == []
+
+
+async def test_the_turn_that_asked_does_not_repeat_work_queued_when_a_wait_settled(
+    person_dm: Dm, chat: Any
+) -> None:
+    """Nobody approved here: personal access was switched off while the request waited."""
+    dm = person_dm
+    first = await wait_then_switch(dm, chat, mode="off", room=False)
+    assert first.request_id is not None
+    await resume_github_requests(dm.runtime.session_factory, dm.runtime.settings, None)
+    again = await dm.ask()
+    assert (again.status, again.message) == ("waiting", IN_ITS_OWN_REPLY)
+    assert await queued_work(dm) == {first.request_id: "pending"}
+    assert await run_queue(dm) == [WORK]
+
+
+async def test_work_that_was_dropped_can_be_asked_for_again(person_dm: Dm) -> None:
+    dm = person_dm
+    request_id = await approved(dm)
+    assert await run_queue(dm, wrote_at=datetime.now(UTC)) == []
+    assert await queued_work(dm) == {request_id: "skipped"}
+    again = await dm.ask()
+    assert again.status == "personal_link" and again.request_id != request_id
+
+
+@pytest.mark.parametrize(
+    ("wrote", "starts", "left"),
+    [
+        (timedelta(microseconds=-1), [WORK], "delivered"),
+        (timedelta(microseconds=1), [], "skipped"),
+    ],
+    ids=["before the approval", "after the approval"],
+)
+async def test_only_a_message_after_the_approval_replaces_the_approved_work(
+    person_dm: Dm, wrote: timedelta, starts: list[str], left: str
+) -> None:
+    """An approval can take days, and "ok, thanks" in the meantime must not drop the work."""
+    dm = person_dm
+    asked_at = datetime.now(UTC)
+    request_id = await approved(dm)
+    async with dm.runtime.session_factory() as session:
+        entry = await get_continuation(session, idempotency_key=request_id)
+    assert entry is not None and entry.created_at > asked_at
+    assert await run_queue(dm, wrote_at=entry.created_at + wrote) == starts
+    assert await queued_work(dm) == {request_id: left}
 
 
 async def test_an_approved_request_never_says_it_stopped_waiting(person_dm: Dm) -> None:
@@ -1589,6 +1711,7 @@ async def test_known_limit_asking_again_after_an_approval_shows_admins_a_request
     first_id = await approved(dm)
     assert await shown_to_admins(dm) == []
 
+    await next_turn(dm)
     second = await dm.ask()
 
     assert second.status == "personal_link" and second.request_id is not None
@@ -1631,7 +1754,7 @@ async def test_a_sign_in_after_the_work_was_done_does_not_start_it_again(person_
 
     assert await sign_in(dm) == "Linked as @maya."
 
-    assert await queued_work(dm, request_id) == {"request": "delivered"}
+    assert await queued_work(dm) == {request_id: "delivered"}
     assert await run_queue(dm) == []
 
 
@@ -1640,99 +1763,10 @@ async def test_a_sign_in_does_not_bring_back_work_a_newer_message_replaced(perso
     request_id = await approved(dm)
     wrote_at = datetime.now(UTC)
     assert await sign_in(dm) == "Linked as @maya."
-    assert await queued_work(dm, request_id) == {"request": "pending"}
+    assert await queued_work(dm) == {request_id: "pending"}
     assert await run_queue(dm, wrote_at=wrote_at) == []
-    assert await queued_work(dm, request_id) == {"request": "skipped"}
+    assert await queued_work(dm) == {request_id: "skipped"}
     assert await run_queue(dm, wrote_at=wrote_at) == []
-
-
-QUEUED_AT = datetime(2026, 12, 30, 9, 0, tzinfo=UTC)
-
-
-async def approved_before_release(dm: Dm, *, queued: bool = True) -> uuid.UUID:
-    """Maya's request as an approval left it then: open, and its work queued apart from it."""
-    await connect_for(dm, agent="write")
-    asked = await dm.ask()
-    assert asked.request_id is not None
-    admin_id = await make_admin(dm)
-    async with dm.runtime.session_factory.begin() as session:
-        await github_access.stage_grant(
-            session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=701,
-            baseline_access="write", ceiling_access="write", granted_by_account_id=admin_id,
-        )  # fmt: skip
-        await approve_github_request_before_release(
-            session, request_id=asked.request_id, approver_id=admin_id,
-            queued_at=QUEUED_AT if queued else None,
-        )  # fmt: skip
-    return asked.request_id
-
-
-@pytest.mark.parametrize(
-    ("reached", "page", "rows", "starts"),
-    [
-        ("waiting", GOES_ON, {"before release": "cancelled", "request": "pending"}, [WORK]),
-        ("picked up", GOES_ON, {"before release": "cancelled", "request": "pending"}, [WORK]),
-        ("started", "Linked as @maya.", {"before release": "claimed"}, []),
-        ("finished", "Linked as @maya.", {"before release": "delivered"}, []),
-        ("absent", "Linked as @maya.", {}, []),
-    ],
-    ids=["waiting", "picked up", "started", "finished", "absent"],
-)
-async def test_a_sign_in_closes_a_request_approved_before_the_release(
-    person_dm: Dm, reached: str, page: str, rows: dict[str, str], starts: list[str]
-) -> None:
-    """Its work moves to the request's own entry, unless a turn has carried it already."""
-    dm = person_dm
-    sessions = dm.runtime.session_factory
-    request_id = await approved_before_release(dm, queued=reached != "absent")
-    claim = None
-    now = datetime.now(UTC)
-    if reached in ("picked up", "started", "finished"):
-        claim = await claim_wake(sessions, idempotency_key=grant_wake_key(request_id), now=now)
-        assert claim is not None
-        if reached != "picked up":
-            assert await start_wake(sessions, claim, now=now)
-        if reached == "finished":
-            assert await settle_wake(sessions, claim, status="delivered", now=now)
-
-    assert await sign_in(dm) == page
-
-    assert await request_status(dm, request_id) == "ready"
-    assert await queued_work(dm, request_id) == rows
-    assert "✓ Linked as @maya" in dm.words() and dm.buttons() == {}
-    if "request" in rows:
-        async with sessions() as session:
-            entry = await get_continuation(session, idempotency_key=request_id)
-        assert entry is not None
-        assert entry.created_at == datetime(2026, 12, 30, 9, 0, tzinfo=UTC)
-    if reached == "picked up":
-        assert claim is not None and not await start_wake(sessions, claim, now=now)
-    assert await run_queue(dm) == starts
-    assert await run_queue(dm) == []
-
-
-async def test_a_message_since_an_approval_before_the_release_still_replaces_its_work(
-    person_dm: Dm,
-) -> None:
-    dm = person_dm
-    request_id = await approved_before_release(dm)
-    assert await sign_in(dm) == GOES_ON
-    assert await run_queue(dm, wrote_at=QUEUED_AT + timedelta(hours=1)) == []
-    assert await queued_work(dm, request_id) == {
-        "before release": "cancelled",
-        "request": "skipped",
-    }
-
-
-async def test_personal_access_switched_on_leaves_the_work_an_earlier_approval_queued(
-    person_dm: Dm,
-) -> None:
-    dm = person_dm
-    request_id = await approved_before_release(dm)
-    await person_mode(dm)
-    await sign_in(dm)
-    assert await queued_work(dm, request_id) == {"before release": "pending"}
-    assert await run_queue(dm) == [WORK]
 
 
 @pytest.mark.parametrize(

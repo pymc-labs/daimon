@@ -285,22 +285,20 @@ async def _tokens_prepared(
 
 async def _check_after_the_pass(
     sessions: async_sessionmaker[AsyncSession], request: AccessRequest, admin_id: uuid.UUID,
-    *, mode: str, goes_on: bool,
+    *, goes_on: bool,
 ) -> None:  # fmt: skip
     """These askers have not signed in, and the request ends here all the same."""
     async with sessions() as session:
         saved = await get_request(session, tenant_id=request.tenant_id, request_id=request.id)
         final = await get_continuation(session, idempotency_key=request.id)
-        wake = await get_continuation(
-            session, idempotency_key=uuid.uuid5(request.id, "agent-grant")
-        )
+        entries = await session.scalar(text("SELECT count(*) FROM task_continuations"))
     assert saved is not None
     assert saved.approved_by_account_id == (admin_id if goes_on else None)
     assert saved.status == ("ready" if goes_on else "open")
     assert (final and (final.requested_work, final.status)) == (
         ("Continue task", "pending") if goes_on else None
     )
-    assert wake is None, "one entry for one request"
+    assert entries == (1 if goes_on else 0), "one entry for one request"
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])
@@ -336,9 +334,7 @@ async def test_a_direct_message_goes_on_only_with_the_access_it_asked_for(
             baseline_access=ceiling, ceiling_access=ceiling, granted_by_account_id=admin_id,
         )  # fmt: skip
     await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
-    await _check_after_the_pass(
-        committing_sessionmaker, request, admin_id, mode=mode, goes_on=goes_on
-    )
+    await _check_after_the_pass(committing_sessionmaker, request, admin_id, goes_on=goes_on)
 
 
 @pytest.mark.parametrize(
@@ -366,14 +362,12 @@ async def test_a_direct_message_follows_the_repos_two_github_accounts_leave_the_
         request, admin_id = await _dm_request(session, mode=mode, repo=repo, ability=ability)
         await _two_github_accounts(session, request, admin_id, newer=newer)
     await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
-    await _check_after_the_pass(
-        committing_sessionmaker, request, admin_id, mode=mode, goes_on=goes_on
-    )
+    await _check_after_the_pass(committing_sessionmaker, request, admin_id, goes_on=goes_on)
 
     async with committing_sessionmaker.begin() as session:
         await session.execute(text("UPDATE tenant_github_repos SET max_access = 'write'"))
     await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
-    await _check_after_the_pass(committing_sessionmaker, request, admin_id, mode=mode, goes_on=True)
+    await _check_after_the_pass(committing_sessionmaker, request, admin_id, goes_on=True)
 
 
 @pytest.mark.parametrize(("mode", "goes_on"), [("off", False), ("shadow", False), ("on", True)])
@@ -386,9 +380,7 @@ async def test_a_direct_message_goes_on_past_the_account_limit_only_when_the_ask
         request, admin_id = await _dm_request(session, mode=mode, repo="org13/repo")
         await _thirteen_github_accounts(session, request, admin_id)
     await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
-    await _check_after_the_pass(
-        committing_sessionmaker, request, admin_id, mode=mode, goes_on=goes_on
-    )
+    await _check_after_the_pass(committing_sessionmaker, request, admin_id, goes_on=goes_on)
 
 
 _FIRST_TWELVE = dict.fromkeys(range(1, 13), "write")
@@ -471,7 +463,7 @@ async def test_a_new_grant_counts_beside_another_for_a_repo_of_the_same_name(
         # The inventory reads by id, so this grant comes last.
         await session.execute(text(f"UPDATE agent_github_grants SET {last} WHERE repo_id = 71"))
     await resume_github_requests(committing_sessionmaker, _SETTINGS, None)
-    await _check_after_the_pass(committing_sessionmaker, request, admin_id, mode=mode, goes_on=True)
+    await _check_after_the_pass(committing_sessionmaker, request, admin_id, goes_on=True)
 
 
 async def test_newly_granted_dm_queues_the_turn_without_fetching(
@@ -559,6 +551,7 @@ async def test_dm_wake_uses_the_mode_committed_during_its_lock_wait(
     db_committing_engine: AsyncEngine,
     mode_after: str,
 ) -> None:
+    """Two GitHub accounts: a token for the newer one's repo comes only with personal access On."""
     mode_before = "off" if mode_after == "on" else "on"
     async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session)
@@ -573,18 +566,10 @@ async def test_dm_wake_uses_the_mode_committed_during_its_lock_wait(
             requester_platform_user_id="person", platform="discord",
             parent_channel_id="channel", thread_id="dm:mode-wait",
             agent_id=uuid.uuid4(), ma_agent_id="agent", agent_name="Helper",
-            repo_name="one/repo", requested_work="Continue task", is_admin=False,
+            repo_name="two/repo", requested_work="Continue task", is_admin=False,
+            required_ability="write",
         )  # fmt: skip
-        await github_app_installations.upsert(
-            session, installation_id=7, account_login="one", repo_full_names=["one/repo"]
-        )
-        await make_tenant_github_repo(
-            session, tenant_id=tenant.id, repo_id=70, full_name="one/repo", installation_id=7
-        )
-        await github_access.stage_grant(
-            session, tenant_id=tenant.id, agent_id=request.agent_id, repo_id=70,
-            baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,
-        )  # fmt: skip
+        await _two_github_accounts(session, request, admin.id, newer="two/repo")
     watcher = await asyncpg.connect(
         dsn=db_committing_engine.url.set(drivername="postgresql").render_as_string(
             hide_password=False
@@ -618,12 +603,14 @@ async def test_dm_wake_uses_the_mode_committed_during_its_lock_wait(
             )  # fmt: skip
         assert running is not None
         async with hang_limit("direct-message wake to use the committed mode"):
-            assert await running == 1
+            assert await running == (1 if mode_after == "on" else 0)
         async with committing_sessionmaker() as session:
             saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
             work = await get_continuation(session, idempotency_key=request.id)
-        assert saved is not None and saved.status == "ready"
-        assert work is not None and work.status == "pending"
+        assert saved is not None
+        assert (saved.status, work and work.status) == (
+            ("ready", "pending") if mode_after == "on" else ("open", None)
+        )
     finally:
         if running is not None and not running.done():
             running.cancel()

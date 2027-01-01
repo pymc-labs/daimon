@@ -24,11 +24,7 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.github_lock_order import acquire_github_locks
-from daimon.core.stores.task_continuations import (
-    cancel_wake_row,
-    get_continuation,
-    record_continuation,
-)
+from daimon.core.stores.task_continuations import get_continuation, record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, or_, select, text
@@ -451,27 +447,56 @@ async def list_waiting(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
-def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
-    """The work an approval queued before requests closed at approval, while the asker had not
-    linked GitHub. None is queued now; such a request stays open up to its deadline."""
-    return uuid.uuid5(request_id, "agent-grant")
+async def handed_out_since(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: Literal["discord", "slack"],
+    thread_id: str,
+    requester_account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    repo_name: str,
+    since: datetime,
+) -> uuid.UUID | None:
+    """The request for this repo whose work was queued at or after `since`, if any.
 
-
-async def _withdraw_grant_wake(session: AsyncSession, row: GitHubAccessRequest) -> bool:
-    """Take back the work queued for a request that ends, unless its turn has started."""
-    return await cancel_wake_row(
-        session,
-        tenant_id=row.tenant_id,
-        idempotency_key=grant_wake_key(row.id),
-        until_started=True,
+    With `since` the start of a turn, that turn's work is in the queue: the turn must not do it,
+    nor ask for it again. The turn the queue starts begins later, so for it this is None. Waits
+    for a decision being written on the request.
+    """
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)},
     )
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        request_query=select(GitHubAccessRequest).where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.thread_id == thread_id,
+            GitHubAccessRequest.requester_account_id == requester_account_id,
+            GitHubAccessRequest.agent_id == agent_id,
+            GitHubAccessRequest.status.in_((*_ACTIVE, "ready")),
+        ),
+    )
+    for row in locked.requests:
+        if (
+            row.status != "ready"
+            or row.updated_at < since
+            or repo_name.casefold() not in {name.casefold() for name in row.repo_names}
+        ):
+            continue
+        entry = await get_continuation(session, idempotency_key=row.id)
+        # Work that was dropped, or never queued, starts in no later turn.
+        if entry is not None and entry.status not in ("cancelled", "skipped"):
+            return row.id
+    return None
 
 
 async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
-    """End a request, with any work queued for it that has not started."""
     row.status = "cancelled"
     row.updated_at = now
-    await _withdraw_grant_wake(session, row)
 
 
 async def cancel_request(
@@ -607,13 +632,7 @@ async def ready_and_continue(
     request_id: uuid.UUID,
     now: datetime | None = None,
 ) -> bool:
-    """Close one pending request and enqueue its remaining work atomically.
-
-    Work is handed out once. An open request with an approver, or with a `grant_wake_key` entry,
-    is from before requests closed at approval, and that entry carried its work. One that has
-    not started is replaced, counting from when it was queued, so a message the asker wrote
-    since still supersedes it. After one that started, nothing more is queued.
-    """
+    """Close one pending request and enqueue its remaining work atomically."""
     current = now or datetime.now(UTC)
     locked = await acquire_github_locks(
         session,
@@ -623,17 +642,13 @@ async def ready_and_continue(
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False
-    earlier = await get_continuation(session, idempotency_key=grant_wake_key(row.id))
-    withdrawn = await _withdraw_grant_wake(session, row)
-    approved = row.status == "open" and row.approved_by_account_id is not None
-    handed_out = not withdrawn and (earlier is not None or approved)
     if row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
         return False
     row.status = "ready"
     row.updated_at = current
-    if row.requested_work and not handed_out:
+    if row.requested_work:
         await record_continuation(
             session,
             tenant_id=row.tenant_id,
@@ -649,7 +664,6 @@ async def ready_and_continue(
             idempotency_key=row.id,
             requested_work=row.requested_work,
             available_at=current,
-            counts_from=earlier.created_at if earlier is not None else None,
         )
     return True
 

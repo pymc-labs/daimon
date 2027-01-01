@@ -57,6 +57,7 @@ from daimon.core.stores.github_access_requests import (
     AccessRequest,
     AdminRecipient,
     get_request,
+    handed_out_since,
     is_person_wait,
     list_asker_requests,
     list_server_admin_recipients,
@@ -252,6 +253,31 @@ async def _main_request_facts(
     return connected, grant, linked_login, mode
 
 
+async def _queued_for_a_later_turn(
+    session: AsyncSession, *, origin: TurnOriginRow, agent_id: uuid.UUID, repo_name: str
+) -> GitHubRequestResult | None:
+    """The answer when this turn's work was queued since it began: the call saves nothing."""
+    assert origin.platform in ("discord", "slack")
+    request_id = await handed_out_since(
+        session,
+        tenant_id=origin.tenant_id,
+        platform=origin.platform,
+        thread_id=origin.thread_id,
+        requester_account_id=origin.account_id,
+        agent_id=agent_id,
+        repo_name=repo_name,
+        since=origin.created_at,
+    )
+    if request_id is None:
+        return None
+    return GitHubRequestResult(
+        status="waiting",
+        message="This request went through. The work starts in its own reply here. "
+        "Don't start it now.",
+        request_id=request_id,
+    )
+
+
 async def _earlier_requests(session: AsyncSession, origin: TurnOriginRow) -> list[AccessRequest]:
     """The asker's waits before this request ends them, for the cards they have already.
 
@@ -313,6 +339,11 @@ async def _request_as_main(
                     )
                     if fresh != (connected, grant, linked_login, mode):
                         return None
+                    queued = await _queued_for_a_later_turn(
+                        session, origin=origin, agent_id=agent_id, repo_name=repo_name
+                    )
+                    if queued is not None:
+                        return queued
                     # Saved while personal access was on. This turn does that work now.
                     answered = next(
                         (
@@ -368,6 +399,11 @@ async def _request_as_main(
             )
             if fresh != (connected, grant, linked_login, mode):
                 return None
+            queued = await _queued_for_a_later_turn(
+                session, origin=origin, agent_id=agent_id, repo_name=repo_name
+            )
+            if queued is not None:
+                return queued
             earlier = await _earlier_requests(session, origin)
             request = await request_access(
                 session,
@@ -757,6 +793,11 @@ async def _request_as_person(
             )
             if current_facts != facts:
                 return None
+            queued = await _queued_for_a_later_turn(
+                session, origin=origin, agent_id=agent_id, repo_name=repo_name
+            )
+            if queued is not None:
+                return queued
             earlier = await _earlier_requests(session, origin)
             if outcome in ("ready", "limit", "refused"):
                 ended = await retire_open_request(

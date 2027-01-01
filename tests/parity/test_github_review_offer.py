@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
@@ -19,17 +18,12 @@ import pytest
 from daimon.adapters.discord.agent_setup import github_requests as discord_cards
 from daimon.adapters.slack.agent_setup import github_requests as slack_cards
 from daimon.core.discord_card import component_text
-from daimon.core.stores import github_access
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.tenants import get_tenant
-from daimon.testing.factories import (
-    approve_github_request_before_release,
-    make_account,
-    make_platform_principal,
-)
+from daimon.testing.factories import make_account, make_platform_principal
 from sqlalchemy import text
 
 from .test_card_gates import ADMIN, GUILD, MAYA, ROOM, TEAM, THREAD, World
@@ -206,49 +200,28 @@ def _cancel(w: World, request: AccessRequest) -> Button:
 
 @both
 @pytest.mark.parametrize(
-    "first",
-    [
-        "approves",
-        "approves unlinked",
-        "approved before the release",
-        "declines",
-        "cancels",
-        "expires",
-        "is late",
-    ],
+    "first", ["approves", "approves unlinked", "declines", "cancels", "expires", "is late"]
 )
 async def test_an_old_decline_changes_nothing_once_the_request_is_over(
     world: World, first: str
 ) -> None:
     request = await _saved(world)
     await _second_admin(world)
-    if first not in ("approves unlinked", "approved before the release"):
+    if first != "approves unlinked":
         await _maya_signs_in(world)
     sams = await review(world, request, by=SAM)
     adas = await review(world, request)
-    # A request approved before approvals closed it stays `open`, and one past its deadline keeps
-    # its status until the expiry poller runs: both are over all the same.
+    # A request past its deadline keeps its status until the expiry poller runs: it is over all
+    # the same.
     over = {
         "approves": "ready",
         "approves unlinked": "ready",
-        "approved before the release": "open",
         "declines": "declined",
         "cancels": "cancelled",
         "expires": "expired",
         "is late": "open",
     }[first]
-    if first == "approved before the release":
-        async with world.sessions.begin() as session:
-            await github_access.stage_grant(
-                session, tenant_id=world.tenant_id, agent_id=request.agent_id, repo_id=701,
-                baseline_access="write", ceiling_access="write",
-                granted_by_account_id=world.accounts[ADMIN],
-            )  # fmt: skip
-            await approve_github_request_before_release(
-                session, request_id=request.id, approver_id=world.accounts[ADMIN],
-                queued_at=datetime.now(UTC),
-            )  # fmt: skip
-    elif first.startswith("approves"):
+    if first.startswith("approves"):
         done = await press(world, request, adas.button("Approve"))
         assert done == Screen(["✓ Added. Researcher is continuing."])
     elif first == "declines":
@@ -266,7 +239,7 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
         )
     before = await _row(world)
     assert before["status"] == over
-    assert (before["approved_by_account_id"] is not None) == first.startswith("approve")
+    assert (before["approved_by_account_id"] is not None) == first.startswith("approves")
 
     assert await press(world, request, sams.button("Decline"), by=SAM) == Screen([GONE])
     assert await _row(world) == before
@@ -275,5 +248,5 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
             await session.scalar(text(f"SELECT count(*) FROM {table}"))
             for table in ("agent_github_grants", "task_continuations")
         ]
-    granted = [1, 1] if first.startswith("approve") else [0, 0]
+    granted = [1, 1] if first.startswith("approves") else [0, 0]
     assert counts == granted, "the grant and its queued work"

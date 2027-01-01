@@ -33,13 +33,11 @@ from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import CredentialRequestRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
-    AccessRequest,
     cancel_request,
     claim_due_expiry_group,
     dismiss_delivery,
     get_delivery,
     get_request,
-    grant_wake_key,
     list_asker_requests,
     list_waiting,
     mark_expiry_notice_sent,
@@ -61,7 +59,6 @@ from daimon.core.stores.github_request_actions import (
 )
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import (
-    approve_github_request_before_release,
     make_account,
     make_github_account_access,
     make_github_repo_facts,
@@ -69,7 +66,7 @@ from daimon.testing.factories import (
     make_tenant_github_repo,
 )
 from pydantic import SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
@@ -839,9 +836,7 @@ async def test_confirmed_connection_applies_one_admin_decision(
         wake = await get_continuation(db_session, idempotency_key=request.id)
         assert wake is not None
         assert (wake.reason, wake.status) == ("github_access_ready", "pending")
-        assert (
-            await get_continuation(db_session, idempotency_key=grant_wake_key(request.id)) is None
-        )
+        assert await db_session.scalar(text("SELECT count(*) FROM task_continuations")) == 1
         saved = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
         assert saved is not None
         assert (saved.status, saved.approved_by_account_id) == ("ready", admin_id)
@@ -1052,7 +1047,7 @@ async def test_only_tenant_admin_can_approve_connected_request(db_session: Async
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
-async def test_approval_tail_wakes_by_switch_mode(
+async def test_an_approval_queues_its_work_once_whatever_the_mode(
     db_session: AsyncSession,
     mode: str,
 ) -> None:
@@ -1116,7 +1111,7 @@ async def test_approval_tail_wakes_by_switch_mode(
     decided = await get_request(db_session, tenant_id=tenant_id, request_id=request.id)
     assert decided is not None and decided.status == "ready"
     assert await get_continuation(db_session, idempotency_key=request.id) is not None
-    assert await get_continuation(db_session, idempotency_key=grant_wake_key(request.id)) is None
+    assert await db_session.scalar(text("SELECT count(*) FROM task_continuations")) == 1
 
 
 @pytest.mark.asyncio
@@ -1224,50 +1219,8 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
     assert (saved.status, saved.approved_by_account_id) == ("ready", admin.id)
 
 
-@pytest.mark.parametrize("ended", ["cancelled", "expired", "replaced", "ready"])
-async def test_a_request_approved_before_the_release_takes_its_queued_work_along(
-    db_session: AsyncSession, ended: str
-) -> None:
-    tenant = await make_tenant(db_session)
-    asker, admin = [await make_account(db_session, tenant=tenant) for _ in range(2)]
-
-    async def ask(repo_name: str) -> AccessRequest:
-        return await request_access(
-            db_session, tenant_id=tenant.id, requester_account_id=asker.id,
-            requester_platform_user_id="person", platform="discord",
-            parent_channel_id="channel", thread_id="dm:1b4e", agent_id=tenant.id,
-            ma_agent_id="ag_helper", agent_name="Helper", repo_name=repo_name,
-            requested_work="Fix the footer", is_admin=False, required_ability="write",
-        )  # fmt: skip
-
-    request = await ask("example/repo")
-    queued_at = datetime(2026, 12, 30, 9, 0, tzinfo=UTC)
-    await approve_github_request_before_release(
-        db_session, request_id=request.id, approver_id=admin.id, queued_at=queued_at
-    )
-    if ended == "replaced":
-        await ask("example/other")
-    elif ended == "expired":
-        late = request.expires_at + timedelta(seconds=1)
-        assert not await ready_and_continue(
-            db_session, tenant_id=tenant.id, request_id=request.id, now=late
-        )
-    elif ended == "ready":
-        assert await ready_and_continue(db_session, tenant_id=tenant.id, request_id=request.id)
-    else:
-        assert await cancel_request(
-            db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
-        )
-    earlier = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
-    assert earlier is not None and earlier.status == "cancelled"
-    own = await get_continuation(db_session, idempotency_key=request.id)
-    assert (own and (own.status, own.created_at)) == (
-        ("pending", queued_at) if ended == "ready" else None
-    )
-
-
 @pytest.mark.parametrize("own_level", ["write", "read"])
-async def test_dm_grant_scheduler_only_continues_when_on(
+async def test_a_granted_direct_message_goes_on_whatever_the_askers_own_level(
     db_session: AsyncSession, own_level: str
 ) -> None:
     tenant = await make_tenant(db_session)
