@@ -174,9 +174,9 @@ class Containment(_Model):
     tools finishes it.
 
     The profile, not `builtins`, says what built-ins it holds. `closed`: none, its skills as
-    text, never continued or nudged, and nothing it reads, says or sends is stored or logged.
-    `lookup`: web search and web fetch, an item of one id, ordinary records, and it may be
-    nudged."""
+    text, never continued or nudged, and its run history leaves out what it reads, says and
+    sends; its item and the item's label are kept. `lookup`: web search and web fetch, an item
+    of one id, ordinary records, and it may be nudged."""
 
     profile: Profile
 
@@ -271,7 +271,8 @@ def held_tools(node: AgentNode) -> frozenset[str]:
 
 
 def is_content_free(node: object) -> bool:
-    """Whether the step is `closed`: nothing it reads, says or sends is stored or logged."""
+    """Whether the step is `closed`: its run history leaves out what it reads, says and sends.
+    Its item and the item's label are kept."""
     found = containment(node)
     return found is not None and found.profile == "closed"
 

@@ -1022,7 +1022,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "An Agent step that reads content which must not spread": _CONTAINED
     + "test_a_declared_step_publishes",
-    "It holds the tools it lists, starts fresh for each item": (
+    "It holds the tools it lists, starts fresh for each For each item": (
         _CONTAINED + "test_publish_refuses_a_contained_step_that_holds_more",
         _CONTAINED + "test_a_draft_test_run_holds_a_contained_step_to_publish_s_checks",
     ),
@@ -1040,7 +1040,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
     "Its item is stored like any For each item": _CONTAINED
     + "test_a_declared_closed_step_gets_closed_terms_and_content_free_records",
-    "may use the web search and web fetch its place has on": (
+    "may use web search and web fetch its place has on": (
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
         _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
     ),
@@ -1070,7 +1070,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
     ),
-    "A lookup step stopped by a spending limit continues": (
+    "A lookup step stopped by a spending limit can continue": (
         _AGENT_STEP + "test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn",
         _AGENT_STEP + "test_a_retry_takes_the_files_its_failed_attempt_made",
     ),
@@ -1083,7 +1083,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _CONTAINED + "test_a_lookup_item_that_is_not_one_uuid_never_starts",
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged",
     ),
-    "A version published before `contained` existed": (
+    "A version published before `contained` keeps running": (
         _CONTAINED + "test_a_stored_step_without_the_field_is_read_as_published",
         _CONTAINED + "test_a_data_change_to_an_old_shape_workflow_publishes_as_before",
         _SCHED + "test_agent_place.py::"

@@ -234,7 +234,7 @@ as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
 ## Contained steps
 
 An Agent step that reads content which must not spread declares `contained:` with a
-`profile`. It holds the tools it lists, starts fresh for each item of a For each, takes
+`profile`. It holds the tools it lists, starts fresh for each For each item, takes
 that item alone, needs its own `untrusted_waiver` and leaves `builtins` unset. Publish
 accepts only tools built for the profile, today
 [lead intake's](lead-intake.md#run-intake-as-a-workflow).
@@ -243,7 +243,7 @@ accepts only tools built for the profile, today
   continued or nudged, and runs only on Managed Agents. Its run history leaves out what it
   reads, says and sends. Its item is stored like any For each item, with its label in the
   run's events: give an id, not content.
-- `profile: lookup` may use the web search and web fetch its place has on. It takes an item
+- `profile: lookup` may use web search and web fetch its place has on. It takes an item
   of one field, an id, no skills, and may be nudged once. It too runs only on Managed
   Agents.
 
@@ -253,10 +253,11 @@ the item's id. No skill, memory or repository instructions are added. Its agent'
 there, but no tool it has opens them. A web tool switched off during the step stays on for
 the follow-up. Only `closed` leaves what it reads and says out of run history.
 
-A lookup step stopped by a spending limit continues its earlier conversation when retried.
+A lookup step stopped by a spending limit can continue its earlier conversation when
+retried, if still open.
 With `at: origin` on another provider, the run starts, then the step fails.
 
-A version published before `contained` existed keeps running as it did on every provider. A
+A version published before `contained` keeps running as it did on every provider. A
 step unchanged from any published version publishes without the field; a new or changed one
 needs it, and its waiver.
 
