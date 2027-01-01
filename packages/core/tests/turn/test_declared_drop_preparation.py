@@ -141,6 +141,7 @@ async def switched_request(owned, request):
             channel_id, thread_id = GENERAL, THREAD
     now = datetime(2026, 10, 14, tzinfo=UTC)
     native = ma_agent(
+        id=params.get("agent_id", "ag_test"),
         tenant_id=identity.tenant_id,
         # `guided`: under the shipped guidance, as a default agent's prompt is.
         system=apply_credential_guidance("Authoritative source instructions")

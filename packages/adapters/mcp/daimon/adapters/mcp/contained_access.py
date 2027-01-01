@@ -11,14 +11,16 @@ from typing import TYPE_CHECKING, Literal
 from anthropic import AnthropicError
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.auth.verifier import ended_row
+from daimon.adapters.mcp.middleware.listing_mark import mark_undecided
 from daimon.core.agent_record_facts import agent_facts
 from daimon.core.agent_record_ids import is_record
-from daimon.core.connections.model import Reach
+from daimon.core.connections.model import Reach, Refused
 from daimon.core.connector_relay import Connector, connectors_of, finds_agent_by_id
 from daimon.core.contained_run import (
     AgentIdentity,
     ContainedGrant,
     KeptElsewhere,
+    Undecided,
     admits,
     authority,
     declares_servers,
@@ -31,7 +33,7 @@ from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.mux_compat import read_agent_source
 from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores.mcp_tokens import get_mcp_token
-from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall
+from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall, ToolVerdict
 from fastmcp.exceptions import AuthorizationError, ToolError
 from mux.contracts.resources import Agent, AgentSpec
 from mux.errors import ProviderError
@@ -87,6 +89,9 @@ class ContainedDecision:
     connections: tuple[ConnectionTarget, ...] = ()
     # The provider's agent this was decided from; None where Daimon keeps the definition.
     agent: BetaManagedAgentsAgent | None = None
+    # Why this is no decision, so it holds nothing. Without it, what is not here is closed, or
+    # this process is not set up to serve it.
+    undecided: Undecided | None = None
 
     def permits(self, server: str, tool: str) -> bool:
         return self.grant is not None and admits(self.grant, self.own_tools, server, tool)
@@ -106,6 +111,17 @@ class ContainedDecision:
         return next((target for target in self.declared if target.connector.key == key), None)
 
 
+@dataclass
+class _Unread:
+    """Whether a rule or a list this decision rests on could not be read. What it would open is
+    refused, which a list must not show as closed."""
+
+    any: bool = False
+
+    def said(self, verdict: ToolVerdict | None) -> None:
+        self.any = self.any or (verdict is not None and verdict.unread)
+
+
 async def _live_connections(
     runtime: McpRuntime,
     identity: AuthIdentity,
@@ -114,13 +130,14 @@ async def _live_connections(
     definition: AgentSpec,
     agent: BetaManagedAgentsAgent,
     own: Runs,
+    unread: _Unread,
     *,
     found: Collection[str],
     call: ToolCall | None = None,
 ) -> tuple[list[DeclaredTarget], list[ConnectionTarget]]:
     """Use the turn's own connection lookup before a listed server is dialled. `found` are the
     agent's own servers whose calls would find this agent (`_agent_kept_elsewhere`)."""
-    from daimon.core.connections.agent_use import AgentUse, agent_use
+    from daimon.core.connections.agent_use import UNCHECKED, AgentUse, agent_use
     from daimon.core.connections.declared import server_of
     from daimon.core.connections.moved import still_served
     from daimon.core.private_job import attached_reads, private_use
@@ -176,10 +193,16 @@ async def _live_connections(
             DeclaredTarget(connector, await _let_through(route, server, reads[server], call))
         )
     deps = runtime.connections
-    if deps is not None:
+    # Where the run may not use a connection at all, no failed read of one is in doubt.
+    reached = bool(grant.connection_servers) and await _let_through(
+        ((None, own),), DAIMON_SERVER_NAME, {"use_tool"}, call
+    )
+    if deps is not None and reached:
         use = await agent_use(
             deps.upstream.sessions, runtime.settings, asking.turn, now=deps.upstream.clock()
         )
+        if use == Refused(UNCHECKED):
+            unread.any = True
         if isinstance(use, AgentUse):
             if private:
                 use = private_use(use, attached)
@@ -194,12 +217,14 @@ async def _live_connections(
                 live = reads.get(server, frozenset())
                 if private:
                     live &= attached.get(server, frozenset())
+                if not matches and live and use.spaces_failed:
+                    unread.any = True
                 if len(matches) == 1 and live:
                     reach = next(iter(matches.values()))
                     row = reach.connection
                     signed = server_of(runtime.settings.mcp_identity, row)
                     if row.signed_server is None or (signed is not None and signed.url == row.url):
-                        decides = _connection_runs(runtime, deps, asking, reach, agent)
+                        decides = _connection_runs(runtime, deps, asking, reach, agent, unread)
                         route = _route("connection", own, decides)
                         connection_targets.append(
                             ConnectionTarget(reach, await _let_through(route, server, live, call))
@@ -277,6 +302,7 @@ async def _live_own(
     grant: ContainedGrant,
     agent: BetaManagedAgentsAgent,
     provider: str,
+    unread: _Unread,
 ) -> _Own:
     """The saved allowlist cuts the live place toolset, as it does for a session."""
     from daimon.adapters.mcp.search_transform import private_names_for, run_tools
@@ -342,7 +368,11 @@ async def _live_own(
     opens = _own_opens(runtime, identity, asking)
 
     async def runs(asked: ToolCall) -> bool:
-        return asked.tool_name in names and (await decide(asked)).allow and await opens(asked)
+        if asked.tool_name not in names:
+            return False
+        decided = await decide(asked)
+        unread.said(decided.verdict)
+        return decided.allow and await opens(asked)
 
     return _Own(names, runs, not isolated or toolset.connections)
 
@@ -429,6 +459,7 @@ def _connection_runs(
     asking: Asking,
     reach: Reach,
     agent: BetaManagedAgentsAgent,
+    unread: _Unread,
 ) -> Runs:
     """Whether a read of a workspace connection runs, decided as its call is, and where Daimon
     signs the call for a private job as its data server's route then decides it. The server is not
@@ -438,7 +469,7 @@ def _connection_runs(
     from daimon.core.connections.calls import reads_let_through
     from daimon.core.door_private_execution import hosted_run_reads
 
-    caller = caller_of(deps, runtime.settings.tool_safety, asking)
+    caller = caller_of(deps, runtime.settings.tool_safety, asking, said=unread.said)
     signed = reach.connection.signed_server
 
     async def runs(asked: ToolCall) -> bool:
@@ -552,7 +583,7 @@ async def decide_contained(
         return identity.contained_decision
     grant = identity.contained_grant
     if grant is None or grant.binding is None:
-        return ContainedDecision({}, frozenset())
+        return ContainedDecision({}, frozenset(), undecided="grant")
     from daimon.adapters.mcp.tools._live_asker import live_asker
 
     try:
@@ -561,12 +592,12 @@ async def decide_contained(
             or identity.execution_id != grant.binding.id
             or identity.routine_started_private is not True
         ):
-            return ContainedDecision({}, frozenset())
+            return ContainedDecision({}, frozenset(), undecided="run")
         asking = await live_asker(runtime, identity)
         if asking is None or (grant.kind == "watch_report" and asking.origin is None):
-            return ContainedDecision({}, frozenset())
+            return ContainedDecision({}, frozenset(), undecided="turn")
         if grant.kind == "private_job" and not asking.turn.place.private_job:
-            return ContainedDecision({}, frozenset())
+            return ContainedDecision({}, frozenset(), undecided="place")
         async with runtime.session_factory() as session:
             if not await authority(
                 session,
@@ -574,6 +605,7 @@ async def decide_contained(
                 grant.binding,
                 session_id=identity.chat_session_id,
             ):
+                # An answer, not a doubt: the run may use nothing now.
                 return ContainedDecision({}, frozenset())
         record = await definition_now(
             runtime.session_factory, AgentIdentity(grant.binding.tenant_id, grant.agent_id)
@@ -586,11 +618,23 @@ async def decide_contained(
                 facts = agent_facts(record, tenant_id=str(grant.binding.tenant_id))
                 read = record, facts, dict(grant.servers)
         if read is None or read[1].archived_at is not None:
-            return ContainedDecision({}, frozenset())
+            return ContainedDecision({}, frozenset(), undecided="agent")
         definition, agent, found = read[0].spec, read[1], read[2]
-        own = await _live_own(runtime, identity, asking, grant, agent, definition.model.provider)
+        unread = _Unread()
+        own = await _live_own(
+            runtime, identity, asking, grant, agent, definition.model.provider, unread
+        )
         declared, connections = await _live_connections(
-            runtime, identity, asking, grant, definition, agent, own.runs, found=found, call=call
+            runtime,
+            identity,
+            asking,
+            grant,
+            definition,
+            agent,
+            own.runs,
+            unread,
+            found=found,
+            call=call,
         )
         if not own.connections_open:
             declared, connections = [], []
@@ -601,7 +645,9 @@ async def decide_contained(
         route = _route("own", own.runs, _reaches(connections, skills))
         own_tools = await _let_through(route, DAIMON_SERVER_NAME, names, call)
     except (SQLAlchemyError, ValueError, AuthorizationError):
-        return ContainedDecision({}, frozenset())
+        return ContainedDecision({}, frozenset(), undecided="read")
+    if unread.any and call is None:  # A list says what the run may use, or that it can't say.
+        return ContainedDecision({}, frozenset(), undecided="read")
     return ContainedDecision(
         {DAIMON_SERVER_NAME: own_tools},
         skills,
@@ -617,6 +663,8 @@ async def visible_identity(
 ) -> frozenset[str] | None:
     """None means ordinary; a contained run sees one live decision's allowance."""
     decision = await decide_contained(runtime, identity)
+    if decision is not None and decision.undecided is not None:
+        mark_undecided(decision.undecided)
     return None if decision is None else decision.own_tools.get(server, frozenset())
 
 

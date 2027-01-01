@@ -211,9 +211,15 @@ async def list_mcp_tools(mcp_server_url: str, bearer_token: str) -> frozenset[st
     The configured destination is the only authority; redirects are disabled.
     Both JSON and the protocol's SSE response form are accepted.
     """
-    return frozenset(
-        cast(str, tool["name"]) for tool in await read_mcp_catalogue(mcp_server_url, bearer_token)
-    )
+    return (await list_mcp_tools_and_meta(mcp_server_url, bearer_token))[0]
+
+
+async def list_mcp_tools_and_meta(
+    mcp_server_url: str, bearer_token: str
+) -> tuple[frozenset[str], dict[str, JsonValue]]:
+    """`list_mcp_tools`, and what the list says beside its tools: its pages' `_meta`."""
+    tools, meta = await _read_catalogue(mcp_server_url, bearer_token)
+    return frozenset(cast(str, tool["name"]) for tool in tools), meta
 
 
 async def read_mcp_catalogue(
@@ -224,6 +230,12 @@ async def read_mcp_catalogue(
     Same protocol and limits as `list_mcp_tools`; `bearer_token=None` sends no
     `Authorization` header. Raises `ValueError` on any refusal or malformed page.
     """
+    return (await _read_catalogue(mcp_server_url, bearer_token))[0]
+
+
+async def _read_catalogue(
+    mcp_server_url: str, bearer_token: str | None
+) -> tuple[tuple[dict[str, JsonValue], ...], dict[str, JsonValue]]:
     assert_public_https_url(mcp_server_url, what="connection URL")
     if bearer_token is not None:
         headers = mcp_headers(bearer_token)
@@ -237,6 +249,7 @@ async def read_mcp_catalogue(
             await open_mcp_session(http, mcp_server_url, headers)
             names: set[str] = set()
             listed: list[dict[str, JsonValue]] = []
+            meta: dict[str, JsonValue] = {}
             cursor: str | None = None
             seen: set[str] = set()
             for page in range(100):
@@ -260,9 +273,11 @@ async def read_mcp_catalogue(
                         raise ValueError("invalid or duplicate MCP tool")
                     names.add(name)
                     listed.append(cast(dict[str, JsonValue], tool))
+                if isinstance(said := result.get("_meta"), dict):
+                    meta.update(said)
                 following = result.get("nextCursor")
                 if following is None:
-                    return tuple(listed)
+                    return tuple(listed), meta
                 if not isinstance(following, str) or not following or following in seen:
                     raise ValueError("invalid MCP catalogue cursor")
                 seen.add(following)

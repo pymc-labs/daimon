@@ -29,6 +29,7 @@ from typing import Any, Final
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.contained_access import admitted_identity
+from daimon.adapters.mcp.middleware.listing_mark import mark_undecided
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import ProxiedApprovalRefused
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
@@ -600,6 +601,8 @@ class CapabilityGateMiddleware(Middleware):
 
             verified = await routine_privacy(self._runtime, auth)
             if verified is None:
+                if auth.contained_claim is not None:
+                    mark_undecided("place")
                 return []
             private = verified
         settings = self._runtime.settings

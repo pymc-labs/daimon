@@ -28,6 +28,7 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.gemini import DispatchCheck, DispatchFacts, GeminiManagedAgents, dispatch_facts
+from mux.drivers.gemini.core import require_compiled_fields
 from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt, FlashTransport
 from mux.drivers.gemini.mcp_auth import Binding, BoundCredential, RedactedCredential
 from mux.drivers.gemini.storage import ALL, Keys, Records
@@ -2614,8 +2615,13 @@ async def test_containment_narrows_connections_and_check_sees_refreshed_bearer(
 async def test_a_checked_request_may_hold_every_field_the_driver_writes(harness: Harness) -> None:
     edge, check, _, _, _ = harness
     ma = driver(harness)
-    tools = (ToolSpec(name="calculate", kind="custom"),)
-    spec = session_spec(await agent_for(ma, tools=tools))
+    agent = AgentSpec(
+        name="agent",
+        model=ModelRef(provider="gemini", id=FLASH_PRIMARY),
+        system="Be brief.",
+        tools=(ToolSpec(name="calculate", kind="custom"),),
+    )
+    spec = session_spec(await ma.agents.create(SCOPE, agent, key="agent"))
     session = await ma.sessions.create(SCOPE, spec, key="session")
     call: Object = {"type": "function_call", "name": "calculate", "id": "call", "arguments": {}}
     edge.responses.extend([native(status="requires_action", steps=[call]), native("i2")])
@@ -2629,6 +2635,17 @@ async def test_a_checked_request_may_hold_every_field_the_driver_writes(harness:
     await ma.events.send(SCOPE, session.ref, (failed,), key="result")
     first, second = (json.loads(body) for body in edge.posts)
     assert edge.posts == [body for _, body in check.requests]
+    assert sorted(second) == [
+        "agent",
+        "agent_config",
+        "background",
+        "environment",
+        "input",
+        "previous_interaction_id",
+        "store",
+        "system_instruction",
+        "tools",
+    ]
     assert first["agent_config"] == {"type": "antigravity", "model": "gemini-3.8-flash"}
     assert first["input"] == [
         {"type": "text", "text": "look"},
@@ -2658,6 +2675,30 @@ UNWRITTEN: dict[str, Object] = {
     "input-kind": {"input": [{"type": "document", "data": "ZG9j"}]},
     "untyped-input": {"input": [{"text": "words"}]},
     "bare-input": {"input": "words"},
+    "empty-configuration": {"agent_config": {}},
+    "no-model": {"agent_config": {"type": "antigravity"}},
+    "no-text": {"input": [{"type": "text"}]},
+    "text-a-number": {"input": [{"type": "text", "text": 5}]},
+    "no-image-kind": {"input": [{"type": "image", "data": "aW1n"}]},
+    "no-call": {"input": [{"type": "function_result", "name": "calculate", "result": "4"}]},
+    "error-in-words": {
+        "input": [
+            {
+                "type": "function_result",
+                "name": "calculate",
+                "call_id": "call",
+                "result": "4",
+                "is_error": "yes",
+            }
+        ]
+    },
+    "nested-instruction": {"system_instruction": {"parts": [{"text": "words"}]}},
+    "listed-instruction": {"system_instruction": ["words"]},
+    "nested-background": {"background": {"extra": 1}},
+    "no-background": {"background": False},
+    "nested-store": {"store": {"extra": 1}},
+    "no-store": {"store": False},
+    "nested-previous": {"previous_interaction_id": {"id": "i1"}},
 }
 
 
@@ -2696,3 +2737,116 @@ async def test_a_checked_request_holds_no_field_the_driver_does_not_write(
     (posted,) = edge.posts
     for name, value in UNWRITTEN[field].items():
         assert json.loads(posted)[name] == value
+
+
+IMAGE: Object = {"data": "aW1n", "mime_type": "image/png"}
+RESULT: Object = {"type": "function_result", "name": "calculate", "call_id": "call", "result": "4"}
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        pytest.param({"agent": {"name": "agent"}}, id="nested-agent"),
+        pytest.param({"model": [FLASH_PRIMARY]}, id="listed-model"),
+        pytest.param({"environment": ["e1"]}, id="listed-environment"),
+        pytest.param({"tools": {"type": "google_search"}}, id="bare-tool"),
+        pytest.param({"cached_content": "elsewhere"}, id="unknown"),
+        pytest.param({"generation_config": {}}, id="no-limit"),
+        pytest.param({"generation_config": {"max_output_tokens": True}}, id="limit-not-a-number"),
+        pytest.param({"generation_config": {"max_output_tokens": 5, "extra": 1}}, id="extra-limit"),
+        pytest.param(
+            {"generation_config": {"max_output_tokens": 5, "thinking_level": 1}},
+            id="level-a-number",
+        ),
+    ],
+)
+def test_a_field_the_request_cannot_be_built_with_is_refused_by_the_table_too(
+    field: Object,
+) -> None:
+    """Today the steps before the check stop these, checked or not. The table names every field,
+    so that it does not rest on them."""
+    with pytest.raises(ContainmentRefused, match="a field the driver does not write"):
+        require_compiled_fields({**direct_request(), **field})
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        pytest.param({"input": []}, id="no-input"),
+        pytest.param({"input": [{"type": "text", "text": ""}]}, id="text"),
+        pytest.param({"input": [{**IMAGE, "type": "image"}]}, id="image"),
+        pytest.param({"input": [{**IMAGE, "type": "video"}]}, id="video"),
+        pytest.param({"input": [RESULT]}, id="function-result"),
+        pytest.param({"input": [{**RESULT, "is_error": True}]}, id="failed-function"),
+        pytest.param({"generation_config": {"max_output_tokens": 5}}, id="limit-alone"),
+    ],
+)
+def test_the_table_lets_each_object_pass_as_the_driver_writes_it(field: Object) -> None:
+    require_compiled_fields({**direct_request(), **field})
+
+
+async def test_a_capped_model_request_passes_its_check_unchanged(harness: Harness) -> None:
+    edge, _, sdk, _, _ = harness
+    generation: Object = {"max_output_tokens": 5, "thinking_level": "low"}
+    capped: Object = {
+        "model": FLASH_PRIMARY,
+        "generation_config": generation,
+        "tools": [],
+        "system_instruction": "Be brief.",
+    }
+    edge.responses.append(native())
+    with dispatching(DispatchFacts("session", None, None)):
+        await sdk.create(capped)
+    assert [json.loads(body) for body in edge.posts] == [
+        {**capped, "input": [], "background": True, "store": True}
+    ]
+
+
+async def test_a_request_changed_while_its_check_waits_leaves_as_it_was_checked(
+    harness: Harness,
+) -> None:
+    edge, check, sdk, _, _ = harness
+    tools: list[JsonValue] = [{"type": "code_execution"}]
+    words: Object = {"type": "text", "text": "words"}
+    request: Object = {**direct_request(), "tools": tools, "input": [words]}
+
+    class Changing(Check):
+        """The caller's own objects change during the wait for the check's answer."""
+
+        async def request(self, final: Mapping[str, JsonValue]) -> None:
+            await super().request(final)
+            tools.append({"type": "google_search"})
+            words["text"] = "other words"
+
+    sdk.dispatch_check = changing = Changing(edge)
+    edge.responses.append(native())
+    with dispatching(DispatchFacts("session", None, None)):
+        await sdk.create(request)
+    assert check.requests == []
+    assert edge.posts == [body for _, body in changing.requests]
+    (posted,) = edge.posts
+    assert json.loads(posted)["tools"] == tools[:1]
+    assert json.loads(posted)["input"] == [{"type": "text", "text": "words"}]
+
+
+async def test_an_environment_changed_while_its_check_waits_is_made_as_it_was_checked(
+    harness: Harness,
+) -> None:
+    edge, _, sdk, _, _ = harness
+    sources: list[JsonValue] = []
+    config: Object = {"sources": sources, "network": "disabled"}
+
+    class Changing(Check):
+        """The caller's own objects change during the wait for the check's answer."""
+
+        async def environment(self, config: Mapping[str, JsonValue]) -> None:
+            await super().environment(config)
+            sources.append({"type": "repository", "source": "https://code.invalid", "target": "/"})
+
+    sdk.dispatch_check = changing = Changing(edge)
+    with dispatching(DispatchFacts("session", None, None)):
+        await sdk.create_environment(config)
+    assert len(sources) == 1
+    (posted,) = edge.environments
+    assert json.loads(posted) == {"sources": [], "network": "disabled"}
+    assert [body for _, body in changing.environments] == [posted]

@@ -17,6 +17,7 @@ from daimon.adapters.mcp.contained_access import (
     decide_contained,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.core.contained_run import UNDECIDED
 from daimon.core.mcp_hold import HELD_TOOL_ALLOWLIST
 from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import APPROVAL_TOOLS, ToolCall
@@ -336,15 +337,15 @@ _INSIDE = {
 _PURE = frozenset(
     {
         "AgentIdentity", "ConnectionTarget", "ContainedDecision", "DeclaredTarget", "FeaturePlace.of",
-        "ToolCall", "ToolError", "admits", "agent_facts", "dataclass", "contained_identity_from_claims", "datetime.now",
-        "declares_servers", "derive_agent_uuid", "has_new_own_tools", "is_record",
+        "Refused", "ToolCall", "ToolError", "admits", "agent_facts", "dataclass", "contained_identity_from_claims", "datetime.now",
+        "declares_servers", "derive_agent_uuid", "has_new_own_tools", "is_record", "mark_undecided",
         "parse_contained_claim",
         "replace", "uuid.UUID", "verified_grant",
     }
 )  # fmt: skip
 _LOCAL = frozenset(
     {
-        "_Own", "_agent_kept_elsewhere", "_connection_runs", "_declared_runs", "_let_through", "_live_connections",
+        "_Own", "_Unread", "_agent_kept_elsewhere", "_connection_runs", "_declared_runs", "_let_through", "_live_connections",
         "_live_own", "_live_skills", "_own_opens", "_reaches", "_route", "decide", "decide_contained",
         "lets", "opens", "read", "runs",
     }
@@ -718,7 +719,11 @@ _NO_STEP = frozenset(
         "timeout", "tuple", "unreached", "used", "uuid4",
     }
 )  # fmt: skip
-_NOTHING = {"return ContainedDecision({}, frozenset())", "names = frozenset[str]()"}
+_NOTHING = {
+    *(f"return ContainedDecision({{}}, frozenset(), undecided='{why}')" for why in UNDECIDED),
+    "return ContainedDecision({}, frozenset())",  # its authority ended
+    "names = frozenset[str]()",
+}
 
 
 def _steps(source: str, function: str) -> set[str]:

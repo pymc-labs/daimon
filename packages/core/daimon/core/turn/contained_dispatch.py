@@ -9,6 +9,7 @@ import hashlib
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import fields
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
@@ -19,6 +20,7 @@ from daimon.core.contained_run import (
     KindRules,
     authority,
     contained_tool_policy,
+    kind_rules,
 )
 from daimon.core.stores import contained_sessions
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -56,26 +58,39 @@ def contained_environment(name: str) -> EnvironmentSpec:
     return EnvironmentSpec(name=name, network=NetworkPolicy(mode="none"))
 
 
+def _rules_of(kind: str, narrower: KindRules | None) -> KindRules:
+    """What the kind's own rules allow, less what `narrower` does not; nothing where it has none."""
+    own = kind_rules(kind)
+    both = (own, own if narrower is None else narrower)
+    return KindRules(
+        **{
+            flag.name: all(rules is not None and getattr(rules, flag.name) for rules in both)
+            for flag in fields(KindRules)
+        }
+    )
+
+
 class ContainedDispatch:
     """The provider transport's check for one contained run (`ContainedCheck`).
 
     Only a kind whose rules say so is sent at all (`KindRules.dispatched`): a watch report is not,
-    until its own change gives this check the chat session the report is delivered in."""
+    until its own change gives this check the chat session the report is delivered in. The
+    rules are those of the run's own kind; `rules` can only take from them."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
         settings: Settings,
         *,
-        rules: KindRules,
         hold: ContainedHold,
         secret: bytes,
         owner_gate: SharedGate,
         slot: Slot,
+        rules: KindRules | None = None,
     ) -> None:
         self._sessionmaker, self._settings, self._secret = sessionmaker, settings, secret
         self.owner_gate, self._slot = owner_gate, slot
-        self._rules, self.hold, self._run = rules, hold, hold.run
+        self._rules, self.hold, self._run = _rules_of(hold.run.kind, rules), hold, hold.run
         self._replaces: str | None = None
         # Inside a block of `replacing`, also once its announcement was used.
         self._announcing = False
@@ -131,8 +146,8 @@ class ContainedDispatch:
 
     async def request(self, final: Mapping[str, JsonValue]) -> None:
         with self._checking(str(self._run.id)):
-            facts, held = self._facts(), self.hold.current()
-            surface = self._tools(facts, held.grant, final.get("tools"))
+            facts, held, listed = self._facts(), self.hold.current(), self.hold.listed
+            surface = self._tools(facts, held.grant, listed, final.get("tools"))
             if final.get("agent") != held.agent:
                 raise self._refused(facts.session_id, "agent")
             if facts.environment_id is None or final.get("environment") != facts.environment_id:
@@ -153,7 +168,7 @@ class ContainedDispatch:
                 ):
                     raise self._refused(facts.session_id, "the run already sent its request")
                 # What was compared above is what the run is still held to.
-                if self.hold.verified is not held:
+                if self.hold.verified is not held or self.hold.listed is not listed:
                     raise self._refused(facts.session_id, "the grant changed")
                 # Here, so that a log that fails undoes the note as any refusal does.
                 log.info(
@@ -251,9 +266,14 @@ class ContainedDispatch:
         await self.owner_gate.check(db)
 
     def _tools(
-        self, facts: DispatchFacts, grant: ContainedGrant, tools: JsonValue
+        self,
+        facts: DispatchFacts,
+        grant: ContainedGrant,
+        listed: frozenset[str] | None,
+        tools: JsonValue,
     ) -> list[tuple[str, list[str]]]:
-        """The granted surface, when `tools` is exactly that; the stand-in when it is empty."""
+        """What of the grant the run can use now, when `tools` is exactly the grant; the
+        stand-in when it is empty."""
         policy = contained_tool_policy(grant)
         if not policy:
             if not self._rules.stand_in or tools != [NO_TOOLS_TOOL]:
@@ -281,6 +301,10 @@ class ContainedDispatch:
                 raise self._refused(facts.session_id, "tools")
             if not self._bears(headers, grant):
                 raise self._refused(facts.session_id, "credential")
+            if name == native_server_name(DAIMON_SERVER_NAME):
+                if listed is None:
+                    raise self._refused(facts.session_id, "credential")
+                allowed = [tool for tool in allowed if tool in listed]
             surface.append((name, allowed))
         return sorted(surface)
 

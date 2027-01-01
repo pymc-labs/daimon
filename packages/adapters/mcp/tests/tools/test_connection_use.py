@@ -22,6 +22,7 @@ from daimon.adapters.mcp.contained_access import (
     ContainedDecision,
     _live_connections,  # pyright: ignore[reportPrivateUsage]
     _live_own,  # pyright: ignore[reportPrivateUsage]
+    _Unread,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
@@ -482,6 +483,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         definition,
         provider_agent(AGENT, scene.turns.tenant.id),
         _use_tool,
+        _Unread(),
         found=dict(grant.servers),
     )
     if state in {"extension_only_with_override", "extension_overlap_with_override"}:
@@ -524,6 +526,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
             definition,
             provider_agent(AGENT, scene.turns.tenant.id),
             _use_tool,
+            _Unread(),
             found=dict(grant.servers),
         ) == ([], [])
     if state in {"change_default_ask", "change_without_row"}:
@@ -583,6 +586,7 @@ async def test_a_contained_watch_never_reaches_github_through_the_app(
         definition,
         provider_agent(AGENT, scene.turns.tenant.id),
         _use_tool,
+        _Unread(),
         found=dict(grant.servers),
     )
     assert [target.connector.key for target in found] == declared
@@ -649,6 +653,7 @@ async def test_a_connections_tool_is_offered_only_where_its_call_runs(
         definition,
         provider_agent(AGENT, scene.turns.tenant.id),
         _use_tool,
+        _Unread(),
         found=dict(grant.servers),
     )
     caller = caller_of(deps, runtime.settings.tool_safety, asking)
@@ -677,7 +682,7 @@ async def test_a_run_nobody_attends_is_left_no_tool_that_asks_first(scene: Scene
         binding=RunIdentity("future_step", uuid.uuid4(), tenant, ana, AGENT, "discord", DM),
     )  # fmt: skip
     agent = ma_agent(id=AGENT, name="Analyst", tenant_id=tenant)
-    own = await _live_own(runtime, identity, asking, grant, agent, "selfhosted")
+    own = await _live_own(runtime, identity, asking, grant, agent, "selfhosted", _Unread())
     assert (own.names, own.connections_open) == (frozenset({"now"}), True)
 
 
@@ -1382,6 +1387,7 @@ async def test_a_contained_read_refuses_a_tool_first_seen_as_a_change(scene: Sce
             AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model")),
             provider_agent(AGENT, scene.turns.tenant.id),
             _use_tool,
+            _Unread(),
             found=dict(grant.servers),
         )
         assert target.tools == {"close_issue"}

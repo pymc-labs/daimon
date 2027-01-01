@@ -6,10 +6,10 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 
 from daimon.core.agent_record_ids import is_record
 from daimon.core.ma_identity import derive_agent_uuid
@@ -24,6 +24,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 MAX_GRANT_BYTES = 65536
+
+type Undecided = Literal["grant", "run", "turn", "place", "agent", "read"]
+"""Why the server could not say what a contained run may use now: its grant, its fire, its live
+turn or private place, or its agent was not found, or a read failed."""
+UNDECIDED: Final[frozenset[str]] = frozenset(get_args(Undecided.__value__))
+LISTING_UNDECIDED: Final = "daimon/undecided"
+"""The `_meta` key of a tool list that answers with an `Undecided`, and then names no tool. A list
+without it is what the run may use, also when that is nothing."""
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
@@ -561,6 +569,11 @@ def contained_tool_policy(run: ContainedGrant) -> dict[str, list[str]]:
     return policy
 
 
+def outside_grant(grant: ContainedGrant, server: str, tools: Collection[str]) -> frozenset[str]:
+    """Those of `tools` that the run was not granted on `server`; all, on one it was not."""
+    return frozenset(tools) - frozenset(contained_tool_policy(grant).get(server, ()))
+
+
 def admits(
     grant: ContainedGrant,
     live: Mapping[str, frozenset[str]],
@@ -568,11 +581,12 @@ def admits(
     tool: str,
 ) -> bool:
     """The frozen grant may only remove a tool from the live turn's allowance."""
-    frozen = frozenset(contained_tool_policy(grant).get(server, ()))
-    return tool in frozen and tool in live.get(server, frozenset())
+    return not outside_grant(grant, server, {tool}) and tool in live.get(server, frozenset())
 
 
 __all__ = [
+    "LISTING_UNDECIDED",
+    "UNDECIDED",
     "ContainedClaim",
     "ContainedGrant",
     "ContainedRun",
@@ -580,12 +594,14 @@ __all__ = [
     "KeptElsewhere",
     "KindRules",
     "RunIdentity",
+    "Undecided",
     "authority",
     "admits",
     "declares_servers",
     "definition_now",
     "contained_tool_policy",
     "kind_rules",
+    "outside_grant",
     "parse_contained_claim",
     "verified_grant",
 ]

@@ -57,15 +57,15 @@ _MEMBERSHIP: Final = Operation(agent="", server="connections", server_url="", li
 
 async def _spaces_now(
     sessions: Sessions, person: Person, now: datetime
-) -> frozenset[uuid.UUID] | None:
-    """`spaces_of`; None where nobody can say for now, as while the stored facts are renewed."""
+) -> frozenset[uuid.UUID] | Unreadable | None:
+    """`spaces_of`; None while the stored facts are renewed, `Unreadable` where a read failed."""
     decision = await decide_operation(
         sessions, of_personal(person.tenant_id, person=person.account_id), _MEMBERSHIP,
         clock=lambda: now,
     )  # fmt: skip
-    if isinstance(decision, Unreadable) or (
-        isinstance(decision, Placed) and decision.reason == STALE
-    ):
+    if isinstance(decision, Unreadable):
+        return decision
+    if isinstance(decision, Placed) and decision.reason == STALE:
         return None
     if not isinstance(decision, Placed) or decision.classification != "private":
         return frozenset()
@@ -82,7 +82,8 @@ async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozen
     """The Spaces the person belongs to. `Placed.spaces` names those whose member role they
     hold (the workspace's own where it names no Space), read in the person's own place.
     Off, Unplaced and Unreadable are no Space at all."""
-    return await _spaces_now(sessions, person, now) or frozenset()
+    spaces = await _spaces_now(sessions, person, now)
+    return spaces if isinstance(spaces, frozenset) else frozenset()
 
 
 async def on_the_team_in(session: AsyncSession, person: Person) -> bool:
@@ -141,8 +142,8 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
 
 async def _reaching(
     sessions: Sessions, person: Person, shares: Sequence[ShareRow], now: datetime
-) -> tuple[list[ShareRow], bool]:
-    """Which of the shares name the person, and whether their Spaces could not be read.
+) -> tuple[list[ShareRow], frozenset[uuid.UUID] | Unreadable | None]:
+    """Which of the shares name the person, and their Spaces as `_spaces_now` says them.
     Spaces and the team are asked only when a share needs them."""
     spaces = (
         await _spaces_now(sessions, person, now)
@@ -152,14 +153,15 @@ async def _reaching(
     team = any(share.audience == "everyone" for share in shares) and await on_the_team(
         sessions, person
     )
+    known = spaces if isinstance(spaces, frozenset) else frozenset[uuid.UUID]()
     named = [
         share
         for share in shares
         if (share.audience == "everyone" and team)
         or (share.audience == "person" and share.person_id == person.account_id)
-        or (share.audience == "space" and share.space_id in (spaces or ()))
+        or (share.audience == "space" and share.space_id in known)
     ]
-    return named, spaces is None
+    return named, spaces
 
 
 def _named_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
@@ -266,10 +268,12 @@ async def set_space_entry(
 @dataclass(frozen=True, slots=True)
 class Reached:
     """What a person reaches. `spaces_unread`: something here is shared with a Space, and nobody
-    can say for now which Spaces the person belongs to. It says nothing of what they would have."""
+    can say for now which Spaces the person belongs to. It says nothing of what they would have.
+    `spaces_failed`: because a read failed, not because the stored facts are being renewed."""
 
     reaches: tuple[Reach, ...]
     spaces_unread: bool
+    spaces_failed: bool
 
 
 async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tuple[Reach, ...]:
@@ -287,7 +291,7 @@ async def reached(sessions: Sessions, person: Person, *, now: datetime) -> Reach
             session, tenant_id=person.tenant_id, account_id=person.account_id
         )
     of_connections = [share for share in shares if share.connection_id is not None]
-    reaching, unread = await _reaching(sessions, person, of_connections, now)
+    reaching, spaces = await _reaching(sessions, person, of_connections, now)
     found = [
         Reach(
             conn,
@@ -307,7 +311,8 @@ async def reached(sessions: Sessions, person: Person, *, now: datetime) -> Reach
             else r
             for r in mine
         ]
-    return Reached(tuple(mine), unread)
+    failed = isinstance(spaces, Unreadable)
+    return Reached(tuple(mine), spaces_unread=failed or spaces is None, spaces_failed=failed)
 
 
 async def agents_shared(

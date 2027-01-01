@@ -12,7 +12,7 @@ there to answer a card.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
@@ -40,7 +40,7 @@ from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.turn_origins import read_execution_origin
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import ToolSafetyPolicy, ToolVerdict
 from daimon.core.workflows.agent_step import StepLimits, running_action_limits, running_step_limits
 from daimon.core.workflows.connected import turn_of_run
 from fastmcp.server.dependencies import get_access_token
@@ -242,12 +242,18 @@ def reader_of(deps: CallDeps, asking: Asking | None) -> ByAgent | None:
     return ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
 
 
-def caller_of(deps: CallDeps, policy: ToolSafetyPolicy, asking: Asking) -> ByAgent:
+def caller_of(
+    deps: CallDeps,
+    policy: ToolSafetyPolicy,
+    asking: Asking,
+    *,
+    said: Callable[[ToolVerdict], None] | None = None,
+) -> ByAgent:
     """Who uses a connection in the agent's running turn, under the rules of its step, if it runs
-    one: the same for a list and for the call."""
+    one: the same for a list and for the call. `said` is `inner_verdict`'s."""
     step = asking.step
     verdict = inner_verdict(
-        deps.upstream.sessions, policy if step is None else step.policy, asking.turn
+        deps.upstream.sessions, policy if step is None else step.policy, asking.turn, said=said
     )
     if step is not None and step.approved:
         verdict = _said_yes(verdict, step.approved)
