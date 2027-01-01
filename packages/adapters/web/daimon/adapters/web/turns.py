@@ -166,6 +166,11 @@ def _attended(wake: ContinuationReason | None, queued: TaskContinuationRow | Non
     return None if wake is None else reason_attended(wake)
 
 
+def _target_name(wake: TaskContinuationRow | ContinuationRequest, current: str | None) -> str:
+    """The agent a wake is for, told apart from `current`: two agents can share a name."""
+    return "another agent" if wake.target_name == current else wake.target_name
+
+
 class WebTurns:
     """The web process's running turns: their streams, stop switches and slots."""
 
@@ -378,7 +383,14 @@ class WebTurns:
             )
 
         refusals = _WAKE_REFUSALS if queued is not None else ()
-        lifecycle = self.lifecycles[thread.id] = WebTurnLifecycle(stream, save)
+
+        async def close_call() -> None:
+            if call_id is not None:
+                await self.controls.close_unrun(call_id, thread.id)
+
+        lifecycle = self.lifecycles[thread.id] = WebTurnLifecycle(
+            stream, save, before_end=close_call
+        )
         cancel = self._cancels[thread.id] = asyncio.Event()
         try:
             if queued is None:
@@ -450,8 +462,7 @@ class WebTurns:
                 capture_exception_with_scope(exc)
                 await self._end(lifecycle, "done", failed(exc))
         finally:
-            if call_id is not None:
-                await self.controls.close_unrun(call_id, thread.id)
+            await close_call()  # for a turn that broke before its end was saved
             self._cancels.pop(thread.id, None)
             self.lifecycles.pop(thread.id, None)
             await stream.close()
@@ -522,10 +533,21 @@ class WebTurns:
             if queued is not None:
                 raise
             tried, name, closed = await self._tried(person, principal, thread)
-            if seen is not None and tried is not None and tried != seen:
-                card = nobody() if closed else not_read(name)
+            meant = seen if follow_up is None else follow_up.target_ma_agent_id
+            if meant is not None and tried is not None and tried != meant:
+                if closed:
+                    card = nobody()
+                elif follow_up is None:
+                    card = not_read(name)
+                else:
+                    changed = ResponderChanged(
+                        target_name=_target_name(follow_up, name),
+                        current_name=name or "another agent",
+                        reason=follow_up.reason,
+                    )
+                    card = not_run(changed.message)
             else:
-                admin = principal.role is Role.ADMIN and tried is not None
+                admin = principal.role is Role.ADMIN and tried is not None and not closed
                 card = refusal_for(err, agent=name, agent_id=tried, admin=admin)
             await lifecycle.finish("done", card=card)
             return
@@ -652,8 +674,8 @@ class WebTurns:
                 agent = await open_agent(
                     self.deps, self.agents, tried, person=now[0], principal=now[1]
                 )
-        except anthropic.APIError:
-            log.info("web.refusal.agent_unknown")
+        except anthropic.APIError as err:
+            log.info("web.refusal.agent_unknown", causes=backend_refusal_causes(err))
             return tried, None, False  # the provider is away; the refusal says "This agent"
         name = None if agent is None or read is None else agent.name
         return tried, name, agent is None
@@ -666,8 +688,7 @@ class WebTurns:
         check_wake_responder(
             reason=wake.reason,
             target_ma_agent_id=wake.target_ma_agent_id,
-            # Two agents can share a name.
-            target_name="another agent" if wake.target_name == current else wake.target_name,
+            target_name=_target_name(wake, current),
             admitted_ma_agent_id=str(admission.agent.id),
             admitted_name=current,
         )

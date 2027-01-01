@@ -735,15 +735,31 @@ async def test_a_visitor_is_answered_only_by_an_agent_they_were_invited_to(
     assert rig.ran == ran
 
 
-async def test_a_bound_chat_still_refuses_a_send_on_its_own_agent(rig: Rig) -> None:
-    thread = await rig.thread(OLD, bound_to=OLD)
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [(OLD, None), (OLD, OLD), (NOW, OLD)],
+    ids=["older page", "its own agent", "bound anew by hand"],
+)
+async def test_a_bound_chat_still_refuses_a_send_on_its_own_agent(
+    rig: Rig, stored: str, shown: str | None
+) -> None:
+    thread = await rig.thread(stored, bound_to=OLD)
     await rig.grant(OLD, web=False)
     res = await (await rig.client()).post(
         f"/api/chat/sessions/{thread.id}/messages",
-        json={"id": str(uuid.uuid4()), "content": "hello"},
+        json={"id": str(uuid.uuid4()), "content": "hello", "agent_id": shown},
     )
     assert (res.status_code, res.json()["detail"]) == (403, "This agent isn't available to you.")
     assert rig.ran == [] and await rig.said(thread.id) == []
+
+
+async def test_a_bound_chat_asks_access_to_the_agent_it_shows(rig: Rig) -> None:
+    """Not to `old-agent`, which answered last and is closed."""
+    thread = await rig.thread(OLD, bound_to=NOW)
+    await rig.grant(OLD, web=False)
+    assert (await rig.shown(thread.id))["session"]["agent"]["id"] == NOW
+    assert (await rig.send(thread.id, agent_id=NOW))["content"] == AGENT_TEXT
+    assert rig.ran == [NOW]
 
 
 @pytest.mark.parametrize("ordinary", [True, False], ids=["bound chat", "report's chat"])
@@ -787,6 +803,70 @@ async def test_an_answered_card_carries_on_only_as_the_agent_that_asked(
     assert rig.ran == [NOW]
 
 
+async def _on_openai(rig: Rig, agent_id: str) -> None:
+    """The agent runs on OpenAI from now on, which has no key here unless the test gives one."""
+    async with rig.factory.begin() as db:
+        await agent_backends.put_revision(
+            db,
+            tenant_id=rig.ws.tenant_id,
+            agent_id=rig.uuid_of(agent_id),
+            local=1,
+            backend="openai",
+            model="gpt-6-astra",
+            digest="d",
+            previous_local=None,
+            agent_name=NAMES[agent_id],
+            preview_digest="p",
+        )
+
+
+async def _out_of_credit(rig: Rig) -> None:
+    async with rig.factory.begin() as db:
+        await spend_allowances.create_allowance(
+            db,
+            tenant_id=rig.ws.tenant_id,
+            subject_kind="person",
+            subject_id=str(rig.ws.person.id),
+            agent_id=None,
+            amount_usd=Decimal(0),
+            window="month",
+            starts_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+
+
+@pytest.mark.parametrize("may_use", [True, False])
+@pytest.mark.parametrize("why", ["not set up", "out of credit"])
+@CARDS
+async def test_an_answered_card_says_it_did_not_run_when_the_agent_now_is_refused(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, card: MakeCard, why: str, may_use: bool
+) -> None:
+    """Even to an admin, who is offered no way back for an agent they didn't ask."""
+    await make_admin(rig.factory, rig.ws.person)
+    monkeypatch.delenv(DEFAULT_KEY_ENV["openai"], raising=False)
+    rig.turns = rig.build(tools=True)
+    thread = await rig.thread(OLD)
+    made = await card(rig, thread)
+    await (_on_openai(rig, NOW) if why == "not set up" else _out_of_credit(rig))
+    await rig.grant(NOW, web=may_use)
+    carried = await _press(rig, thread, *made)
+    assert _words(carried) == (NOT_RUN if may_use else NOBODY)
+    assert carried["card"].get("action") is None
+    assert (rig.ran, rig.sent, rig.called) == ([], [], [])
+
+
+@pytest.mark.parametrize(("may_use", "action"), [(True, "switch_back_to_claude"), (False, None)])
+async def test_an_agent_closed_on_the_web_offers_no_way_back(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, may_use: bool, action: str | None
+) -> None:
+    await make_admin(rig.factory, rig.ws.person)
+    monkeypatch.delenv(DEFAULT_KEY_ENV["openai"], raising=False)
+    await _on_openai(rig, NOW)
+    await rig.grant(NOW, web=may_use)
+    refused = await rig.send((await rig.thread(NOW)).id, agent_id=NOW)
+    assert refused["card"].get("action") == action
+    assert (rig.ran, rig.sent) == ([], [])
+
+
 NOT_RUN_BY_OLD = (
     "This did not go on.",
     "Work here was queued for current-agent, but old-agent answers here now.",
@@ -824,6 +904,18 @@ async def _call_row(rig: Rig, card_id: str) -> tuple[str, str | None]:
         )
     assert row is not None
     return row.status, row.outcome
+
+
+async def _waits_for(rig: Rig, holder: int) -> bool:
+    """One transaction waits for a row that the connection `holder` has locked."""
+    async with rig.factory() as db:
+        found = await db.scalar(
+            text(
+                "SELECT count(*) FROM pg_stat_activity WHERE :holder = ANY(pg_blocking_pids(pid))"
+            ),
+            {"holder": holder},
+        )
+    return found == 1
 
 
 async def _show_card(rig: Rig, thread: WebThreadRow, card_id: str) -> uuid.UUID:
@@ -890,6 +982,36 @@ async def test_an_approval_whose_turn_cannot_start_is_closed(rig: Rig) -> None:
     assert rig.called == [("publish_second", rig.uuid_of(NOW))]
 
 
+async def test_a_call_that_never_ran_is_closed_before_the_browser_hears_the_end(rig: Rig) -> None:
+    """The browser reads the chat again at `done`. The close waits for a row held here."""
+    rig.turns = rig.build(tools=True)
+    thread = await rig.thread(OLD)
+    card_id, yes = await _call_card(rig, thread)
+    await _show_card(rig, thread, card_id)
+    client, row = await rig.client(), uuid.UUID(card_id.removeprefix("hcc:"))
+    held, holder = rig.factory(), 0
+
+    async def hold() -> None:
+        nonlocal holder
+        await held.execute(
+            text("SELECT 1 FROM host_call_cards WHERE id=:id FOR UPDATE"), {"id": row}
+        )
+        holder = await held.scalar(text("SELECT pg_backend_pid()")) or 0
+
+    async with held:
+        rig.meanwhile = hold
+        pressing = asyncio.create_task(
+            client.post(f"/api/chat/sessions/{thread.id}/cards/{card_id}", json=yes)
+        )
+        assert await eventually(lambda: _waits_for(rig, holder))
+        stream = rig.turns.streams.get(thread.id)
+        assert stream is not None and not stream.closed
+        assert "done" not in [event["type"] for _, event in stream._events]  # pyright: ignore[reportPrivateUsage]
+    assert _words(sse_frames((await pressing).text)[-1][1]["message"]) == NOT_RUN
+    assert await _card(rig, thread) == CLOSED_CARD
+    await turn_ended(rig.turns, str(thread.id))
+
+
 @pytest.mark.parametrize("times", [1, 2], ids=["cancelled once", "cancelled twice"])
 @pytest.mark.parametrize("during", ["its claim", "the card's write"])
 async def test_a_cancelled_press_leaves_no_approval_open(rig: Rig, during: str, times: int) -> None:
@@ -911,19 +1033,8 @@ async def test_a_cancelled_press_leaves_no_approval_open(rig: Rig, during: str, 
         await held.execute(text(f"SELECT 1 FROM {table} WHERE id=:id FOR UPDATE"), {"id": row})
         holder = await held.scalar(text("SELECT pg_backend_pid()"))
 
-        async def waits() -> bool:
-            async with rig.factory() as db:
-                found = await db.scalar(
-                    text(
-                        "SELECT count(*) FROM pg_stat_activity"
-                        " WHERE :holder = ANY(pg_blocking_pids(pid))"
-                    ),
-                    {"holder": holder},
-                )
-            return found == 1
-
         pressing = asyncio.create_task(client.post(path + first, json=yes))
-        assert await eventually(waits)
+        assert await eventually(lambda: _waits_for(rig, holder))
         for _ in range(times):
             pressing.cancel()
             await _call_row(rig, first)  # the press takes the cancellation meanwhile
@@ -1396,17 +1507,7 @@ async def test_a_message_refused_for_who_answers_never_reaches_a_later_agent(
 async def test_a_message_refused_for_its_cost_says_first_that_another_agent_answers(
     rig: Rig,
 ) -> None:
-    async with rig.factory.begin() as db:
-        await spend_allowances.create_allowance(
-            db,
-            tenant_id=rig.ws.tenant_id,
-            subject_kind="person",
-            subject_id=str(rig.ws.person.id),
-            agent_id=None,
-            amount_usd=Decimal(0),
-            window="month",
-            starts_at=datetime.now(UTC) - timedelta(minutes=1),
-        )
+    await _out_of_credit(rig)
     thread = await rig.thread(OLD)
     assert _words(await rig.send(thread.id, agent_id=OLD)) == NOT_READ
     again = await rig.send(thread.id, agent_id=NOW)
@@ -1504,7 +1605,7 @@ async def test_a_page_from_before_the_release_sends_to_the_agent_its_chat_has_st
     ("closed", "refusal"),
     [
         (False, (409, "This chat has another agent now. Reload the page.")),
-        (True, (403, "This agent isn't available to you.")),
+        (True, (409, "This chat has another agent now. Reload the page.")),
     ],
     ids=["another answers now", "another answers now, and the stored one is closed"],
 )
@@ -1513,19 +1614,7 @@ async def test_a_page_from_before_the_release_never_reaches_another_agent(
 ) -> None:
     """It names no agent, so it means the stored one, `old-agent`; `current-agent` answers."""
     await make_admin(rig.factory, rig.ws.person)
-    async with rig.factory.begin() as db:
-        await agent_backends.put_revision(
-            db,
-            tenant_id=rig.ws.tenant_id,
-            agent_id=rig.uuid_of(NOW),
-            local=1,
-            backend="openai",
-            model="gpt-6-astra",
-            digest="d",
-            previous_local=None,
-            agent_name=NAMES[NOW],
-            preview_digest="p",
-        )
+    await _on_openai(rig, NOW)
     thread = await rig.thread(OLD)
     await rig.grant(OLD, web=not closed)
     client, path = await rig.client(), f"/api/chat/sessions/{thread.id}"
@@ -1612,19 +1701,7 @@ async def test_a_provider_refusal_names_the_agent_only_to_who_may_see_it(
         rig.meanwhile = lambda: rig.default(NAMES[OLD])
     monkeypatch.setenv(DEFAULT_KEY_ENV["openai"], "test-key")
     await rig.grant(NOW, web=may_see)
-    async with rig.factory.begin() as db:
-        await agent_backends.put_revision(
-            db,
-            tenant_id=rig.ws.tenant_id,
-            agent_id=rig.uuid_of(NOW),
-            local=1,
-            backend="openai",
-            model="gpt-6-astra",
-            digest="d",
-            previous_local=None,
-            agent_name=NAMES[NOW],
-            preview_digest="p",
-        )
+    await _on_openai(rig, NOW)
     title, _, _ = _words(await rig.send((await rig.thread(OLD)).id, agent_id=NOW))
     assert rig.meanwhile is None
     who = "current-agent" if may_see else "This agent"
@@ -1639,19 +1716,7 @@ async def test_switch_back_acts_only_on_the_agent_its_card_is_about(
     await make_admin(rig.factory, rig.ws.person)
     monkeypatch.delenv(DEFAULT_KEY_ENV["openai"], raising=False)
     for agent_id in (NOW, OLD):
-        async with rig.factory.begin() as db:
-            await agent_backends.put_revision(
-                db,
-                tenant_id=rig.ws.tenant_id,
-                agent_id=rig.uuid_of(agent_id),
-                local=1,
-                backend="openai",
-                model="gpt-6-astra",
-                digest="d",
-                previous_local=None,
-                agent_name=NAMES[agent_id],
-                preview_digest="p",
-            )
+        await _on_openai(rig, agent_id)
     thread = await rig.thread(NOW)
     card = (await rig.send(thread.id))["card"]
     assert (card["action"], card["agent_id"]) == ("switch_back_to_claude", NOW)

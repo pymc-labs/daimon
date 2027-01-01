@@ -21,7 +21,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.caller import WebCaller, groups_of, requires, viewer_of
-from daimon.adapters.web.chat import chattable_agents
+from daimon.adapters.web.chat import chattable_agents, read_now
 from daimon.adapters.web.chat_json import agent_json
 from daimon.adapters.web.directory import chattable
 from daimon.adapters.web.faces import avatars_of
@@ -534,6 +534,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
                 thread = None
         if thread is None:
             raise service.Refused("Try again in a moment.")
+        thread = await read_now(runtime, caller, thread)
         agent = next((a for a in agents if a.id == thread.agent_id), None)
         avatars = await avatars_of(runtime, person.tenant_id, [agent] if agent else [])
         return {

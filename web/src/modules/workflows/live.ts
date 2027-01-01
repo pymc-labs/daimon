@@ -7,7 +7,7 @@ import type { Msg } from "@/modules/chat/types"
 import { send, useThread } from "@/modules/chat/turns"
 import { getDraft, type DraftEditor } from "./api"
 import { diff } from "./spec"
-import type { Spec } from "./types"
+import type { Spec, WorkflowChat } from "./types"
 
 export const EDIT_TOOL = "edit_workflow_draft"
 
@@ -23,7 +23,8 @@ export const changedNodes = (base: Spec | null, next: Spec) =>
 
 export type TurnEdit = { nodes: string[]; undo?: () => void }
 
-export function useLiveDraft(wfId: string, editor: DraftEditor, spec: Spec, sid: string | undefined, selected: string | null) {
+export function useLiveDraft(wfId: string, editor: DraftEditor, spec: Spec, chat: WorkflowChat | undefined, selected: string | null) {
+  const sid = chat?.session_id
   const qc = useQueryClient()
   const t = useThread(sid)
   const live = useRef({ spec, selected, last: "" })
@@ -80,5 +81,5 @@ export function useLiveDraft(wfId: string, editor: DraftEditor, spec: Spec, sid:
     prepare: async () => { await editor.settle(); before.current = live.current.spec },
     context: () => ({ selected_node: live.current.selected }),
   }
-  return { flash, edits, opts, ask: (text: string) => { if (sid) void send(qc, sid, text, [], opts) } }
+  return { flash, edits, opts, ask: (text: string) => { if (chat) void send(qc, chat.session_id, text, [], { ...opts, agent: chat.agent.id }) } }
 }

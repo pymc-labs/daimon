@@ -48,11 +48,18 @@ SaveReply = Callable[
 
 class WebTurnLifecycle(TurnLifecycle):
     def __init__(
-        self, stream: TurnStream, save: SaveReply, *, clock: Callable[[], float] = time.monotonic
+        self,
+        stream: TurnStream,
+        save: SaveReply,
+        *,
+        before_end: Callable[[], Awaitable[None]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.stream = stream
         self.reply_id = stream.reply_id = uuid.uuid4()
         self._save = save
+        # What must be saved before the browser hears that the turn ended, and reads the chat.
+        self._before_end = before_end
         self._clock = clock
         self._started = clock()
         self._state = TurnState()
@@ -206,6 +213,8 @@ class WebTurnLifecycle(TurnLifecycle):
         else:
             await self.stream.publish({"type": "card", "card": card.model_dump(mode="json")})
         self.finished = True
+        if self._before_end is not None:
+            await self._before_end()
         row = await self._save(
             self.reply_id, view, status, card, self.elapsed_ms, self.files, self.cost_usd
         )

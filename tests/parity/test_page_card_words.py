@@ -3,6 +3,7 @@ model runs the agent: which page, and who can open it. Never the call's raw argu
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Callable
@@ -108,7 +109,10 @@ async def _hosted_web(card: PostedCard) -> object:
     shown: list[Any] = []
     reply = _web_reply(shown)
     cards = WebControlCards(
-        cast(Any, None), cast(Any, SimpleNamespace(sessionmaker=None)), lambda _: reply
+        cast(Any, None),
+        cast(Any, SimpleNamespace(sessionmaker=None)),
+        lambda _: reply,
+        asyncio.create_task,
     )
     await cards.raise_card(web_control_notice(card, thread_id=_TURN))
     return shown[0].model_dump(mode="json")

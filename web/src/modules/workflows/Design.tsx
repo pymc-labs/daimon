@@ -36,7 +36,7 @@ export function Design({ wf }: { wf: Workflow }) {
   const validation = useMemo(() => draft?.validation ?? validate(spec), [draft, spec])
   const changed = useMemo(() => new Set((draft?.changes ?? []).map((c) => c.node).filter((n): n is string => !!n)), [draft])
   const n = node ? spec.nodes[node] : undefined
-  const live = useLiveDraft(wf.id, editor, spec, chat?.session_id, node || null)
+  const live = useLiveDraft(wf.id, editor, spec, chat, node || null)
   // "Describe it" arrives with the first message: send it once the thread exists.
   useEffect(() => {
     if (!first.current || !chat || !draft) return

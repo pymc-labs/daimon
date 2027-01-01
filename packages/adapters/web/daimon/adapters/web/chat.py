@@ -275,16 +275,32 @@ async def post_message(
     return sse_response(stream, viewer_of(runtime, caller))
 
 
+async def read_now(runtime: WebRuntime, caller: WebCaller, thread: WebThreadRow) -> WebThreadRow:
+    """The chat as it is read: with the agent that answers now, or the one that answered
+    last when that is gone, is not open to this person, or can't be asked for."""
+    if runtime.turns is None:
+        return thread
+    async with runtime.sessionmaker() as db:
+        principal = await caller.principal(db)
+    deps, person = runtime.turns.deps, caller.person
+    with suppress(anthropic.APIError):
+        now = await answering_id(
+            deps, runtime.agents, person=person, principal=principal, thread=thread
+        )
+        if now is not None and now != thread.agent_id:
+            agent = await open_agent(deps, runtime.agents, now, person=person, principal=principal)
+            return thread if agent is None else answered_by(thread, agent)
+    return thread
+
+
 def chat_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/chat")
 
     def turns() -> WebTurns:
         return turns_of(runtime)
 
-    async def chattable(
-        caller: WebCaller, *, only: str | None = None
-    ) -> list[BetaManagedAgentsAgent]:
-        return await chattable_agents(runtime, caller, only=only)
+    async def chattable(caller: WebCaller) -> list[BetaManagedAgentsAgent]:
+        return await chattable_agents(runtime, caller)
 
     async def thread_of(db: AsyncSession, caller: WebCaller, session_id: uuid.UUID) -> WebThreadRow:
         thread = await chat_store.get_thread(db, person_id=caller.person.id, thread_id=session_id)
@@ -292,47 +308,30 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             raise _not_found()
         return thread
 
+    async def open_now(caller: WebCaller, thread: WebThreadRow) -> BetaManagedAgentsAgent | None:
+        """The agent that answers the chat now, if it is open to this person."""
+        async with runtime.sessionmaker() as db:
+            principal = await caller.principal(db)
+        return await agent_now(
+            turns().deps, runtime.agents, person=caller.person, principal=principal, thread=thread
+        )
+
     async def controlled(
         caller: WebCaller, session_id: uuid.UUID, *, seen: str | None = None
     ) -> tuple[WebThreadRow, BetaManagedAgentsAgent]:
         """The chat and the one agent its controls act on: the one that answers now. Refused
         (403) when there is none for this person, and (409) when it is not the one they were
-        shown, `seen`. A page from before the release names none: it means the stored agent,
-        which must be open to the person as it always had to be."""
+        shown, `seen`. A page from before the release names none: it means the stored agent."""
         async with runtime.sessionmaker() as db:
             thread = await thread_of(db, caller, session_id)
-            principal = await caller.principal(db)
-        if seen is None and not await chattable(caller, only=thread.agent_id):
-            raise HTTPException(status_code=403, detail=CLOSED_LINE)
-        agent = await agent_now(
-            turns().deps, runtime.agents, person=caller.person, principal=principal, thread=thread
-        )
+        agent = await open_now(caller, thread)
         if agent is None:
-            raise HTTPException(status_code=403, detail=NOBODY_LINE)
+            raise HTTPException(status_code=403, detail=NOBODY_LINE if seen else CLOSED_LINE)
         if seen is None and agent.id != thread.agent_id:
             raise HTTPException(status_code=409, detail=RELOAD_LINE)
         if (line := changed_line(seen, agent.id)) is not None:
             raise HTTPException(status_code=409, detail=line)
         return thread, agent
-
-    async def read_now(caller: WebCaller, thread: WebThreadRow) -> WebThreadRow:
-        """The chat as it is read: with the agent that answers now, or the one that answered
-        last when that is gone, is not open to this person, or can't be asked for."""
-        if runtime.turns is None:
-            return thread
-        async with runtime.sessionmaker() as db:
-            principal = await caller.principal(db)
-        deps, person = runtime.turns.deps, caller.person
-        with suppress(anthropic.APIError):
-            now = await answering_id(
-                deps, runtime.agents, person=person, principal=principal, thread=thread
-            )
-            if now is not None and now != thread.agent_id:
-                agent = await open_agent(
-                    deps, runtime.agents, now, person=person, principal=principal
-                )
-                return thread if agent is None else answered_by(thread, agent)
-        return thread
 
     def require_files(caller: WebCaller) -> None:
         if "files.attach" not in caller.capabilities:
@@ -466,7 +465,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             )
             messages[:] = [m for m in messages if m["id"] != reply_id] + [live]
             out["resume_from"] = stream.event_id(stream.last_id)
-        now = await read_now(caller, thread)
+        now = await read_now(runtime, caller, thread)
         if now.agent_id != thread.agent_id:
             # Under another header, a reply that names no writer keeps the name it was shown
             # under. One still running has its writer's, once it is admitted.
@@ -561,12 +560,10 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         current = live.streams.get(thread.id)
         if current is not None and current.message_id == body.id:
             return sse_response(current, viewer_of(runtime, caller))  # a retried post re-attaches
-        if body.agent_id is None:
+        if not body.agent_id:
             await controlled(caller, session_id)
         # In a chat bound to no agent, the turn checks the agent it is admitted for.
-        elif answers_here(binding, thread_key(thread.id)) and not await chattable(
-            caller, only=thread.agent_id
-        ):
+        elif answers_here(binding, thread_key(thread.id)) and not await open_now(caller, thread):
             raise HTTPException(status_code=403, detail=CLOSED_LINE)
         if live.streams.running(thread.id) is not None:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.")

@@ -41,6 +41,7 @@ from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from daimon.testing.workflows import ma_agents_with
 from fastapi.routing import APIRoute
 from mux.testing.drivers.anthropic.ma import MARouter
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .chat_support import (
@@ -566,6 +567,10 @@ async def test_ask_daimon_chat_when_opened_twice_gives_one_thread_hidden_from_th
         assert chat["agent"]["id"] == AGENT_ID, "the person's default agent answers"
         again = (await r.client.get(f"/api/workflows/{made['id']}/chat")).json()
         assert again["session_id"] == chat["session_id"], "one thread per workflow and person"
+        async with r.factory.begin() as db:
+            await db.execute(text("UPDATE web_threads SET agent_id='ag_before'"))
+        again = (await r.client.get(f"/api/workflows/{made['id']}/chat")).json()
+        assert again["agent"]["id"] == AGENT_ID, "the one that answers, not the one stored"
 
         listed = (await r.client.get("/api/chat/sessions")).json()
         assert listed == [], "a subject thread is not in the chat list"
