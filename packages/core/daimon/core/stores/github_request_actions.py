@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -39,8 +40,44 @@ from daimon.core.stores.github_request_choices import (
 )
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.tenants import live_tenant_ids
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def _repo_ids_to_lock(
+    session: AsyncSession, *, tenant_id: uuid.UUID, requests: Sequence[GitHubAccessRequest]
+) -> frozenset[int]:
+    """Every repo that approving these requests may save: the ones asked for, and the waiting
+    changes of their agents."""
+    names = {name.casefold() for request in requests for name in request.repo_names}
+    waiting = await session.scalars(
+        select(AgentGitHubGrantDraft.repo_id).where(
+            AgentGitHubGrantDraft.tenant_id == tenant_id,
+            AgentGitHubGrantDraft.agent_id.in_({request.agent_id for request in requests}),
+        )
+    )
+    repo_ids = set(waiting)
+    if names:
+        connected = await session.execute(
+            select(TenantGitHubRepo.repo_id, TenantGitHubRepo.repo_full_name).where(
+                TenantGitHubRepo.tenant_id == tenant_id
+            )
+        )
+        repo_ids.update(repo_id for repo_id, name in connected if name.casefold() in names)
+    return frozenset(repo_ids)
+
+
+def _connections(
+    tenant_id: uuid.UUID, repo_ids: frozenset[int]
+) -> Select[tuple[TenantGitHubRepo]] | None:
+    """Every connection of these repos, in the order that all callers lock them."""
+    if not repo_ids:
+        return None
+    return (
+        select(TenantGitHubRepo)
+        .where(TenantGitHubRepo.tenant_id == tenant_id, TenantGitHubRepo.repo_id.in_(repo_ids))
+        .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id)
+    )
 
 
 async def lock_confirmed_request_repos(
@@ -66,36 +103,13 @@ async def lock_confirmed_request_repos(
                 )
             )
         )
-    names = {name.casefold() for request in requests for name in request.repo_names}
-    agent_ids = {request.agent_id for request in requests}
-    repo_ids = set(extra_repo_ids or ())
-    if names:
-        repos = await session.execute(
-            select(TenantGitHubRepo.repo_id, TenantGitHubRepo.repo_full_name).where(
-                TenantGitHubRepo.tenant_id == tenant_id
-            )
-        )
-        repo_ids.update(repo_id for repo_id, name in repos if name.casefold() in names)
-    if agent_ids:
-        repo_ids.update(
-            await session.scalars(
-                select(AgentGitHubGrantDraft.repo_id).where(
-                    AgentGitHubGrantDraft.tenant_id == tenant_id,
-                    AgentGitHubGrantDraft.agent_id.in_(agent_ids),
-                )
-            )
-        )
+    repo_ids = await _repo_ids_to_lock(session, tenant_id=tenant_id, requests=requests)
+    repo_ids |= frozenset(extra_repo_ids or ())
     await acquire_github_locks(
         session,
         tenant_id=tenant_id,
-        repository_ids=frozenset(repo_ids),
-        repository_query=(
-            select(TenantGitHubRepo)
-            .where(TenantGitHubRepo.tenant_id == tenant_id, TenantGitHubRepo.repo_id.in_(repo_ids))
-            .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id)
-        )
-        if repo_ids
-        else None,
+        repository_ids=repo_ids,
+        repository_query=_connections(tenant_id, repo_ids),
     )
     return tuple(request.id for request in requests)
 
@@ -287,59 +301,35 @@ async def _locked_request(
     *,
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
-    now: datetime | None,
     repo_ids: frozenset[int] = frozenset(),
 ) -> GitHubAccessRequest | None:
-    """Hold the request, and the connections of the repos its approval saves.
-
-    One that the release before this one finished is closed here, for Approve, Connect and Decline.
-    A confirmation closes it in `finish_confirmed_requests`."""
+    """Hold the request, and the connections of the repos its approval saves. Only locks."""
     locked = await acquire_github_locks(
         session,
         tenant_id=tenant_id,
         repository_ids=repo_ids,
-        repository_query=(
-            select(TenantGitHubRepo)
-            .where(TenantGitHubRepo.tenant_id == tenant_id, TenantGitHubRepo.repo_id.in_(repo_ids))
-            .order_by(TenantGitHubRepo.repo_id, TenantGitHubRepo.scope_agent_id)
-        )
-        if repo_ids
-        else None,
+        repository_query=_connections(tenant_id, repo_ids),
         request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
     )
     request = locked.requests[0] if locked.requests else None
     if request is None or request.tenant_id != tenant_id:
         return None
-    await finished_by_release_before(session, request, now=now or datetime.now(UTC))
     return request
 
 
-def _goes_through(refusal: ValueError | None) -> bool:
-    """False when the request no longer waits for it. Raises any other refusal, in public words."""
+async def _goes_through(
+    session: AsyncSession, request: GitHubAccessRequest, refusal: ValueError | None, now: datetime
+) -> bool:
+    """False when the request no longer waits for this decision. Raises any other refusal.
+
+    One that the release before this one finished is closed here, for Approve, Connect and Decline.
+    A confirmation closes it in `finish_confirmed_requests`."""
     if refusal is None:
         return True
     if isinstance(refusal, RequestOver):
+        await finished_by_release_before(session, request, now=now)
         return False
     raise refusal
-
-
-async def _repo_ids_to_lock(session: AsyncSession, request: GitHubAccessRequest) -> frozenset[int]:
-    """Every repo an approval may save: the ones asked for, and the agent's waiting changes."""
-    names = {name.casefold() for name in request.repo_names}
-    connected = await session.execute(
-        select(TenantGitHubRepo.repo_id, TenantGitHubRepo.repo_full_name).where(
-            TenantGitHubRepo.tenant_id == request.tenant_id
-        )
-    )
-    waiting = await session.scalars(
-        select(AgentGitHubGrantDraft.repo_id).where(
-            AgentGitHubGrantDraft.tenant_id == request.tenant_id,
-            AgentGitHubGrantDraft.agent_id == request.agent_id,
-        )
-    )
-    return frozenset(
-        {*waiting, *(repo_id for repo_id, name in connected if name.casefold() in names)}
-    )
 
 
 async def approve_connected_request(
@@ -365,8 +355,7 @@ async def approve_connected_request(
         session,
         tenant_id=tenant_id,
         request_id=request_id,
-        now=now,
-        repo_ids=await _repo_ids_to_lock(session, asked),
+        repo_ids=await _repo_ids_to_lock(session, tenant_id=tenant_id, requests=(asked,)),
     )
     await _hold_admin(session, tenant_id=tenant_id, account_id=account_id)
     current = now or datetime.now(UTC)
@@ -377,7 +366,7 @@ async def approve_connected_request(
     ):
         return False
     choices = await admin_choices(session, request, account_id=account_id, now=current)
-    if not _goes_through(choices.refused.get("approve")):
+    if not await _goes_through(session, request, choices.refused.get("approve"), current):
         return False
     for repo in choices.addable:
         ceiling: Literal["write"] = "write"
@@ -432,13 +421,13 @@ async def approve_connection_request(
     `now` as for `approve_connected_request`.
     """
     await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-    request = await _locked_request(session, tenant_id=tenant_id, request_id=request_id, now=now)
+    request = await _locked_request(session, tenant_id=tenant_id, request_id=request_id)
     await _hold_admin(session, tenant_id=tenant_id, account_id=account_id)
     current = now or datetime.now(UTC)
     if request is None:
         return False
     choices = await admin_choices(session, request, account_id=account_id, now=current)
-    if not _goes_through(choices.refused.get("connect")):
+    if not await _goes_through(session, request, choices.refused.get("connect"), current):
         return False
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
@@ -471,11 +460,12 @@ async def decline_admin_request(
     It rests on the locked request alone, so an admin can always end a request: also when its
     repos, its agent or the access settings can't be read.
     """
-    request = await _locked_request(session, tenant_id=tenant_id, request_id=request_id, now=now)
+    request = await _locked_request(session, tenant_id=tenant_id, request_id=request_id)
     current = now or datetime.now(UTC)
     if request is None:
         return False
-    if not _goes_through(await request_refusal(session, request, now=current)):
+    refusal = await request_refusal(session, request, now=current)
+    if not await _goes_through(session, request, refusal, current):
         return False
     request.status = "declined"
     request.updated_at = current

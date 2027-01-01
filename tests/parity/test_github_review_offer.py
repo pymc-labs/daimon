@@ -344,6 +344,49 @@ async def test_another_approval_is_refused_while_github_confirmation_is_awaited(
     assert await _row(world) == waiting
 
 
+# --- a refusal says what is in the way -----------------------------------------------------------
+
+NO_LONGER_KNOWN = "UPDATE accounts SET role = 'user'"
+SOME_CHANNELS = """
+    INSERT INTO tenant_access_policies (tenant_id, policy)
+    SELECT tenant_id, '{"agent_rules": {"Researcher": {"runs_in": ["444"]}}}'
+    FROM github_access_requests
+"""
+
+
+@both
+@pytest.mark.parametrize(
+    ("label", "repo"), [("Approve", "acme/site"), ("Connect and add", "acme/new")]
+)
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (
+            NO_LONGER_KNOWN,
+            "Daimon doesn't know you as an admin yet. Send it a message, then try again.",
+        ),
+        (
+            SOME_CHANNELS,
+            "This agent needs its own GitHub connection. In its Details, open GitHub repos, "
+            "press Connect GitHub and add the repo. Then open this request again and press Approve. "
+            "If it is your own request, ask the agent to continue.",
+        ),
+    ],
+    ids=["unknown-admin", "some-channels"],
+)
+async def test_a_refused_approval_tells_the_admin_the_way_on(
+    world: World, label: str, repo: str, change: str, said: str
+) -> None:
+    request = await _saved(world, repo=repo)
+    shown = await review(world, request)
+    await _sql(world, change)
+    before = await _row(world)
+
+    assert await press(world, request, shown.button(label)) == Screen([said])
+    _only_the_presser_reads_it(world)
+    assert await _row(world) == before
+
+
 # --- access settings that can't be read ----------------------------------------------------------
 
 BROKEN = """

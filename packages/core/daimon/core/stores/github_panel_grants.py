@@ -45,6 +45,8 @@ class GrantsPanel:
     repos: tuple[RepoChoice, ...]
     working_repo: str | None
     has_pending: bool = False
+    #: The agent works in some channels only, so `repos` has just those connected for it alone.
+    pinned: bool = False
 
     def text(self, agent_name: str, *, page: int = 0, page_size: int = 20) -> str:
         lines = [f"Repos {agent_name} uses"]
@@ -141,6 +143,7 @@ async def load_grants_panel(
         repos=repos,
         working_repo=working_repo,
         has_pending=bool(drafts),
+        pinned=pinned,
     )
 
 

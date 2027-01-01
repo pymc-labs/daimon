@@ -48,12 +48,13 @@ from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
+    decline_admin_request,
     finish_confirmed_requests,
     go_on_with_granted_dms,
 )
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from daimon.testing.hang_limit import hang_limit
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -418,6 +419,61 @@ async def test_an_approval_decides_on_the_time_its_caller_gives(
         )
     assert approved is not late
     assert await made.left() == (UNTOUCHED if late else in_time)
+
+
+@pytest.mark.parametrize("decision", ["approve", "connect", "decline"])
+async def test_a_decision_reads_the_clock_once_and_the_queue_once(
+    committing_sessionmaker: Sessions, clock: Clock, decision: str
+) -> None:
+    """A second reading would find the request past its deadline."""
+    made = await scene(committing_sessionmaker, clock)
+    clock.after_reading = made.request.expires_at + timedelta(seconds=1)
+    queue_reads: list[str] = []
+
+    def record(_c: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "FROM task_continuations" in statement:
+            queue_reads.append(statement)
+
+    async with committing_sessionmaker.begin() as session:
+        connection = (await session.connection()).sync_connection
+        event.listen(connection, "before_cursor_execute", record)
+        asked = {"tenant_id": made.tenant_id, "request_id": made.request.id}
+        if decision == "decline":
+            assert await decline_admin_request(session, **asked)
+        else:
+            approve = {"approve": approve_connected_request, "connect": approve_connection_request}
+            assert await approve[decision](session, **asked, account_id=made.admin_id)
+    expected = {"approve": APPROVED, "connect": WAITING}
+    assert await made.left() == expected.get(decision, {**UNTOUCHED, "status": "declined"})
+    if decision != "approve":  # An approval also queues the work.
+        assert len(queue_reads) == 1
+
+
+async def test_a_request_that_the_release_before_finished_is_closed_at_the_decision(
+    committing_sessionmaker: Sessions, db_committing_engine: AsyncEngine, clock: Clock
+) -> None:
+    """The time saved is the one read after the last lock, not one from before the wait."""
+    made = await scene(committing_sessionmaker, clock)
+    async with made.sessions.begin() as session:
+        row = await session.get_one(GitHubAccessRequest, made.request.id)
+        row.approved_by_account_id = made.second_admin_id
+    decided = clock.at + timedelta(milliseconds=500)
+
+    def passes() -> None:
+        clock.at = decided
+
+    approved = await after_wait(
+        committing_sessionmaker,
+        db_committing_engine,
+        hold=hold_account(made.admin_id),
+        waiter=approving(made, approve_connected_request),
+        during=passes,
+        expect="FROM accounts",
+    )
+    assert approved is False
+    async with made.sessions() as session:
+        row = await session.get_one(GitHubAccessRequest, made.request.id)
+    assert (row.status, row.updated_at) == ("ready", decided)
 
 
 @pytest.mark.parametrize("approve", [approve_connected_request, approve_connection_request])
