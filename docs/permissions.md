@@ -223,11 +223,11 @@ Open **Details → Use from your coding tools** to connect Claude Code or anothe
 coding tool to one agent. Server admins can create keys for any agent (90 days),
 owners for their agents (30 days). Teams requires an admin.
 
-A key grants only agent-chat tools with its creator's member permissions.
-Their account pays for turns and sets the spending cap.
+A key grants only agent-chat tools, with its creator's permissions, account and
+spending cap. An operator's `daimon mcp mint-agent-token --for-owner` makes one
+for the agent's owner, with theirs.
 
-MCP checks admin or owner status on every request. Demotion or removal stops
-the key on the next request. Leaving the server alone doesn't revoke access.
+Demotion or removal stops the key on the next request. Leaving the server alone doesn't revoke access.
 An admin must remove ownership. Running sessions keep their one-hour credential.
 
 **Details → Coding keys** lists live keys. Owners can view and revoke their own;
