@@ -37,6 +37,8 @@ from daimon.testing.factories import (
     make_tenant_github_repo,
 )
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
 from .test_card_gates import ADMIN, GUILD, MAYA, ROOM, TEAM, THREAD, World
 from .test_card_gates import world as world
@@ -49,7 +51,6 @@ UNREADABLE = (
 )
 
 both = pytest.mark.parametrize("world", ["discord", "slack"], indirect=True)
-reviews = pytest.mark.parametrize("world", ["discord"], indirect=True)
 
 
 #: Something that happens before Discord answers.
@@ -178,6 +179,10 @@ async def press(
         sent = w.sent[0]
         # A refusal is a notice of its own, shown only to the presser.
         blocks = sent["attachments"][0]["blocks"] if "attachments" in sent else sent["blocks"]
+    return _slack_screen(blocks)
+
+
+def _slack_screen(blocks: list[dict[str, Any]]) -> Screen:
     words = "\n".join(
         part["text"]
         for block in blocks
@@ -246,7 +251,7 @@ def _cancel(w: World, request: AccessRequest) -> Button:
     """The Cancel request button of Maya's own card."""
     if w.platform == "discord":
         return Button("Cancel request", f"github_request:{request.id}:cancel")
-    return Button("Cancel request", "github_request__decision", f"{request.id}:cancel")
+    return Button("Cancel request", "github_request__decision_cancel", f"{request.id}:cancel")
 
 
 # --- a Decline that comes after the request is over ----------------------------------------------
@@ -500,7 +505,7 @@ def offered(w: World, request: AccessRequest, *decisions: str) -> list[Button]:
     ]
 
 
-@reviews
+@both
 @pytest.mark.parametrize(
     ("repo", "change", "lines", "decisions"),
     [
@@ -547,7 +552,91 @@ async def test_a_review_offers_what_its_buttons_can_do(
         assert await world.status(request) == "waiting_github"
 
 
-@reviews
+@pytest.mark.parametrize("world", ["slack"], indirect=True)
+async def test_slacks_window_opens_before_the_agents_provider_is_asked(world: World) -> None:
+    """Slack opens a window only within three seconds of the press."""
+    request = await _saved(world)
+    asked_first: list[bool] = []
+
+    async def opening() -> None:
+        asked_first.append("agent lookup" in world.steps)
+
+    world.steps.clear()
+    world.while_shown.append(opening)
+    await review(world, request)
+    assert asked_first == [False] and "agent lookup" in world.steps
+    assert world.tried == ["views.open", "views.update"]
+
+
+CHECKING = "Checking…\nIf nothing appears, close this window and press Review again."
+
+
+class _Database:
+    """The database's sessions, until it goes `down`."""
+
+    def __init__(self, real: Any) -> None:
+        self.real, self.down = real, False
+
+    def _up(self) -> Any:
+        if self.down:
+            raise OperationalError("SELECT 1", {}, ConnectionError("down"))
+        return self.real
+
+    def __call__(self) -> Any:
+        return self._up()()
+
+    def begin(self) -> Any:
+        return self._up().begin()
+
+
+@pytest.mark.parametrize("world", ["slack"], indirect=True)
+@pytest.mark.parametrize("failure", ["database", "refused update"])
+async def test_a_slack_window_that_cannot_be_filled_says_what_to_do(
+    world: World, failure: str
+) -> None:
+    request = await _saved(world)
+    real: Any = world.sessions
+    database: Any = _Database(real)
+
+    async def opened() -> None:
+        if failure == "database":
+            database.down = True
+        else:
+            world.bad = {"ok": False, "error": "not_found"}
+
+    world.sessions = database
+    world.while_shown.append(opened)
+    with capture_logs() as logs:
+        if failure == "database":
+            with pytest.raises(OperationalError):
+                await review(world, request)
+        else:
+            await review(world, request)
+    world.sessions = real
+    [block] = world.sent[0]["view"]["blocks"]
+    assert block["text"]["text"] == CHECKING
+    refused = failure == "refused update"
+    assert world.tried == ["views.open", "views.update"][: 1 + refused]
+    assert [line["event"] for line in logs].count("slack.views_update_failed") == refused
+
+
+@pytest.mark.parametrize("world", ["slack"], indirect=True)
+async def test_a_button_of_the_window_that_slack_was_sent_decides(world: World) -> None:
+    request = await _saved(world)
+    await review(world, request)
+    window = world.sent[-1]["view"]
+    [button] = [each for each in _buttons(window["blocks"]) if each.label == "Decline"]
+    world.sent.clear()
+    await slack_cards.handle_action(world.adapter, {
+        "team": {"id": TEAM, "name": "Acme"}, "user": {"id": ADMIN, "name": "Ada"},
+        "actions": [{"action_id": button.id, "value": button.value}],
+        "view": {"id": "V1", "private_metadata": window["private_metadata"]},
+    })  # fmt: skip
+    assert _slack_screen(world.sent[0]["view"]["blocks"]) == Screen(["Declined."])
+    assert await world.status(request) == "declined"
+
+
+@both
 async def test_only_an_admin_reads_a_review(world: World) -> None:
     request = await _saved(world)
     who = "server" if world.platform == "discord" else "workspace"
@@ -555,7 +644,7 @@ async def test_only_an_admin_reads_a_review(world: World) -> None:
     assert refused == Screen([f"Only a {who} admin can review GitHub requests."])
 
 
-@reviews
+@both
 async def test_an_old_approve_says_how_to_connect_the_repo(world: World) -> None:
     """The review was opened while the repo was connected, or before it told the two apart."""
     request = await _saved(world)
@@ -570,7 +659,7 @@ async def test_an_old_approve_says_how_to_connect_the_repo(world: World) -> None
     )
 
 
-@reviews
+@both
 @pytest.mark.parametrize(
     ("label", "repo"), [("Approve", "acme/site"), ("Connect and add", "acme/new")]
 )
@@ -603,7 +692,7 @@ async def test_an_old_button_says_why_it_no_longer_works(
         assert await world.status(request) == "declined"
 
 
-@reviews
+@both
 async def test_a_provider_that_does_not_answer_stops_nobody(world: World) -> None:
     request = await _saved(world)
     await _maya_signs_in(world)
@@ -614,7 +703,7 @@ async def test_a_provider_that_does_not_answer_stops_nobody(world: World) -> Non
     assert await world.status(request) == "ready"
 
 
-@reviews
+@both
 @pytest.mark.parametrize("change", [CANCELLED, LATE, PERSON, PAUSED])
 @pytest.mark.parametrize("step", ["review", "approve"])
 async def test_what_changes_during_the_last_check_counts(
@@ -639,7 +728,7 @@ async def test_what_changes_during_the_last_check_counts(
 # --- an admin's own card -------------------------------------------------------------------------
 
 
-@reviews
+@both
 async def test_an_admins_own_card_gets_the_button_that_works(world: World) -> None:
     """The card was posted while the repo was connected. Its Add repo turns into Connect and add."""
     request = await world.ask(room=True, by=ADMIN)
@@ -657,6 +746,10 @@ async def test_an_admins_own_card_gets_the_button_that_works(world: World) -> No
         )
     )
     shown = await press(world, request, add, own=True)
+    if world.platform == "slack":
+        assert shown == Screen(["Connect the repo first."])
+        _, card = world.sent
+        shown = _slack_screen(card["blocks"])
     assert shown == Screen(
         [
             "Let Researcher use a repo that isn't connected yet?",
@@ -671,7 +764,7 @@ async def test_an_admins_own_card_gets_the_button_that_works(world: World) -> No
     assert await world.status(request) == "waiting_github"
 
 
-@reviews
+@both
 async def test_a_card_that_is_not_the_requests_own_does_nothing(world: World) -> None:
     request = await _saved(world)
     shown = await review(world, request)
@@ -702,7 +795,7 @@ async def _refused_at_once(w: World, button: Button) -> list[str]:
     return component_text(kwargs["view"].to_components())
 
 
-@reviews
+@both
 async def test_a_limit_of_the_agent_is_named(world: World) -> None:
     """The agent already reads a repo of another account, which it may not combine with this one."""
     request = await _saved(world)
@@ -724,6 +817,33 @@ async def test_a_limit_of_the_agent_is_named(world: World) -> None:
         "repos from another account or org."
     )
     assert await press(world, request, shown.button("Approve")) == Screen([limit])
+    assert await review(world, request) == Screen(
+        [TITLE, SITE, limit], offered(world, request, "decline")
+    )
+
+
+@both
+async def test_an_agent_with_twelve_accounts_gets_no_thirteenth(world: World) -> None:
+    request = await _saved(world)
+    for number in range(801, 813):
+        name = f"org{number}/docs"
+        async with world.sessions.begin() as session:
+            await github_app_installations.upsert(
+                session, installation_id=number, account_login=f"org{number}",
+                repo_full_names=[name],
+            )  # fmt: skip
+            await make_tenant_github_repo(
+                session, tenant_id=world.tenant_id, repo_id=number, full_name=name,
+                installation_id=number,
+            )  # fmt: skip
+            await stage_grant(
+                session, tenant_id=world.tenant_id, agent_id=request.agent_id, repo_id=number,
+                baseline_access="write", ceiling_access="write", granted_by_account_id=None,
+            )  # fmt: skip
+    limit = (
+        "Researcher can use repos from up to 12 GitHub accounts or orgs, and this change would "
+        "make it 13. Nothing was saved."
+    )
     assert await review(world, request) == Screen(
         [TITLE, SITE, limit], offered(world, request, "decline")
     )

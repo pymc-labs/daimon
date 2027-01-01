@@ -774,7 +774,7 @@ def github_card_with_buttons() -> Any:
         },
         {
             "type": "button",
-            "action_id": "github_request__decision",
+            "action_id": "github_request__decision_cancel",
             "value": "request-id:cancel",
             "text": {"type": "plain_text", "text": "Cancel request"},
         },

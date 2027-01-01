@@ -7,22 +7,22 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.tools.github_request_delivery import _slack_blocks
 from daimon.adapters.slack.agent_setup import github_requests as module
-from daimon.core import github_request_decisions as decisions
 from daimon.core.config import Settings
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.github_request_decisions import RETRY_TEXT
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.github_access import InstallationLimitError
 from daimon.core.stores.github_access_requests import record_delivery, request_access
+from daimon.core.stores.github_request_choices import AdminChoices
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -136,7 +136,11 @@ async def test_refused_connect_decision_answers_without_link_or_requester_edit(
             crypto=SimpleNamespace(keys=(SecretStr(Fernet.generate_key().decode()),)),
         ),
     )
-    runtime = SimpleNamespace(sessionmaker=committing_sessionmaker, settings=settings)
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=settings,
+        anthropic=build_fake_anthropic(MARouter().dispatch),
+    )
     payload = {
         "team": {"id": "T1", "name": "Team"},
         "user": {"id": "U1", "name": "Admin"},
@@ -194,29 +198,6 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
     monkeypatch.setattr(module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(module, "lookup_request", AsyncMock(return_value=request))
     monkeypatch.setattr(module, "find_platform_principal", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        module,
-        "list_authorized_repos",
-        AsyncMock(
-            return_value=[
-                SimpleNamespace(
-                    repo_full_name="private/connected", status="active", installation_id=7
-                ),
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        module,
-        "get_app_installation",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                repo_full_names=["private/connected"],
-                github_repo_full_names=None,
-                github_removed_at=None,
-                suspended_at=None,
-            )
-        ),
-    )
     monkeypatch.setattr(module, "resolve_is_platform_admin", admin)
     monkeypatch.setattr(module, "post_ephemeral", ephemeral)
     payload = {
@@ -235,21 +216,6 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
     await module.handle_action(runtime, payload)  # type: ignore[arg-type]
     client.views_open.assert_not_awaited()
     assert "Only a workspace admin" in ephemeral.await_args.kwargs["text"]
-    admin.return_value = True
-    await module.handle_action(runtime, payload)  # type: ignore[arg-type]
-    client.views_open.assert_awaited_once()
-    view = client.views_open.await_args.kwargs["view"]
-    assert "private/connected" in str(view["blocks"])
-    assert "private/unconnected" not in str(view["blocks"])
-    assert "1 other repo(s) not connected yet" in str(view["blocks"])
-    assert {
-        element["text"]["text"]
-        for block in view["blocks"]
-        if block["type"] == "actions"
-        for element in block["elements"]
-    } == {"Approve", "Decline", "Connect and add"}
-    assert view["private_metadata"]
-    assert "private/connected" not in str(payload)
     client.views_update = AsyncMock()
     modal_payload = {
         "team": {"id": "T1"},
@@ -269,29 +235,6 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
     await module.handle_action(runtime, modal_payload)  # type: ignore[arg-type]
     client.views_update.assert_awaited_once()
     assert "unavailable" in str(client.views_update.await_args.kwargs["view"])
-
-    client.views_update.reset_mock()
-    monkeypatch.setattr(
-        module,
-        "find_platform_principal",
-        AsyncMock(return_value=SimpleNamespace(account_id=uuid.uuid4())),
-    )
-    monkeypatch.setattr(module, "get_delivery", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        decisions,
-        "approve_connected_request",
-        AsyncMock(
-            side_effect=InstallationLimitError(
-                "Helper already uses repos from 12 GitHub accounts or orgs, "
-                "the most one agent can hold. Remove one first."
-            )
-        ),
-    )
-    modal_payload["view"]["private_metadata"] = json.dumps(  # type: ignore[index]
-        {"request_id": str(request_id), "channel_id": "C1", "message_id": "123.456"}
-    )
-    await module.handle_action(runtime, modal_payload)  # type: ignore[arg-type]
-    assert "Remove one first." in str(client.views_update.await_args.kwargs["view"])
 
 
 @pytest.mark.asyncio
@@ -334,16 +277,11 @@ async def test_a_reposted_requester_card_binds_its_new_message(
 
 
 def test_slack_review_modal_escapes_only_mrkdwn_control_characters() -> None:
-    view = module._review_modal(  # type: ignore[attr-defined]
-        uuid.uuid4(),
-        channel_id="C1",
-        message_id="1",
-        agent_name='A" & <B>',
-        repo_names=["owner/repo"],
-        other_repo_count=1,
-        ability="Read only",
-    )
+    request: Any = SimpleNamespace(id=uuid.uuid4(), agent_name='A" & <B>')
+    choices = AdminChoices(request, names=("owner/repo",), note="<B> & co")
+    view = module._review_modal(choices, channel_id="C1", message_id="1")  # type: ignore[attr-defined]
     text = view["blocks"][0]["text"]["text"]
+    assert text.endswith("\nRepo: owner/repo\n&lt;B&gt; &amp; co")
     assert 'A" &amp; &lt;B&gt;' in text
 
 
