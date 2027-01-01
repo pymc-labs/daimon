@@ -2962,17 +2962,21 @@ class DaimonBot(commands.Bot):
                 )
 
     async def _guild_is_served(self, guild_id: int) -> bool:
+        """The gate: a server whose row cannot be read is not served either."""
+        return await self._read_guild_served(guild_id) is True
+
+    async def _read_guild_served(self, guild_id: int) -> bool | None:
         """Read this server's row now (never kept between events, so a retire takes effect).
 
-        A server that is archived, retired or unknown to the list is not served; so is one
-        whose row cannot be read.
+        A server that is archived, retired or unknown to the list is not served. None when
+        its row cannot be read.
         """
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
         try:
             row = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
         except Exception:  # an unreadable row is not a reason to answer an unlisted server
             log.warning("workspace_gate_unread", guild_id=str(guild_id))
-            return False
+            return None
         return not AllowedWorkspaces.of(self.runtime.settings).refuses_row(
             "discord", str(guild_id), row
         )
@@ -5200,24 +5204,25 @@ class DaimonBot(commands.Bot):
         "no" closes the message for good and in silence, so it is only said of what is
         certain: a rule that was read, a thread that is gone, a room that takes no messages.
         """
-        guild = await self._guild_served_now(tenant_id)
+        guild = self._served().get(tenant_id)
         # The gate is also shut when its own read failed, so neither proves anything.
-        return "unknown" if guild is None else await self._rule_on(guild, place, message_id)
+        if guild is None or not await self.serves_now(guild.id):
+            return "unknown"
+        return await self._rule_on(guild, place, message_id)
 
     async def _may_send_once(
         self, tenant_id: uuid.UUID, place: object, message_id: str
     ) -> Permission:
-        """`_may_send` for a notice that is sent now or never. A rule that cannot be read counts
-        as open, as it did when the message arrived; a server that is not served does not."""
-        guild = await self._guild_served_now(tenant_id)
+        """`_may_send` for a notice that is sent now or never, often while the database is away.
+        What cannot be read counts as open, as it did when the message arrived. A server that
+        was read as not served hears nothing."""
+        guild = self._served().get(tenant_id)
         if guild is None:
+            return "no"
+        if self._needs_gate(guild.id) and await self._read_guild_served(guild.id) is False:
             return "no"
         rule = await self._rule_on(guild, place, message_id)
         return "yes" if rule == "unknown" else rule
-
-    async def _guild_served_now(self, tenant_id: uuid.UUID) -> discord.Guild | None:
-        guild = self._served().get(tenant_id)
-        return guild if guild is not None and await self.serves_now(guild.id) else None
 
     async def _rule_on(self, guild: discord.Guild, place: object, message_id: str) -> Permission:
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))

@@ -169,30 +169,36 @@ async def test_when_the_database_is_away_only_a_first_delivery_says_so(
         assert room.turns == []
 
 
-@pytest.mark.parametrize("meanwhile", ["its rule is unreadable", "the server is retired"])
-async def test_a_notice_without_a_row_goes_only_where_the_server_is_served(
-    db_committing_engine: AsyncEngine, db_clean: None, meanwhile: str
+@pytest.mark.parametrize(
+    ("meanwhile", "told", "failures"),
+    [
+        ("its rule cannot be read", 1, 3),
+        ("the database is away", 1, 1),
+        ("the server is retired", 0, 2),
+    ],
+)
+async def test_a_notice_without_a_row_goes_where_the_server_was_not_read_as_retired(
+    db_committing_engine: AsyncEngine, db_clean: None, meanwhile: str, told: int, failures: int
 ) -> None:
-    """The place was open when the message arrived; a rule that cannot be read changes nothing."""
+    """In a server that a set list does not name, so its row is read before each notice."""
     async with open_room(db_committing_engine) as room:
         message, settings = room.message(), cast(Any, room.bot.runtime.settings)
-        retired = meanwhile == "the server is retired"
-        if retired:  # It is not served as soon as a list of servers leaves it out.
-            await room.sql("UPDATE tenants SET retired_at = now() WHERE id = :id", id=TENANT)
-        others = AllowedWorkspacesSettings(discord=("1",))
+        settings.allowed_workspaces = AllowedWorkspacesSettings(discord=("1",))
 
         def then() -> None:
-            if retired:
-                settings.allowed_workspaces = others
-            else:
+            if meanwhile == "its rule cannot be read":
                 room.faults.fail_statement("FROM tenant_access_policies")
+            elif meanwhile == "the database is away":
+                room.faults.away = True
 
+        if meanwhile == "the server is retired":
+            await room.sql("UPDATE tenants SET retired_at = now() WHERE id = :id", id=TENANT)
         room.faults.at_statement(CLAIM, then)
         room.faults.fail_commit(CLAIM, times=2)
         await room.bot.on_message(message)
+        room.faults.away = False
         assert room.turns == [] and await room.row(message) is None
-        assert room.faults.broken == (2 if retired else 3)
-        assert len(room.told()) == (0 if retired else 1)
+        assert room.faults.broken == failures and len(room.told()) == told
 
 
 async def test_a_duplicate_that_fails_leaves_the_running_answer_alone(
