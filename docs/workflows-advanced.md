@@ -89,8 +89,7 @@ not succeed. If its list was never built, the retry builds it.
 
 To build the list again, start a new run from the step that makes it. That is the For each
 itself when `items` reads saved state or the clock, or the earlier step whose output it
-reads. Every item in the new list runs, including ones that succeeded before, and their
-writes repeat.
+reads. The new run includes the items that succeeded before and can repeat their writes.
 
 ## Mentions
 
