@@ -19,6 +19,31 @@ def body(reply: Object | bytes) -> httpx.Response:
     )
 
 
+def setup_failed() -> httpx.Response:
+    """A create's reply when Gemini could not set its run up.
+
+    Observed (`probes/manual/gemini_create_server_refused.py`): the status and the code, in all
+    59 creates whose tool server refused or held its listing 15 s or longer, and in the 30 whose
+    body was read, these names and no others. None began a run, and the same create sent again
+    began one. Synthetic: the message.
+    """
+    return httpx.Response(500, json={"error": {"code": "api_error", "message": "no"}})
+
+
+#: When `environment_read` says an environment was last used, before and after a run in it.
+UNUSED, USED = "2026-12-29T02:27:00.68882+00:00", "2026-12-29T02:27:01.68882+00:00"
+
+
+def environment_read(id_: str, last_accessed: str = UNUSED) -> Object:
+    """An environment's read, as far as Daimon uses it.
+
+    Observed (the same probe): `id`, and a `last_accessed` time that every run in the
+    environment moves and that a read, or a create that failed to set up, does not (177 of 177).
+    Synthetic: the values.
+    """
+    return {"id": id_, "last_accessed": last_accessed}
+
+
 def agent_config(model: str) -> Object:
     """What a managed run's create reply and its later read say it runs on.
 
@@ -116,7 +141,8 @@ class Edge:
         self.cancels: list[str] = []
         self.gets: list[str] = []
         self.environment: Object | bytes = {"id": "e1"}
-        self.responses: deque[Object | int | bytes] = deque()
+        self.responses: deque[Object | int | bytes | httpx.Response] = deque()
+        self.last_accessed = UNUSED
         self.reads: dict[str, Object | bytes] = {}
         self.cancel_replies: dict[str, Object | bytes] = {}
         self.streams: dict[str, list[Object | bytes]] = {}
@@ -144,6 +170,8 @@ class Edge:
                 raise httpx.ConnectError("connection refused", request=request)
             self.posts.append(request.content)
             reply = self.responses.popleft()
+            if isinstance(reply, httpx.Response):
+                return reply
             if isinstance(reply, int):
                 return httpx.Response(
                     reply, json={"error": {"code": reply, "message": "Unavailable"}}
@@ -161,6 +189,8 @@ class Edge:
             if saved.get("status") != "requires_action":
                 saved = self.reads[id_] = {**saved, "status": "cancelled"}
             return body({**run_reply(id_), **saved})
+        if request.method == "GET" and "/environments/" in path and "/files" not in path:
+            return body(environment_read(path.rsplit("/", 1)[-1], self.last_accessed))
         if request.method == "GET" and "/interactions/" in path:
             id_ = path.rsplit("/", 1)[-1]
             if request.url.params.get("stream") == "true":

@@ -57,6 +57,7 @@ CALLS = {
     "transport.py SDKTransport.create self._interactions.with_raw_response.create": (2, "admits"),
     "transport.py SDKTransport.delete_environment self._raw.delete": (1, "reply not read"),
     "transport.py SDKTransport.delete_interaction self._raw.delete": (1, "reply not read"),
+    "transport.py SDKTransport.environment_last_used self._raw.get": (1, "a time, names no run"),
     "transport.py SDKTransport.get self._interactions.with_raw_response.get": (1, "matches"),
     "transport.py SDKTransport.open_stream self._interactions.get": (1, "events: only a wake-up"),
     "transport.py SDKTransport.see_environment self._raw.get": (1, "status only, body not read"),
@@ -88,6 +89,7 @@ RAW_READS = {
     "core.py GeminiEvents._send": (4, LATER),
     # What a stream event may be read for: tests/test_gemini_stream_consumers.py.
     "core.py GeminiEvents.open_stream": (1, "a wake-up to read the run"),
+    "core.py require_compiled_fields": (1, "our own request"),
     "core.py stated_model": (2, LATER),
     "core.py self_hosted_id": (1, "our own record"),
     "flash.py FlashTransport._create": (3, "our own request"),
@@ -104,6 +106,7 @@ RAW_READS = {
     "transport.py SDKTransport._sound_environment": (1, "names one safely; the driver asks"),
     "transport.py SDKTransport.create": (2, LATER),
     "transport.py SDKTransport.create_environment": (1, LATER),
+    "transport.py SDKTransport.environment_last_used": (1, "matches"),
     "transport.py SDKTransport.create_self_hosted_environment": (1, LATER),
     "transport.py quota_failure": (2, "an HTTP error body"),
     "transport.py refusal_reason": (1, "an HTTP error body"),
@@ -166,6 +169,7 @@ QUESTIONS = {
         "SDKTransport._admit": 2,
         "SDKTransport._match": 1,
         "SDKTransport._sound_environment": 1,
+        "SDKTransport.environment_last_used": 1,
     },
     "self._holds_secret": {"SDKTransport._judge": 1},
     # The rule itself. A read can name an environment too: new if the session holds none. Only

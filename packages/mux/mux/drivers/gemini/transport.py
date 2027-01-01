@@ -14,7 +14,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import quote
@@ -219,6 +220,18 @@ class DispatchCompletion:
     identities: ReplyIdentities | None = None
     """Set by a checked interaction create only."""
     identity_only: bool = False
+    before_post: Callable[[], Awaitable[None]] | None = None
+    """Set by the driver: runs just before the last check of a create, and stops it by raising."""
+    began_nothing: Callable[[ProviderError], Awaitable[bool]] | None = None
+    """Set by the driver: whether a create that ended in this error began no run."""
+    _decided: tuple[ProviderError, bool] | None = field(default=None, init=False)
+
+    async def never_began(self, error: ProviderError) -> bool:
+        """Asked once an error, so the hold and the retry follow one answer."""
+        if self._decided is None or self._decided[0] is not error:
+            asked = self.began_nothing
+            self._decided = error, asked is not None and await asked(error)
+        return self._decided[1]
 
     @property
     def accepted(self) -> bool:
@@ -325,6 +338,13 @@ class EnvironmentTransport(Protocol):
         self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
     ) -> None: ...
     async def delete_environment(self, environment_id: str) -> None: ...
+
+
+@runtime_checkable
+class EnvironmentUse(Protocol):
+    """When a run last used an environment: the one trace of a run whose id never came back."""
+
+    async def environment_last_used(self, environment_id: str) -> str | None: ...
 
 
 @runtime_checkable
@@ -843,6 +863,35 @@ def connect_failure(error: BaseException) -> bool:
     return False
 
 
+#: The code of the HTTP 500 a create ends in when Gemini could not set the run up, such as
+#: when it cannot list a tool server's tools. Observed: 59 of 59 such creates began no run.
+SETUP_FAILED = "api_error"
+
+
+def _says_only_setup_failed(error: Exception) -> bool:
+    """Whether the body is the one that was measured, `{"error": {"code", "message"}}` with a
+    text for its message, and nothing else: an id, a status or usage may be those of a run that
+    began."""
+    body: object = getattr(error, "body", None) or getattr(error, "details", None)
+    if not isinstance(body, dict) or set(cast(dict[str, object], body)) != {"error"}:
+        return False
+    nested = cast(dict[str, object], body)["error"]
+    if not isinstance(nested, dict):
+        return False
+    said = cast(dict[str, object], nested)
+    return (
+        set(said) == {"code", "message"}
+        and said["code"] == SETUP_FAILED
+        and isinstance(said["message"], str)
+        and said["message"] != ""
+    )
+
+
+def setup_failed(error: ProviderError) -> bool:
+    """Gemini answered that create with `SETUP_FAILED`: not a lost or an unreadable answer."""
+    return error.native_error_code == "http_500" and error.native_param == SETUP_FAILED
+
+
 def normalize_error(error: Exception) -> ProviderError:
     status = (
         error.status_code
@@ -886,6 +935,10 @@ def normalize_error(error: Exception) -> ProviderError:
             retry_after_s=None if code == "quota_zero" else bounded_retry_after(retry_delay(error)),
         )
     category = categories.get(status or 0, "upstream")
+    if status == 500 and _says_only_setup_failed(error):
+        return ProviderError(
+            category, retryable=True, native_error_code=http, native_param=SETUP_FAILED
+        )
     body = getattr(error, "body", None) or getattr(error, "details", None)
     explicit_error = isinstance(body, dict) and isinstance(
         cast(dict[str, object], body).get("error"), dict
@@ -1433,6 +1486,29 @@ class SDKTransport:
         if response.status_code != 200:
             raise ProviderError("upstream", retryable=True, native_code=str(response.status_code))
 
+    async def environment_last_used(self, environment_id: str) -> str | None:
+        """Observed: every run in an environment moves this time, and reading it does not.
+
+        As Gemini wrote it, since it is finer than a `datetime`; None unless the reply is
+        about this environment and gives a time with its zone."""
+        response: object = await provider_call(
+            self._raw.get(
+                self._environment_path(environment_id),
+                cast_to=httpx.Response,
+                options={"headers": {"Api-Revision": API_REVISION}, "timeout": FILES_TIMEOUT},
+            )
+        )
+        assert isinstance(response, httpx.Response), "asked for the raw response"
+        reply = _reply_fields(response)
+        used = reply.get("last_accessed")
+        about = self._judge(reply.get("id"), response.request, "match", environment_id)
+        if about.fault is not None or not isinstance(used, str):
+            return None
+        try:
+            return used if datetime.fromisoformat(used).tzinfo is not None else None
+        except ValueError:
+            return None
+
     async def delete_environment(self, environment_id: str) -> None:
         await provider_call(
             self._raw.delete(
@@ -1481,6 +1557,11 @@ class SDKTransport:
         from mux.drivers.gemini.core import require_compiled_fields
 
         selector = string(bounded["model" if capped else "agent"])
+        # The edge rule: nothing of ours is awaited between the last live authorization, which
+        # is the check's, and the POST. So every other wait comes before the check.
+        dispatch = _dispatch_completion.get()
+        if dispatch is not None and dispatch.before_post is not None:
+            await dispatch.before_post()
         if self.dispatch_check is not None:
             # Include the SDK's default fields in its merge order, so the check
             # sees the full body even when a caller omitted one of them.

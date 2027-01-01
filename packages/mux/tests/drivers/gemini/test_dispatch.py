@@ -58,7 +58,7 @@ from mux.state.lease import Lease
 from mux.state.memory import MemoryStateStore
 from mux.state.operations import OperationRecord
 from mux.testing.drivers.gemini.accounting import Accounting
-from mux.testing.drivers.gemini.edge import Edge, agent_config, run_reply
+from mux.testing.drivers.gemini.edge import Edge, agent_config, run_reply, setup_failed
 from mux.testing.drivers.gemini.fake import MemoryStorage
 from mux.testing.isolated_sdk import build_gemini_client
 from pydantic import JsonValue
@@ -1948,6 +1948,58 @@ async def lose_the_save(
     sending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await sending
+
+
+@pytest.mark.parametrize("cut", ["nothing", "after the receipt", "before the receipt"])
+async def test_a_replay_gives_what_the_second_create_answered(harness: Harness, cut: str) -> None:
+    """Gemini could not set the first create up, so the input was offered once more. The sender
+    asks again under its own key, from another process, and nothing more is created."""
+    edge, _, sdk, _, _ = harness
+    storage, state = MemoryStorage(), HeldStateStore()
+
+    def process() -> GeminiManagedAgents:
+        return GeminiManagedAgents(
+            sdk, storage=storage, state_store=state, account_scope_id="project"
+        )
+
+    ma = process()
+    spec = session_spec(await agent_for(ma), allowed={})
+    session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
+    edge.responses.extend((setup_failed(), native(status="in_progress")))
+    if cut == "after the receipt":
+        await lose_the_save(ma, state, session)
+    elif cut == "before the receipt":
+        # Gemini took the second create, and the process died before it knew.
+        edge.responses[1] = 503
+        sent = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+        assert sent.status == "outcome_unknown"
+    else:
+        state.release.set()
+        sent = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+        assert (sent.status, sent.input_ids, sent.turn_id) == ("queued", ("i1",), "i1")
+    for _ in range(2):
+        again = await process().events.send(SCOPE, session, (MESSAGE,), key="send")
+        if cut == "before the receipt":
+            assert (again.status, again.input_ids) == ("outcome_unknown", ())
+        else:
+            assert (again.status, again.input_ids, again.turn_id) == ("queued", ("i1",), "i1")
+    assert len(edge.posts) == 2
+
+
+async def test_an_ordinary_sends_replay_answers_for_that_send_alone(harness: Harness) -> None:
+    """Another send's key that looks like a second create's is another send."""
+    edge, ma = harness[0], driver(harness)
+    session = (
+        await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+    ).ref
+    edge.responses.extend((400, native(status="in_progress")))
+    with pytest.raises(ProviderError):
+        await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+    other = await ma.events.send(SCOPE, session, (MESSAGE,), key="send:again")
+    assert (other.status, other.input_ids) == ("queued", ("i1",))
+    again = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+    assert (again.status, again.input_ids) == ("outcome_unknown", ())
+    assert len(edge.posts) == 2
 
 
 def fail_the_first_save(storage: InterruptedStorage, edge: Edge) -> None:
