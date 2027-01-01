@@ -2371,6 +2371,22 @@ class PendingCarryOverRow(BaseModel):
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...]
 
 
+class ContainedSessionRow(BaseModel):
+    """A session of one contained run (`stores.contained_sessions`)."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    tenant_id: uuid.UUID
+    session_id: str
+    account_id: uuid.UUID
+    kind: str
+    run_id: uuid.UUID
+    replaces: str | None
+    created_at: datetime
+    request_posted_at: datetime | None
+    surface: list[tuple[str, list[str]]] | None
+
+
 OpsIssueStateName = Literal["resolved", "muted"]
 
 
