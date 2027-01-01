@@ -17,12 +17,13 @@ from daimon.adapters.cli.commands.defaults import (
     _format_report_json,
     _format_report_table,
     defaults_apply,
+    defaults_verify,
 )
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.owned import NoKeyedProvider
-from daimon.core.defaults.provisioning import archive_tenant
+from daimon.core.defaults.provisioning import archive_tenant, reconcile_tenant_defaults
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
 from daimon.core.errors import DefaultsError
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -34,6 +35,7 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec
 from mux.profiles.selfhosted import LOOP
@@ -71,11 +73,17 @@ def test_format_report_table_shows_summary_footer() -> None:
     report = ApplyReport()
     report.add(ResourceOutcome(kind="agent", name="x", action=Action.CREATED))
     report.add(ResourceOutcome(kind="agent", name="y", action=Action.FAILED, error="oops"))
+    report.add(
+        ResourceOutcome(
+            kind="agent", name="Acme[/]", action=Action.FAILED, error="oops [/v1/agents]"
+        )
+    )
     buf = StringIO()
     console = Console(file=buf, force_terminal=False, highlight=False, width=120)
     _format_report_table(console, report)
     out = buf.getvalue()
     assert "created" in out and "failed" in out and "x" in out and "y" in out
+    assert "Acme[/]" in out and "oops [/v1/agents]" in out, "neither is read as Rich markup"
 
 
 def test_format_report_json_includes_system_config_bucket() -> None:
@@ -283,12 +291,13 @@ def _keyed_runtime(
     state: FakeMAState,
     *,
     reject_models: bool = False,
+    refuse_environments: bool = False,
 ) -> CliRuntime:
     agents = combine_handlers(make_archive_agent_handler(), make_fake_ma_handler(state))
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/environments":
-            return list_response([])
+            return httpx.Response(403) if refuse_environments else list_response([])
         if reject_models and request.method == "POST" and request.url.path == "/v1/agents":
             message = "model.id: claude-sonnet-4-6 is not supported"
             return httpx.Response(400, json={"type": "error", "error": {"message": message}})
@@ -369,6 +378,193 @@ def test_defaults_apply_when_cli_local_rename_blocked_then_defers_it_once_and_su
     deferred = [o for o in outcomes if o["action"] == "deferred"]
     assert len(deferred) == 1, f"cli:local is tried once, by apply, not again: {outcomes}"
     assert not [o for o in outcomes if o["action"] == "failed"], "a deferral exits zero"
+
+
+def test_defaults_apply_shows_the_agent_it_kept_for_a_space_and_archives_the_other(
+    tmp_path: Path, schema_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """The table prints a Space's name as it is written: read as Rich markup, `[/]` would
+    stop the command, and with it the container's start."""
+
+    async def run() -> tuple[list[dict[str, str]], str]:
+        tenant_id = await _seed_legacy_tenant(schema_sessionmaker, "cli", "local")
+        async with schema_sessionmaker.begin() as session:
+            await save_space_agents(session, tenant_id=tenant_id, agents={"Acme[/]": "gone"})
+        state = FakeMAState()
+        for name in ("gone", "spare"):
+            agent = ma_agent(
+                id=f"ag_{name}",
+                name=name,
+                tenant_id=tenant_id,
+                metadata={MA_METADATA_KEY_MANAGED: "true"},
+            )
+            state.agents[agent.id] = agent.model_dump(mode="json")
+        rt = _keyed_runtime(schema_sessionmaker, state)
+        root = _default_tree(tmp_path)
+        outcomes = await _agent_outcomes(rt, root, dry_run=False)
+        console = Console(file=StringIO(), force_terminal=False, highlight=False, width=400)
+        await defaults_apply(
+            rt=rt, console=console, dry_run=False, as_json=False, defaults_root=root
+        )
+        return outcomes, cast(StringIO, console.file).getvalue()
+
+    outcomes, table = asyncio.run(run())
+
+    assert [o for o in outcomes if o["name"] in ("gone", "spare")] == [
+        {
+            "kind": "agent",
+            "name": "gone",
+            "action": "deferred",
+            "anthropic_id": "ag_gone",
+            "error": "Kept gone: the Space 'Acme[/]' uses it. Change the Space's agent, then run "
+            "`daimon defaults apply` again.",
+        },
+        {
+            "kind": "agent",
+            "name": "spare",
+            "action": "archived",
+            "anthropic_id": "ag_spare",
+            "error": None,
+        },
+    ]
+    assert (
+        "Kept gone: the Space 'Acme[/]' uses it. Change the Space's agent, then run "
+        "`daimon defaults apply` again."
+    ) in table
+
+
+@pytest.mark.parametrize(
+    ("left", "readable", "listed", "warned", "said", "exit_code", "tenant"),
+    [
+        (
+            "default",
+            True,
+            True,
+            False,
+            "discord:guild-dup: diverged (agent:default)",
+            1,
+            {
+                "status": "diverged",
+                "changed": [{"kind": "agent", "name": "default"}],
+                "warning": False,
+            },
+        ),
+        (
+            "default",
+            True,
+            True,
+            True,
+            "discord:guild-dup: diverged (agent:default) [warning: designated QA tenant]",
+            0,
+            {
+                "status": "diverged",
+                "changed": [{"kind": "agent", "name": "default"}],
+                "warning": True,
+            },
+        ),
+        (
+            "default",
+            False,
+            True,
+            False,
+            "discord:guild-dup: in sync",
+            0,
+            {"status": "in_sync", "changed": [], "warning": False},
+        ),
+        (
+            "Acme[/]",
+            True,
+            True,
+            False,
+            "discord:guild-dup: diverged (agent:Acme[/])",
+            1,
+            {
+                "status": "diverged",
+                "changed": [{"kind": "agent", "name": "Acme[/]"}],
+                "warning": False,
+            },
+        ),
+        (
+            "default",
+            True,
+            False,
+            True,
+            "discord:guild-dup: unverifiable — could not compare against the shipped spec "
+            "[warning: designated QA tenant]",
+            0,
+            {"status": "unverifiable", "changed": [], "warning": True},
+        ),
+    ],
+    ids=[
+        "an apply would archive it",
+        "it is in the QA tenant",
+        "an apply would keep it",
+        "a removed agent whose name reads as markup",
+        "a listing fails in the QA tenant",
+    ],
+)
+def test_defaults_verify_fails_on_an_agent_only_while_an_apply_would_archive_it(
+    tmp_path: Path,
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    left: str,
+    readable: bool,
+    listed: bool,
+    warned: bool,
+    said: str,
+    exit_code: int,
+    tenant: dict[str, object],
+) -> None:
+    """The seeded agent matches its file; a second one named `left` is there too. Unreadable
+    settings keep every duplicate."""
+
+    async def run() -> list[tuple[str, int]]:
+        tenant_id = await _seed_legacy_tenant(schema_sessionmaker, "discord", "guild-dup")
+        await set_provision_status(schema_sessionmaker, tenant_id=tenant_id, status="ready")
+        state, root = FakeMAState(), _default_tree(tmp_path)
+        rt = _keyed_runtime(schema_sessionmaker, state)
+        await reconcile_tenant_defaults(
+            rt.anthropic, schema_sessionmaker, root, tenant_id=tenant_id, settings=rt.settings
+        )
+        [seeded] = [made for made in state.agents.values() if made["name"] == "default"]
+        state.agents["ag_left"] = {
+            **seeded,
+            "id": "ag_left",
+            "name": left,
+            "metadata": {
+                **cast("dict[str, str]", seeded["metadata"]),
+                MA_METADATA_KEY_NAME: left,
+            },
+            "created_at": "2020-01-01T00:00:00Z",
+        }
+        if not readable:
+            async with schema_sessionmaker.begin() as session:
+                await save_unreadable_policy(session, tenant_id=tenant_id)
+        runs: list[tuple[str, int]] = []
+        for as_json in (False, True):
+            console = Console(file=StringIO(), force_terminal=False, highlight=False, width=200)
+            code = 0
+            try:
+                await defaults_verify(
+                    rt=_keyed_runtime(schema_sessionmaker, state, refuse_environments=not listed),
+                    console=console,
+                    as_json=as_json,
+                    defaults_root=root,
+                    warn_tenants=["discord:guild-dup"] if warned else None,
+                )
+            except typer.Exit as stopped:
+                code = stopped.exit_code
+            runs.append((cast(StringIO, console.file).getvalue(), code))
+        return runs
+
+    [(table, table_exit), (as_json, json_exit)] = asyncio.run(run())
+
+    assert (table_exit, json_exit) == (exit_code, exit_code)
+    assert said in table.splitlines()
+    assert json.loads(as_json) == {
+        "tenants": [{"platform": "discord", "external_id": "guild-dup", **tenant}],
+        "awaiting_reseed": 0,
+        "ok": exit_code == 0,
+    }
 
 
 def test_defaults_apply_when_dry_run_then_each_tenant_reports_one_rename(

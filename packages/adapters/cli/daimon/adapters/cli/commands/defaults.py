@@ -19,6 +19,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.tenants import list_tenants_by_platform
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 defaults_app = typer.Typer(help="System defaults reconciliation.")
 
@@ -48,7 +49,9 @@ def _format_report_table(console: Console, report: ApplyReport) -> None:
         table.add_column(column)
     for bucket in (report.agents, report.environments, report.skills, report.system_config):
         for o in bucket:
-            table.add_row(o.kind, o.name, o.action.value, o.anthropic_id or "", o.error or "")
+            table.add_row(
+                o.kind, Text(o.name), o.action.value, o.anthropic_id or "", Text(o.error or "")
+            )
     console.print(table)
     counts: dict[str, int] = {}
     for o in (
@@ -156,15 +159,16 @@ def _format_verify_table(
     for v in results:
         label = _tenant_label(platform=v.platform, external_id=v.external_id)
         if v.status == "in_sync":
-            console.print(f"{label}: in sync")
+            console.print(f"{label}: in sync", markup=False)
         elif v.status == "diverged":
             names = ", ".join(f"{c['kind']}:{c['name']}" for c in v.changed)
             suffix = " [warning: designated QA tenant]" if v.warning else ""
-            console.print(f"{label}: diverged ({names}){suffix}")
+            console.print(f"{label}: diverged ({names}){suffix}", markup=False)
         else:
             suffix = " [warning: designated QA tenant]" if v.warning else ""
             console.print(
-                f"{label}: unverifiable — could not compare against the shipped spec{suffix}"
+                f"{label}: unverifiable — could not compare against the shipped spec{suffix}",
+                markup=False,
             )
     console.print(
         f"{awaiting_reseed} tenant(s) skipped as awaiting re-seed (pending or failed "

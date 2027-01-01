@@ -50,7 +50,7 @@ from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.agent_rename import AgentRenameRefused
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
-from daimon.core.defaults.metadata import build_metadata
+from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, build_metadata
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
@@ -66,14 +66,17 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_routine, make_tenant
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_spaces import save_space_agents, save_unreadable_policy
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_stub_anthropic,
     list_response,
     make_archive_agent_handler,
+    make_fake_ma_handler,
 )
 from rich.console import Console
 from sqlalchemy import event, text
@@ -1242,6 +1245,122 @@ async def test_agents_archive_says_why_it_keeps_an_agent_a_space_may_use(
 
     assert str(refused.value) == said.format(tenant=tenant.id)
     assert archived == []
+
+
+def _built_ins(
+    tenant_id: uuid.UUID, name: str, agents: tuple[tuple[str, bool], ...]
+) -> tuple[MARouter, list[str]]:
+    """The provider with these agents named `name`, newest first, each marked as Daimon's
+    own or not, and the ids it was told to archive."""
+    state, archived = FakeMAState(), list[str]()
+    for age, (id_, managed) in enumerate(agents):
+        state.agents[id_] = ma_agent(
+            id=id_,
+            name=name,
+            tenant_id=tenant_id,
+            metadata={MA_METADATA_KEY_MANAGED: "true"} if managed else {},
+            created_at=dt.datetime(2026 - age, 1, 1, tzinfo=dt.UTC),
+        ).model_dump(mode="json")
+
+    def on_archive(request: httpx.Request, m: re.Match[str]) -> httpx.Response:
+        archived.append(m.group(1))
+        del state.agents[m.group(1)]
+        return make_archive_agent_handler()(request)
+
+    crud = make_fake_ma_handler(state)
+    router = MARouter()
+    router.add("POST", r"/v1/agents/([^/]+)/archive", on_archive)
+    router.add("GET", r"/v1/agents", lambda request, _m: crud(request))
+    router.add("GET", r"/v1/agents/[^/]+", lambda request, _m: crud(request))
+    router.add("POST", r"/v1/agents/[^/]+", lambda request, _m: crud(request))
+    return router, archived
+
+
+async def _update_agent(
+    sessions: async_sessionmaker[AsyncSession], tmp_path: Path, router: MARouter, name: str
+) -> list[str]:
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=400)
+    rt = build_cli_runtime(sessions, router=router, settings=_FakeSettings())
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text(f"name: {name}\nmodel: claude-sonnet-4-6\nsystem: hello\n")
+    await agents_update(rt=rt, console=console, name=name, path=spec_path)
+    return cast(StringIO, console.file).getvalue().splitlines()
+
+
+_KEPT_FOR_ACME = (
+    "Kept a second agent named default: the Space 'Acme' uses it. Change the Space's agent, "
+    "then update default again."
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "agents", "readable", "cleared", "said"),
+    [
+        (
+            "default",
+            (("ag_newest", False), ("ag_seeded", True), ("ag_oldest", False)),
+            True,
+            ["ag_oldest"],
+            [_KEPT_FOR_ACME],
+        ),
+        (
+            "default",
+            (("ag_newest", False), ("ag_middle", False), ("ag_seeded", True)),
+            True,
+            ["ag_middle"],
+            [_KEPT_FOR_ACME],
+        ),
+        (
+            "default",
+            (("ag_newest", False), ("ag_seeded", True), ("ag_oldest", False)),
+            False,
+            [],
+            [
+                "Kept a second agent named default: the access settings could not be read, so a "
+                "Space may use it. Fix them, then update default again."
+            ],
+        ),
+        (
+            "Acme[/]",
+            (("ag_newest", False), ("ag_older", False)),
+            False,
+            [],
+            [
+                "Kept a second agent named Acme[/]: the access settings could not be read, so a "
+                "Space may use it. Fix them, then update Acme[/] again."
+            ],
+        ),
+    ],
+    ids=[
+        "kept, then archived",
+        "archived, then kept",
+        "unreadable settings",
+        "a name that reads as markup",
+    ],
+)
+async def test_agents_update_keeps_the_older_namesake_a_space_may_reach(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    name: str,
+    agents: tuple[tuple[str, bool], ...],
+    readable: bool,
+    cleared: list[str],
+    said: list[str],
+) -> None:
+    """The seeded `default` answers over a newer agent of that name, so an update of the
+    newer one must not clear the seeded one away."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await make_tenant(s, platform="cli", workspace_id="local")
+        if readable:
+            await save_space_agents(s, tenant_id=tenant.id, agents={"Acme": "daimon"})
+        else:
+            await save_unreadable_policy(s, tenant_id=tenant.id)
+    router, archived = _built_ins(tenant.id, name, agents)
+
+    printed = await _update_agent(db_session_factory, tmp_path, router, name)
+
+    assert archived == cleared
+    assert printed == [f"✓ updated agent '{name}'", *said]
 
 
 async def test_agents_archive_archives_an_agent_daimon_stores_itself(
