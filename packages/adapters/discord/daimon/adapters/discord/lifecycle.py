@@ -1444,6 +1444,7 @@ class DiscordTurnLifecycle(OutputGate):
             if not summary_on_card:
                 self._terminal_shown = True  # the answer that follows is the turn's end
                 return
+            self._terminal_card_wanted = wanted_now()
             self._message_ref = await self._send_message(
                 role="status", **_card_send(content, mention=mention)
             )
@@ -1879,7 +1880,11 @@ class DiscordTurnLifecycle(OutputGate):
             }
         else:
             render = _classic_write(shown)
-        with while_wanted(write.wanted if write is not None else wanted_now()):
+        if write is not None:
+            wanted = write.wanted
+        else:  # a card that went up with its last render, or an answer's own message
+            wanted = self._terminal_card_wanted if self._summary_on_card else wanted_now()
+        with while_wanted(wanted):
             return await self._edit_message(
                 message, terminal_override=True, recover_missing=False, **render
             )

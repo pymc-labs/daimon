@@ -379,7 +379,7 @@ class DiscordMessages:
         *,
         reply: bool = False,
         live: Callable[[], bool] | None = None,
-        unknown_is_yes: bool = False,
+        permission: Callable[[UUID, object, str], Awaitable[Permission]] | None = None,
     ) -> bool:
         """Send one notice about a message into the place it is handled in.
 
@@ -400,7 +400,7 @@ class DiscordMessages:
             # The pass would find a rule against posting in the message's own channel by
             # itself. Of a rule in the thread an opening mention was sent to it knows nothing.
             no_is_final=elsewhere,
-            unknown_is_yes=unknown_is_yes,
+            permission=permission or self._permission,
         )
         return await self._bounded(work) != "later"
 
@@ -420,7 +420,7 @@ class DiscordMessages:
         reference: discord.MessageReference | None,
         live: Callable[[], bool],
         no_is_final: bool,
-        unknown_is_yes: bool = False,
+        permission: Callable[[UUID, object, str], Awaitable[Permission]],
     ) -> _Delivery:
         """One look at the rules, and one send right after it with no wait between. The send
         after an archived thread was reopened is preceded by the same look. The part of it that
@@ -441,8 +441,8 @@ class DiscordMessages:
             if is_stopped():
                 refusal = "silent"
                 return False
-            allowed = await self._permission(tenant_id, place, message_id)
-            if allowed == "no" or (allowed == "unknown" and not unknown_is_yes):
+            allowed = await permission(tenant_id, place, message_id)
+            if allowed != "yes":
                 refusal = "silent" if allowed == "no" and no_is_final else "later"
                 return False
             await authorize_output()
@@ -600,6 +600,7 @@ class DiscordMessages:
                 reference=_reference(int(message_id), int(row.extra["channel_id"]), guild.id),
                 live=self._may_end,
                 no_is_final=False,
+                permission=self._permission,
             )
 
         return await self._bounded(work()) == "sent"

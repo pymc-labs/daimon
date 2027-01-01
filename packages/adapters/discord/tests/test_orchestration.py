@@ -19,6 +19,7 @@ import aiohttp
 import anthropic as _anthropic
 import discord
 import pytest
+import structlog
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -1151,6 +1152,10 @@ class TestProtectedChannelAdmission:
             message.create_thread.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
 
+def _refused_as_protected(logs: list[Any]) -> list[Any]:
+    return [entry for entry in logs if entry["event"] == "turn.skipped.writers_none"]
+
+
 class TestProtectedChannelNotice:
     """QA-NEW13: a mention in a Who-can-post-Nobody channel is not silent. The
     mention gets a 🔒 reaction and the author a direct message naming the rule
@@ -1178,6 +1183,7 @@ class TestProtectedChannelNotice:
             message = _make_channel_message(channel_id=789, author_id=author_id)
             message.channel.category_id = None
         message.author.send = AsyncMock()
+        message.id = discord.utils.time_snowflake(datetime.now(UTC))  # a replay drops an old one
         return message
 
     @pytest.mark.parametrize("in_thread", [False, True], ids=["channel", "thread-under-it"])
@@ -1279,8 +1285,10 @@ class TestProtectedChannelNotice:
         )
         message = self._protected_message()
 
-        await bot.on_message(message, startup_replay=True)
+        with structlog.testing.capture_logs() as logs:
+            await bot.on_message(message, startup_replay=True)
 
+        assert [entry.get("state") for entry in _refused_as_protected(logs)] == ["protected"]
         message.add_reaction.assert_not_called()
         message.author.send.assert_not_called()
 
@@ -1415,12 +1423,18 @@ class TestProtectedChannelNotice:
         )
         message = self._protected_message()
 
-        with patch(
-            "daimon.adapters.discord.bot._channel_protection_state",
-            new=AsyncMock(return_value=ProtectionState.UNPROTECTED),
+        with (
+            patch(
+                "daimon.adapters.discord.bot._channel_protection_state",
+                new=AsyncMock(return_value=ProtectionState.UNPROTECTED),
+            ) as at_entry,
+            structlog.testing.capture_logs() as logs,
         ):
             await bot.on_message(message, startup_replay=True)
 
+        at_entry.assert_awaited()
+        [refusal] = _refused_as_protected(logs)
+        assert "state" not in refusal, "admission refused it, not the entry check"
         message.channel.send.assert_not_called()
         assert ("🔒",) not in [c.args for c in message.add_reaction.await_args_list], (
             "no lock reaction (the entry's 👀 is the existing pre-admission acknowledgement)"

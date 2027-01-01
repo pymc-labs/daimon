@@ -389,6 +389,8 @@ class _ObservedBot(DaimonBot):
         *,
         startup_replay: bool = False,
         resume_admitted: bool = False,
+        edited: bool = False,
+        in_thread: discord.Thread | None = None,
     ) -> None:
         # Gateway callbacks are scheduled: an owner can replace deps after deliver.
         _require_runtime_bound(self.runtime, self.native)
@@ -417,6 +419,8 @@ class _ObservedBot(DaimonBot):
             message,
             startup_replay=startup_replay,
             resume_admitted=resume_admitted,
+            edited=edited,
+            in_thread=in_thread,
         )
 
     def _schedule_event(

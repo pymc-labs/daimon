@@ -70,12 +70,16 @@ To go back to a release without this setting:
    ```sql
    SELECT count(*) FROM discord_message_admissions
    WHERE handled IS FALSE
-      OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'));
+      OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'))
+      OR turn_card_intent_id IN (
+        SELECT id FROM turn_card_intents WHERE status = 'prepared'
+      );
    ```
 
-   Messages that are being handled count too. At 0 no notice is waiting; after a
-   crash, let the next process check its open cards first. An older release sends
-   none of these notices, and no waiting time makes a higher count safe.
+   Messages that are being handled count too. So do those whose card is not
+   settled, also after their notice: an older release could answer them again. At
+   0 none of these is left. An older release sends none of these notices, and no
+   waiting time makes a higher count safe.
 2. Remove the variable from every Daimon process that shares the environment.
 3. Start the older release.
 

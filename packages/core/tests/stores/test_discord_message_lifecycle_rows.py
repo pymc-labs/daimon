@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -478,6 +480,43 @@ async def test_a_card_that_was_never_posted_reopens_only_its_own_messages(
     assert (after["handled"], after["owner_key"]) == (False, owner)
     assert {name: after[name] for name in CLEARED} == dict.fromkeys(CLEARED)
     assert await has_released_messages(db_session, intent_ids=(uuid4(), intent))
+
+
+_BY_ITS_CARD = {"handled": True, "ending": "card"}
+_TOLD = {"handled": True, "ending": "failed", "shown_at": datetime(2026, 1, 1, tzinfo=UTC)}
+
+
+@pytest.mark.parametrize(
+    ("row", "card", "open_"),
+    [
+        ({}, None, True),
+        ({"handled": True, "ending": "failed"}, None, True),
+        (_BY_ITS_CARD, "prepared", True),
+        (_TOLD, "prepared", True),
+        ({"handled": True}, "prepared", True),
+        (_BY_ITS_CARD, "posted", False),
+        (_TOLD, "retired", False),
+        ({"handled": True}, None, False),
+    ],
+    ids=[
+        "waiting",
+        "failed, not told",
+        "its card may not be up",
+        "told, its card may not be up",
+        "a reader's card may not be up",
+        "answered",
+        "told",
+        "finished by a reader",
+    ],
+)
+async def test_the_documented_query_counts_what_an_older_release_would_lose_or_repeat(
+    db_session: AsyncSession, tenant_id: UUID, row: dict[str, Any], card: str | None, open_: bool
+) -> None:
+    page = (Path(__file__).parents[4] / "docs/discord-restarts.md").read_text()
+    [query] = re.findall(r"```sql\n(.*?)```", page, re.DOTALL)
+    intent = None if card is None else await _intent(db_session, tenant_id, card)
+    await _put(db_session, tenant_id, "1", new_owner_key(), turn_card_intent_id=intent, **row)
+    assert await db_session.scalar(text(query)) == int(open_)
 
 
 # --- Pruning ------------------------------------------------------------------------------

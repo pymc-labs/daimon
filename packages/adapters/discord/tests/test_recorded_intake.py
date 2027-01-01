@@ -10,10 +10,15 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 from daimon.adapters.discord.bot import GLOBAL_CAP_NOTICE, TENANT_CAP_NOTICE, DaimonBot
+from daimon.core.config import AllowedWorkspacesSettings
+from daimon.core.membership import Membership
+from daimon.core.stores import workflow_waits
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import FAILED_NOTICE, REFUSED_NOTICE
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.message_processes import LONG_DEAD_S
+from daimon.testing.workflows import make_world
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .recorded_room import BOB, CHANNEL, GUILD, TENANT, Room, Turn, open_room
@@ -164,6 +169,32 @@ async def test_when_the_database_is_away_only_a_first_delivery_says_so(
         assert room.turns == []
 
 
+@pytest.mark.parametrize("meanwhile", ["its rule is unreadable", "the server is retired"])
+async def test_a_notice_without_a_row_goes_only_where_the_server_is_served(
+    db_committing_engine: AsyncEngine, db_clean: None, meanwhile: str
+) -> None:
+    """The place was open when the message arrived; a rule that cannot be read changes nothing."""
+    async with open_room(db_committing_engine) as room:
+        message, settings = room.message(), cast(Any, room.bot.runtime.settings)
+        retired = meanwhile == "the server is retired"
+        if retired:  # It is not served as soon as a list of servers leaves it out.
+            await room.sql("UPDATE tenants SET retired_at = now() WHERE id = :id", id=TENANT)
+        others = AllowedWorkspacesSettings(discord=("1",))
+
+        def then() -> None:
+            if retired:
+                settings.allowed_workspaces = others
+            else:
+                room.faults.fail_statement("FROM tenant_access_policies")
+
+        room.faults.at_statement(CLAIM, then)
+        room.faults.fail_commit(CLAIM, times=2)
+        await room.bot.on_message(message)
+        assert room.turns == [] and await room.row(message) is None
+        assert room.faults.broken == (2 if retired else 3)
+        assert len(room.told()) == (0 if retired else 1)
+
+
 async def test_a_duplicate_that_fails_leaves_the_running_answer_alone(
     db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
@@ -255,51 +286,144 @@ async def test_a_workflow_takes_a_new_mention_and_leaves_no_row(
 
 
 @pytest.mark.parametrize("listens", [False, True])
-@pytest.mark.parametrize("how", ["live", "edit", "scan"])
-async def test_a_new_mention_is_answered_although_the_look_for_an_earlier_delivery_failed(
-    db_committing_engine: AsyncEngine, db_clean: None, how: str, listens: bool
+async def test_a_live_mention_goes_on_although_the_look_for_an_earlier_delivery_failed(
+    db_committing_engine: AsyncEngine, db_clean: None, listens: bool
 ) -> None:
-    """A live one goes the ordinary way, workflows first. One that comes again starts none."""
+    """The ordinary way, workflows first."""
     async with open_room(db_committing_engine) as room:
         if listens:
             await room.workflow_listens()
         message = room.message()
         room.faults.fail_statement(LOOK)
-        await room.bot.on_message(message, startup_replay=how == "scan", edited=how == "edit")
+        await room.bot.on_message(message)
         await room.bot.on_message(message)
         await room.settle()
         assert room.faults.broken == 1
-        started = int(how == "live" and listens)
-        assert await room.workflow_starts() == started and len(room.turns) == 1 - started
+        assert await room.workflow_starts() == int(listens) and len(room.turns) == 1 - listens
 
 
 @pytest.mark.parametrize("how", ["edit", "scan"])
-async def test_a_failed_look_starts_no_workflow_on_an_answered_message(
-    db_committing_engine: AsyncEngine, db_clean: None, how: str
+@pytest.mark.parametrize("before", ["a workflow took it", "answered", "nobody had it"])
+async def test_a_message_that_comes_again_ends_where_its_look_fails(
+    db_committing_engine: AsyncEngine, db_clean: None, how: str, before: str
 ) -> None:
+    """It can have run before. What a workflow took has no row that would say so."""
     async with open_room(db_committing_engine) as room:
+        again = {"startup_replay": how == "scan", "edited": how == "edit"}
         message = room.message()
-        await room.left_by("writer", message, silent_for_s=0.0, handled=True, ending="card")
-        await room.workflow_listens()
+        if before == "answered":
+            await room.left_by("writer", message, silent_for_s=0.0, handled=True, ending="card")
+        if before != "nobody had it":
+            await room.workflow_listens()
+        if before == "a workflow took it":
+            await room.bot.on_message(message)
+        started, row = await room.workflow_starts(), await room.row(message)
+        assert started == int(before == "a workflow took it") and (row is None or row[0])
         room.faults.fail_statement(LOOK)
-        await room.bot.on_message(message, startup_replay=how == "scan", edited=how == "edit")
+        await room.bot.on_message(message, **again)
         await room.settle()
         assert room.faults.broken == 1
-        assert await room.workflow_starts() == 0 and room.turns == [] and room.told() == []
+        assert await room.workflow_starts() == started and await room.row(message) == row
+        assert room.turns == [] and room.told() == []
+        await room.bot.on_message(message, **again)
+        await room.settle()
+        assert await room.workflow_starts() == started
+        assert len(room.turns) == int(before == "nobody had it"), "the next look answers it"
 
 
-@pytest.mark.parametrize("how", ["live", "scan"])
 async def test_a_live_mention_whose_look_and_claim_both_fail_gets_an_error(
-    db_committing_engine: AsyncEngine, db_clean: None, how: str
+    db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
     async with open_room(db_committing_engine) as room:
         message = room.message()
         room.faults.fail_statement(LOOK)
         room.faults.fail_commit(CLAIM, times=2)
-        await room.bot.on_message(message, startup_replay=how == "scan")
+        await room.bot.on_message(message)
         await room.settle()
         assert room.faults.broken == 3 and await room.row(message) is None
-        assert len(room.told()) == int(how == "live") and room.turns == []
+        assert len(room.told()) == 1 and room.turns == []
+
+
+# --- Membership ---
+
+
+def _leaves_at(room: Room, statement: str, message: Any) -> list[asyncio.Task[None]]:
+    """The author leaves the server each time `statement` runs. Discord, asked, says so."""
+    left = list[asyncio.Task[None]]()
+    event: Any = SimpleNamespace(guild_id=GUILD, user=SimpleNamespace(id=message.author.id))
+    room.faults.at_statement(
+        statement,
+        lambda: left.append(asyncio.create_task(room.bot.on_raw_member_remove(event))),
+    )
+    return left
+
+
+async def test_a_member_removed_while_the_look_waits_gets_no_turn(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    async with open_room(db_committing_engine) as room:
+        asked = AsyncMock(return_value=Membership(is_member=False))
+        room.bot.membership_resolver._fetch = asked  # pyright: ignore[reportPrivateUsage]
+
+        async def own_admission(turn: Turn) -> None:
+            await DaimonBot._orchestrate(  # pyright: ignore[reportPrivateUsage]
+                room.bot, turn.message, str(GUILD), TENANT, **turn.given
+            )
+
+        room.script = own_admission
+        message = room.message(where=room.thread())
+        left = _leaves_at(room, LOOK, message)
+        await room.bot.on_message(message)
+        await asyncio.gather(*left)
+        await room.settle()
+        assert len(left) == 1 and len(room.turns) == 1
+        asked.assert_awaited_once()
+        [told] = room.told(message.channel)
+        assert "can't accept your request here" in told
+        assert await room.row(message) == (True, "refused", True, True)
+
+
+async def _asks(room: Room) -> int:
+    """A workflow's open question in this server; the id of its post."""
+    nodes = {"ok": {"kind": "approval", "next": "f"}, "f": {"kind": "finish"}}
+    async with room.sessions() as session:
+        tenant = await get_tenant(session, TENANT)
+        world = await make_world(session, nodes, "ok", tenant=tenant)
+    run, post = await world.run(), room.message().id
+    wait_id = await world.park(run.id, "ok")
+    async with room.sessions.begin() as session:
+        await workflow_waits.record_post(
+            session,
+            tenant_id=TENANT,
+            wait_id=wait_id,
+            platform="discord",
+            channel_id=str(CHANNEL),
+            thread_id=None,
+            message_id=str(post),
+            addressee_account_id=None,
+        )
+    return post
+
+
+@pytest.mark.parametrize("leaves", [False, True])
+@pytest.mark.parametrize("mode", ["writer", "reader"])
+async def test_an_answer_to_a_workflow_records_its_author_as_a_member_on_arrival(
+    db_committing_engine: AsyncEngine, db_clean: None, mode: str, leaves: bool
+) -> None:
+    """One who leaves while the workflow takes the answer has left."""
+    async with open_room(db_committing_engine, mode=mode) as room:
+        asked = AsyncMock(return_value=Membership(is_member=False))
+        resolver = room.bot.membership_resolver
+        resolver._fetch = asked  # pyright: ignore[reportPrivateUsage]
+        message = room.message("well", mentions=False)
+        message.reference = SimpleNamespace(message_id=await _asks(room))
+        left = _leaves_at(room, "workflow_wait_posts", message) if leaves else []
+        await room.bot.on_message(message)
+        await asyncio.gather(*left)
+        message.reply.assert_awaited_once()
+        assert room.turns == [] and bool(left) == leaves
+        found = await resolver.resolve(TENANT, str(GUILD), str(message.author.id))
+        assert found.is_member is not leaves and asked.await_count == int(leaves)
 
 
 # --- Typed stop ---

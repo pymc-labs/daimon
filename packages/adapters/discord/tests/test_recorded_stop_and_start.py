@@ -597,7 +597,7 @@ async def test_a_failure_that_ends_after_the_record_closed_tells_nobody(
         name = "_end_prologue_failure" if fails == "the look" else "_claim_in_doubt"
         handler, closed = getattr(room.bot, name), list[bool]()
         messages: Any = room.bot._messages  # pyright: ignore[reportPrivateUsage]
-        ask = messages._permission
+        ask = room.bot._may_send_once  # pyright: ignore[reportPrivateUsage]
 
         async def last_look(*args: Any) -> Any:
             allowed = await ask(*args)
@@ -610,7 +610,7 @@ async def test_a_failure_that_ends_after_the_record_closed_tells_nobody(
                 closed.append(True)
                 messages.closing = room.faults.away = True
             else:
-                messages._permission = last_look
+                room.bot._may_send_once = last_look  # type: ignore[method-assign]
                 if fails == "the claim":
                     room.faults.fail_statement(CLAIM)
             await handler(*args, **given)

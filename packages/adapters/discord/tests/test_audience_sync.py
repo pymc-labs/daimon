@@ -2326,6 +2326,8 @@ async def test_a_ready_marks_the_gateway_connected_and_renews_before_any_slower_
         sessionmaker=None,
     )
     bot._non_production = False
+    bot._messages = types.SimpleNamespace(start_pass=lambda: None)
+    bot._start_hold, bot._readies_before_scan = None, 0
     renewing = asyncio.Event()
 
     async def run(_guilds: object) -> None:

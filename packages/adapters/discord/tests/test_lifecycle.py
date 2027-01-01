@@ -508,20 +508,31 @@ async def test_progress_settled_before_terminal_or_missing_needs_no_repair(
 @pytest.mark.parametrize("late", ["progress", "replacement"])
 @pytest.mark.parametrize(
     ("ending", "is_failure"),
-    [("failure", True), ("markup", True), ("empty", True), ("done", False), ("stopped", False)],
+    [
+        ("failure", True),
+        ("pinged failure", True),
+        ("markup", True),
+        ("empty", True),
+        ("done", False),
+        ("stopped", False),
+    ],
 )
 async def test_only_a_failure_asks_again_whenever_its_card_is_written_again(
     ending: str, is_failure: bool, late: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A progress write lands after the last render, which is then written again; the debit is
     written later still. Lost in between, a failure is not written; an answer or a stop is."""
-    card, other = MagicMock(spec=discord.Message), MagicMock(spec=discord.Message)
-    card.id, other.id = 1, 2
+    card, other, anew = (MagicMock(spec=discord.Message) for _ in range(3))
+    card.id, other.id, anew.id = 1, 2, 3
     started, release = asyncio.Event(), asyncio.Event()
     may, wanted = [True], list[bool]()
+    pinged = ending == "pinged failure"
+    cards = iter((card, anew))
 
     async def send(**_: Any) -> Any:
-        return card
+        if started.is_set():  # the card that pings goes up anew
+            wanted.append(wanted_now()())
+        return next(cards)
 
     async def edit(_ref: Any, **_: Any) -> Any:
         if not started.is_set():
@@ -530,8 +541,19 @@ async def test_only_a_failure_asks_again_whenever_its_card_is_written_again(
             return other if late == "replacement" else None
         wanted.append(wanted_now()())
 
+    async def delete(ref: Any) -> None:
+        if ref is not card:
+            raise discord.ClientException("may not delete")
+
     lc = DiscordTurnLifecycle(
-        send=send, edit=edit, agent_name="test", model_id="m", may_show_failure=lambda: may[0]
+        send=send,
+        edit=edit,
+        delete=delete if pinged else None,
+        agent_name="test",
+        model_id="m",
+        requester_id=42 if pinged else None,
+        in_dm=False,
+        may_show_failure=lambda: may[0],
     )
     await lc.post_initial()
     lc._last_flush = time.monotonic() - 11
@@ -552,7 +574,7 @@ async def test_only_a_failure_asks_again_whenever_its_card_is_written_again(
     }
     with monkeypatch.context() as patch_time:
         patch_time.setattr(lifecycle_module, "_PROGRESS_SETTLE_S", 0.01)
-        if ending == "failure":
+        if ending.endswith("failure"):
             await lc.on_terminal_failure(TurnState(), RuntimeError("boom"))
         else:
             await lc.on_terminal_success(states[ending])
@@ -562,9 +584,11 @@ async def test_only_a_failure_asks_again_whenever_its_card_is_written_again(
     release.set()
     async with hang_limit("the late write"):
         await asyncio.gather(*pending)
-    assert len(wanted) == shown + 1, "the last render again"
+    # The late progress write went to the card that was deleted; nothing is shown there again.
+    rewritten = 0 if pinged and late == "progress" else 1
+    assert len(wanted) == shown + rewritten, "the last render again"
     assert await lc._show_late_debit(0.5)
-    assert wanted[shown:] == [not is_failure] * 2
+    assert wanted[shown:] == [not is_failure] * (rewritten + 1)
 
 
 async def test_abandoned_render_does_not_leave_a_progress_task_waiting_for_terminal() -> None:

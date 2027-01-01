@@ -4126,12 +4126,10 @@ class DaimonBot(commands.Bot):
         sent_at = discord.utils.snowflake_time(message.id)
         return datetime.now(UTC) - sent_at > MESSAGE_LEDGER_HORIZON
 
-    async def _routed_as_chat(
-        self, message: discord.Message, guild_id: int, *, unread: bool
-    ) -> bool:
+    async def _routed_as_chat(self, message: discord.Message, guild_id: int) -> bool | None:
         """Whether an earlier delivery of the message went on as chat: then no workflow may
-        take this one. Only a message no workflow took ever gets a row. `unread` is the
-        answer when that cannot be read."""
+        take this one. Only a message no workflow took ever gets a row. None when that
+        cannot be read."""
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
         try:
             async with self.runtime.sessionmaker() as session:
@@ -4142,10 +4140,9 @@ class DaimonBot(commands.Bot):
             log.warning(
                 "discord.admission.look_failed",
                 message_id=str(message.id),
-                taken_as_routed=unread,
                 exc_info=True,
             )
-            return unread
+            return None
 
     async def _workflow_would_take(self, message: discord.Message, *, mentioned: bool) -> bool:
         """For a process that is stopping: whether the message is a workflow's. It starts none,
@@ -4221,13 +4218,34 @@ class DaimonBot(commands.Bot):
 
         if only_drops():
             return
+        if (
+            not startup_replay
+            and not resume_admitted
+            and not storing
+            and not isinstance(message, ButtonMessage)
+            and message.guild is not None
+            and isinstance(message.author, discord.Member)
+            and not message.author.bot
+        ):
+            # Timestamp actual ingress, before the first wait of any kind. A queued
+            # message's old Member snapshot must never restore a revoked role.
+            # A button's snapshot predates its seed/switch reads; admission uses
+            # current membership evidence instead of re-observing that snapshot.
+            guild_id = str(message.guild.id)
+            self.membership_resolver.observe(
+                derive_tenant_uuid(platform="discord", workspace_id=guild_id),
+                guild_id,
+                str(message.author.id),
+                member_facts(message.author),
+            )
 
         def too_old() -> bool:
             """Asked after every wait before the claim: the row that would prove an answer is
             only kept for so long. A message that just arrived is never too old."""
             return (startup_replay or edited) and self._too_old(message)
 
-        routed = (
+        routed: bool | None = False
+        if (
             recorded
             and not storing
             and not resume_admitted
@@ -4245,12 +4263,14 @@ class DaimonBot(commands.Bot):
                     bot_names=self._plain_text_names(message.guild),
                 )
             )
-            # A live mention is most likely new, and must not be lost to a failed look: its
-            # claim decides. One that comes again may be answered already.
-            and await self._routed_as_chat(
-                message, message.guild.id, unread=startup_replay or edited
-            )
-        )
+        ):
+            routed = await self._routed_as_chat(message, message.guild.id)
+            if routed is None and (startup_replay or edited):
+                # It may have run before, as chat or as a workflow's. A row it has is
+                # finished by the pass or the next scan.
+                log.info("discord.admission.delivery_dropped", message_id=str(message.id))
+                return
+            # A live mention is most likely new, and goes on: its claim decides.
         if too_old() or (recorded and only_drops()):
             return
         if (
@@ -4267,26 +4287,6 @@ class DaimonBot(commands.Bot):
             )
         ):
             return  # a workflow ask's answer, not a turn
-        if (
-            not startup_replay
-            and not resume_admitted
-            and not storing
-            and not isinstance(message, ButtonMessage)
-            and message.guild is not None
-            and isinstance(message.author, discord.Member)
-            and not message.author.bot
-        ):
-            # Timestamp actual ingress, before routing/queue waits. A queued
-            # message's old Member snapshot must never restore a revoked role.
-            # A button's snapshot predates its seed/switch reads; admission uses
-            # current membership evidence instead of re-observing that snapshot.
-            guild_id = str(message.guild.id)
-            self.membership_resolver.observe(
-                derive_tenant_uuid(platform="discord", workspace_id=guild_id),
-                guild_id,
-                str(message.author.id),
-                member_facts(message.author),
-            )
         is_webhook_post = isinstance(message.webhook_id, int)
         live_typed_mention = (
             not startup_replay
@@ -4803,7 +4803,11 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """Nobody tries this notice again, and it is not begun once the record closes."""
         await self._messages.say(
-            place, message, view, live=lambda: not self._messages.closing, unknown_is_yes=True
+            place,
+            message,
+            view,
+            live=lambda: not self._messages.closing,
+            permission=self._may_send_once,
         )
 
     async def _claim_in_doubt(
@@ -5196,10 +5200,27 @@ class DaimonBot(commands.Bot):
         "no" closes the message for good and in silence, so it is only said of what is
         certain: a rule that was read, a thread that is gone, a room that takes no messages.
         """
-        guild = self._served().get(tenant_id)
+        guild = await self._guild_served_now(tenant_id)
         # The gate is also shut when its own read failed, so neither proves anything.
-        if guild is None or not await self.serves_now(guild.id):
-            return "unknown"
+        return "unknown" if guild is None else await self._rule_on(guild, place, message_id)
+
+    async def _may_send_once(
+        self, tenant_id: uuid.UUID, place: object, message_id: str
+    ) -> Permission:
+        """`_may_send` for a notice that is sent now or never. A rule that cannot be read counts
+        as open, as it did when the message arrived; a server that is not served does not."""
+        guild = await self._guild_served_now(tenant_id)
+        if guild is None:
+            return "no"
+        rule = await self._rule_on(guild, place, message_id)
+        return "yes" if rule == "unknown" else rule
+
+    async def _guild_served_now(self, tenant_id: uuid.UUID) -> discord.Guild | None:
+        guild = self._served().get(tenant_id)
+        return guild if guild is not None and await self.serves_now(guild.id) else None
+
+    async def _rule_on(self, guild: discord.Guild, place: object, message_id: str) -> Permission:
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
         if not isinstance(place, discord.abc.Messageable):
             return "no"
         if getattr(getattr(place, "guild", None), "id", None) != guild.id:
