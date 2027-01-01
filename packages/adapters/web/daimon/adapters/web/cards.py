@@ -113,7 +113,9 @@ class WebCards:
                 await posted.settle(self._sessionmaker, ended)
 
             answer = await self._controls.confirm(prompt, post=post, retire=retire)
-            lifecycle().next_segment()
+            resumed = lifecycle()
+            resumed.next_segment()
+            await resumed.name_segment()
             return answer
 
         return confirm

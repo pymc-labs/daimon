@@ -17,7 +17,7 @@ import pytest
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.invites import issue_link
 from daimon.adapters.web.turns import WebTurns
-from daimon.core.config import Settings
+from daimon.core.config import McpSettings, Settings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import (
@@ -144,9 +144,13 @@ def build_turns(
     router: MARouter,
     defaults_root: Path,
     handler: Any = None,
+    mcp: McpSettings | None = None,
 ) -> WebTurns:
-    """`handler` answers in the router's place, to look at a request or hold it."""
+    """`handler` answers in the router's place, to look at a request or hold it. With `mcp`,
+    sessions carry Daimon's own tools, which needs the vault routes."""
     settings = test_settings()
+    if mcp is not None:
+        settings.mcp = mcp
     settings.defaults_root = defaults_root
     deps = build_turn_deps(
         settings,

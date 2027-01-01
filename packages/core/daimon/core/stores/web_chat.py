@@ -21,8 +21,8 @@ from daimon.core.stores.domain import (
     WebMessageStatus,
     WebThreadRow,
 )
-from sqlalchemy import delete, literal, select, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import cast, delete, literal, select, tuple_, update
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -180,6 +180,31 @@ async def update_thread(
         values["updated_at"] = updated_at
     if values:
         await session.execute(update(WebThread).where(WebThread.id == thread_id).values(**values))
+
+
+async def record_agent(
+    session: AsyncSession, thread: WebThreadRow, *, agent_id: str, agent_name: str
+) -> WebThreadRow:
+    """The thread with the agent last admitted to answer it, whether or not that turn
+    finishes. When it changes, earlier replies that name no agent keep the name they were
+    shown under: a label, not proof of who wrote them."""
+    if (thread.agent_id, thread.agent_name) == (agent_id, agent_name):
+        return thread
+    values = {"agent_id": agent_id, "agent_name": agent_name}
+    await session.execute(update(WebThread).where(WebThread.id == thread.id).values(**values))
+    if thread.agent_id != agent_id:
+        named = WebMessage.blocks.op("||")(cast({"agent_name": thread.agent_name}, JSONB))
+        await session.execute(
+            update(WebMessage)
+            .where(
+                WebMessage.thread_id == thread.id,
+                WebMessage.role == "assistant",
+                WebMessage.status != "running",
+                WebMessage.blocks["agent_name"].astext.is_(None),
+            )
+            .values(blocks=named)
+        )
+    return thread.model_copy(update=values)
 
 
 async def delete_thread(session: AsyncSession, *, thread_id: uuid.UUID, now: datetime) -> None:

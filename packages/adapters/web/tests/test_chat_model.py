@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13,12 +14,21 @@ from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.adapters.web.chat_model import model_on, thread_model
 from daimon.adapters.web.refusals import backend_refusal
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import agent_backends
+from daimon.core.stores import agent_backends, tenants
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.domain import AgentBackendRevision, FeatureTarget
+from daimon.core.stores.domain import (
+    AgentBackendRevision,
+    FeatureTarget,
+    WebPersonRow,
+    WebThreadRow,
+)
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.web_identity import place_of, thread_key
+from daimon.testing.factories import make_tenant_config
 from daimon.testing.ma_models import ma_agent
+from mux.testing.drivers.anthropic.ma import list_response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN as _OWN
@@ -37,6 +47,30 @@ def _denied(cause: str | None) -> AdmissionDenied:
         cause=cause,  # pyright: ignore[reportArgumentType]
         provider="openai",
     )
+
+
+async def _bound_chat(db: AsyncSession, person: WebPersonRow) -> WebThreadRow:
+    """A chat with `helper` as the web opens one: bound to it."""
+    thread = await chat_store.create_thread(
+        db,
+        tenant_id=person.tenant_id,
+        person_id=person.id,
+        agent_id="ag_w",
+        agent_name="helper",
+        title="New chat",
+    )
+    await create_binding(
+        db,
+        tenant_id=person.tenant_id,
+        platform="web",
+        parent_channel_id=place_of(person.id),
+        thread_id=thread_key(thread.id),
+        responder_ma_agent_id="ag_w",
+        responder_name="helper",
+        creator_account_id=person.account_id,
+        kind="web",
+    )
+    return thread
 
 
 def test_the_header_model_follows_the_provider_the_chat_is_on() -> None:
@@ -90,17 +124,7 @@ async def test_the_way_back_answers_with_a_line_or_the_words_that_refuse(
     await _admin(db_session_factory, owner)
     settings = provider_choice(monkeypatch, "openai")
     async with db_session_factory.begin() as db:
-        threads = [
-            await chat_store.create_thread(
-                db,
-                tenant_id=person.tenant_id,
-                person_id=person.id,
-                agent_id="ag_w",
-                agent_name="helper",
-                title="New chat",
-            )
-            for person in (owner, member)
-        ]
+        threads = [await _bound_chat(db, person) for person in (owner, member)]
     answers: list[httpx.Response] = []
     for person, thread in zip((owner, member), threads, strict=True):
         token = await _token(db_session_factory, person)
@@ -127,17 +151,7 @@ async def test_a_chat_keeps_its_own_model_and_a_member_cannot_move_it_off_the_pr
     await _admin(db_session_factory, owner)
     settings = provider_choice(monkeypatch, "openai")
     async with db_session_factory.begin() as db:
-        threads = [
-            await chat_store.create_thread(
-                db,
-                tenant_id=person.tenant_id,
-                person_id=person.id,
-                agent_id="ag_w",
-                agent_name="helper",
-                title="New chat",
-            )
-            for person in (owner, member)
-        ]
+        threads = [await _bound_chat(db, person) for person in (owner, member)]
     haiku, luna = "anthropic:claude-haiku-5-5", "openai:gpt-6-luna"
     token = await _token(db_session_factory, owner)
     async with _client(
@@ -206,3 +220,117 @@ async def test_the_header_shows_the_model_of_the_provider_the_agent_runs_on(
         runtime, cast(Any, SimpleNamespace(person=owner)), thread, ma_agent(id="ag_w")
     )
     assert shown == "gpt-6-astra"
+
+
+async def test_a_bound_chats_controls_act_on_its_own_agent_and_not_on_a_namesake(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, owner, _ = await _people(db_session)
+    await _admin(db_session_factory, owner)
+    settings = provider_choice(monkeypatch, "openai")
+    newer = ma_agent(
+        id="ag_namesake",
+        name="helper",
+        tenant_id=owner.tenant_id,
+        created_at=datetime(2031, 1, 1, tzinfo=UTC),
+    )
+    both = [agents.agent.model_dump(mode="json"), newer.model_dump(mode="json")]
+    agents.router.routes.insert(
+        0, ("GET", re.compile(r"/v1/agents"), lambda _r, _m: list_response(both))
+    )
+    ids = {
+        key: derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id=key)
+        for key in ("ag_w", "ag_namesake")
+    }
+    async with db_session_factory.begin() as db:
+        for agent_id in ids.values():
+            await agent_backends.put_revision(
+                db,
+                tenant_id=owner.tenant_id,
+                agent_id=agent_id,
+                local=1,
+                backend="openai",
+                model="gpt-6-astra",
+                digest="d",
+                previous_local=None,
+                agent_name="helper",
+                preview_digest="p",
+            )
+        thread = await _bound_chat(db, owner)
+    token = await _token(db_session_factory, owner)
+    async with _client(
+        agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True
+    ) as client:
+        back = await client.post(f"/api/chat/sessions/{thread.id}/switch-back", headers=_OWN)
+    assert back.status_code == 200, back.text
+    async with db_session_factory() as db:
+        on = {
+            key: await agent_backends.current(db, owner.tenant_id, agent_id)
+            for key, agent_id in ids.items()
+        }
+    assert {key: row.backend if row else "none" for key, row in on.items()} == {
+        "ag_w": None,
+        "ag_namesake": "openai",
+    }
+
+
+async def test_a_chats_model_controls_act_on_the_agent_that_answers_now(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This chat is bound to no agent. `gone` answered it last; `helper` answers it now."""
+    agents, owner, _ = await _people(db_session)
+    await _admin(db_session_factory, owner)
+    settings = provider_choice(monkeypatch, "openai")
+    helper = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
+    async with db_session_factory.begin() as db:
+        tenant = await tenants.get_tenant(db, owner.tenant_id)
+        await make_tenant_config(db, tenant=tenant, agent_name="helper")
+        await agent_backends.put_revision(
+            db,
+            tenant_id=owner.tenant_id,
+            agent_id=helper,
+            local=1,
+            backend="openai",
+            model="gpt-6-astra",
+            digest="d",
+            previous_local=None,
+            agent_name="helper",
+            preview_digest="p",
+        )
+        thread = await chat_store.create_thread(
+            db,
+            tenant_id=owner.tenant_id,
+            person_id=owner.id,
+            agent_id="ag_gone",
+            agent_name="gone",
+            title="New chat",
+        )
+    token = await _token(db_session_factory, owner)
+    base = f"/api/chat/sessions/{thread.id}"
+    async with _client(
+        agents, owner.tenant_id, db_session_factory, token, settings=settings, with_turns=True
+    ) as client:
+
+        async def shown() -> tuple[str, str]:
+            agent = (await client.get(base, headers=_OWN)).json()["session"]["agent"]
+            return agent["name"], agent["model"]
+
+        assert await shown() == ("helper", "gpt-6-astra")
+        back = await client.post(f"{base}/switch-back", json={"agent_id": "ag_w"}, headers=_OWN)
+        assert back.status_code == 200, back.text
+        async with db_session_factory() as db:
+            now = await agent_backends.current(db, owner.tenant_id, helper)
+        assert now is not None and now.backend is None, "the agent that answers left OpenAI"
+        offered = await client.get(f"{base}/models?agent_id=ag_w", headers=_OWN)
+        assert offered.status_code == 200, offered.text
+        haiku = "anthropic:claude-haiku-5-5"
+        assert haiku in {choice["value"] for choice in offered.json()["choices"]}
+        picked = await client.put(
+            f"{base}/model", json={"value": haiku, "agent_id": "ag_w"}, headers=_OWN
+        )
+        assert picked.status_code == 200, picked.text
+        assert await shown() == ("helper", "claude-haiku-5-5")

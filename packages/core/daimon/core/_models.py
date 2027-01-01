@@ -2543,6 +2543,9 @@ class CredentialRequest(Base):
     target_ma_agent_id: Mapped[str | None]
     target_name: Mapped[str | None]
     responder_name: Mapped[str | None]
+    # The provider id of the agent that asked, which is not always the key's agent. NULL on
+    # rows made before this was recorded.
+    responder_agent_id: Mapped[str | None]
     replaces_updated_at: Mapped[datetime | None]
     # Untyped Text with no CHECK, like `thread_sessions.pending_unsaved_work`:
     # the vocabulary is pinned by `CredentialRequestOutcome` in

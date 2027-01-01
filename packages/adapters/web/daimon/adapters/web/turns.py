@@ -16,9 +16,11 @@ from typing import Any, Final
 
 import anthropic
 import structlog
+from daimon.adapters.web.answering import answering_id, open_agent
 from daimon.adapters.web.cards import WebCards
 from daimon.adapters.web.control_cards import WebControlCards
 from daimon.adapters.web.credential_cards import WebCredentialCards
+from daimon.adapters.web.directory import AgentDirectory, principal_now, web_access
 from daimon.adapters.web.files import (
     attachment_files,
     attachment_prompt,
@@ -27,7 +29,15 @@ from daimon.adapters.web.files import (
     seal_attachment,
 )
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
-from daimon.adapters.web.refusals import busy, failed, refusal_for
+from daimon.adapters.web.refusals import (
+    KEY_SAVED,
+    busy,
+    failed,
+    nobody,
+    not_read,
+    not_run,
+    refusal_for,
+)
 from daimon.adapters.web.stream import StreamRegistry, TurnStream
 from daimon.adapters.web.stream_events import ReplyView
 from daimon.core.anthropic_guard import guard_selfhosted_channel
@@ -37,10 +47,10 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, WebSettings
 from daimon.core.continuity.continuation import (
     WATCH_REASONS,
+    ContinuationRequest,
     ResponderChanged,
     check_wake_responder,
     continuation_attended,
-    load_asking_agent_id,
     reason_attended,
 )
 from daimon.core.direct_messages import bounded_turns
@@ -74,9 +84,6 @@ from daimon.core.stores.domain import (
     WebThreadRow,
 )
 from daimon.core.stores.tenants import get_turn_cap
-from daimon.core.stores.thread_sessions import (
-    get_live_thread_session,
-)
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
     record_turn_card_message,
@@ -112,7 +119,13 @@ from daimon.core.turn.state import ToolUseBlock
 from daimon.core.turn_origin import PageOrigin, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.untrusted import render_untrusted
-from daimon.core.web_identity import WebPrincipal, place_of, thread_key, with_spend_person
+from daimon.core.web_identity import (
+    WebPrincipal,
+    place_of,
+    thread_key,
+    with_spend_person,
+)
+from daimon.core.web_roles_rules import person_still_here
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
@@ -153,6 +166,11 @@ def _attended(wake: ContinuationReason | None, queued: TaskContinuationRow | Non
     return None if wake is None else reason_attended(wake)
 
 
+def _target_name(wake: TaskContinuationRow | ContinuationRequest, current: str | None) -> str:
+    """The agent a wake is for, told apart from `current`: two agents can share a name."""
+    return "another agent" if wake.target_name == current else wake.target_name
+
+
 class WebTurns:
     """The web process's running turns: their streams, stop switches and slots."""
 
@@ -161,13 +179,14 @@ class WebTurns:
         self.deps = deps
         self.queue = TurnQueue.from_settings(settings.turn_queue, platform="web")
         self.streams = StreamRegistry()
+        self.agents = AgentDirectory()
         self.cards = WebCards(deps.sessionmaker)
         # The live reply of each thread with a running turn, for cards raised from outside.
         self.lifecycles: dict[uuid.UUID, WebTurnLifecycle] = {}
         self.credentials = WebCredentialCards(
             deps.sessionmaker, deps.anthropic, self.lifecycles.get
         )
-        self.controls = WebControlCards(settings, deps, self.lifecycles.get)
+        self.controls = WebControlCards(settings, deps, self.lifecycles.get, self.spawn)
         self.draining = False
         self._noticed = NoticedFiles()
         self._cancels: dict[uuid.UUID, asyncio.Event] = {}
@@ -184,10 +203,12 @@ class WebTurns:
     def sessionmaker(self) -> async_sessionmaker[AsyncSession]:
         return self.deps.sessionmaker
 
-    def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """Run `coro` as a task a shutdown waits for (`drain`)."""
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     def start(
         self,
@@ -197,15 +218,31 @@ class WebTurns:
         thread: WebThreadRow,
         message: WebMessageRow,
         selected_node: str | None = None,
-        wake: ContinuationReason | None = None,
+        follow_up: ContinuationRequest | None = None,
+        call_id: uuid.UUID | None = None,
+        seen: str | None = None,
     ) -> TurnStream:
         """Run a turn answering `message`; its stream at once, before it is admitted.
 
         `selected_node` is the workflow node the person had selected, for a workflow's
-        Ask Daimon chat. `wake` is why the chat apps would queue this turn: `message` is then
-        the agent's cue, no message of the person's own."""
+        Ask Daimon chat. `follow_up` is the wake the chat apps would queue for this turn:
+        `message` is then the agent's cue, no message of the person's own. `call_id` is the
+        approved call this turn is to run. `seen` is the agent the person wrote to: the
+        message is taken back when another one would answer it."""
         stream = self.streams.open(thread.id, message.id)
-        self.spawn(self._run(person, principal, thread, message, stream, selected_node, wake))
+        self.spawn(
+            self._run(
+                person,
+                principal,
+                thread,
+                message,
+                stream,
+                selected_node,
+                follow_up,
+                call_id=call_id,
+                seen=seen,
+            )
+        )
         return stream
 
     async def run_wake(
@@ -242,7 +279,7 @@ class WebTurns:
             raise SessionBusyError(
                 pending_reasons=(row.reason,), retry_after=datetime.now(UTC) + timedelta(seconds=30)
             ) from None
-        await self._run(person, principal, thread, cue, stream, wake=row.reason, queued=row)
+        await self._run(person, principal, thread, cue, stream, queued=row)
 
     async def stop(self, thread_id: uuid.UUID, clicker: str) -> bool:
         """Stop the running turn; a card it waits on is answered Deny so it can end."""
@@ -279,8 +316,10 @@ class WebTurns:
         message: WebMessageRow,
         stream: TurnStream,
         selected_node: str | None = None,
-        wake: ContinuationReason | None = None,
+        follow_up: ContinuationRequest | None = None,
         queued: TaskContinuationRow | None = None,
+        call_id: uuid.UUID | None = None,
+        seen: str | None = None,
     ) -> None:
         turn_id, key, place = uuid.uuid4(), thread_key(thread.id), place_of(thread.person_id)
 
@@ -299,6 +338,7 @@ class WebTurns:
                 card=card,
                 artifacts=lifecycle.artifacts,
                 notices=lifecycle.notices,
+                agent_name=lifecycle.agent_name,
             )
             async with self.sessionmaker.begin() as session:
                 row = await chat_store.upsert_assistant_message(
@@ -343,7 +383,14 @@ class WebTurns:
             )
 
         refusals = _WAKE_REFUSALS if queued is not None else ()
-        lifecycle = self.lifecycles[thread.id] = WebTurnLifecycle(stream, save)
+
+        async def close_call() -> None:
+            if call_id is not None:
+                await self.controls.close_unrun(call_id, thread.id)
+
+        lifecycle = self.lifecycles[thread.id] = WebTurnLifecycle(
+            stream, save, before_end=close_call
+        )
         cancel = self._cancels[thread.id] = asyncio.Event()
         try:
             if queued is None:
@@ -394,8 +441,9 @@ class WebTurns:
                             lifecycle,
                             cancel,
                             selected_node,
-                            wake,
+                            follow_up,
                             queued,
+                            seen,
                         )
                 finally:
                     release_turn_slot()
@@ -414,6 +462,7 @@ class WebTurns:
                 capture_exception_with_scope(exc)
                 await self._end(lifecycle, "done", failed(exc))
         finally:
+            await close_call()  # for a turn that broke before its end was saved
             self._cancels.pop(thread.id, None)
             self.lifecycles.pop(thread.id, None)
             await stream.close()
@@ -440,11 +489,17 @@ class WebTurns:
         lifecycle: WebTurnLifecycle,
         cancel: asyncio.Event,
         selected_node: str | None,
-        wake: ContinuationReason | None,
+        follow_up: ContinuationRequest | None,
         queued: TaskContinuationRow | None,
+        seen: str | None,
     ) -> None:
         deps, key, tenant_id = self.deps, thread_key(thread.id), thread.tenant_id
+        waited = queued or follow_up
+        wake = None if waited is None else waited.reason
         place = place_of(thread.person_id)
+        if follow_up is not None and not follow_up.target_ma_agent_id:
+            await lifecycle.finish("done", card=not_run(KEY_SAVED))
+            return
         async with self.sessionmaker() as session:
             principal = await with_spend_person(session, person, principal)
         try:
@@ -477,14 +532,47 @@ class WebTurns:
         ) as err:
             if queued is not None:
                 raise
-            await lifecycle.finish(
-                "done",
-                card=refusal_for(err, agent=thread.agent_name, admin=principal.role is Role.ADMIN),
-            )
+            tried, name, closed = await self._tried(person, principal, thread)
+            meant = seen if follow_up is None else follow_up.target_ma_agent_id
+            if meant is not None and tried is not None and tried != meant:
+                if closed:
+                    card = nobody()
+                elif follow_up is None:
+                    card = not_read(name)
+                else:
+                    changed = ResponderChanged(
+                        target_name=_target_name(follow_up, name),
+                        current_name=name or "another agent",
+                        reason=follow_up.reason,
+                    )
+                    card = not_run(changed.message)
+            else:
+                admin = principal.role is Role.ADMIN and tried is not None and not closed
+                card = refusal_for(err, agent=name, agent_id=tried, admin=admin)
+            await lifecycle.finish("done", card=card)
             return
-        if queued is not None:
-            await self._check_responder(queued, admission)
+        agent_id, agent_name = str(admission.agent.id), admission.agent.name
+        if not await self._may_use(person, agent_id):
+            if queued is not None:
+                raise AdmissionDenied(reason="invoker_not_allowed")
+            await lifecycle.finish("done", card=nobody())
+            return
+        if seen is not None and agent_id != seen:
+            await lifecycle.finish("done", card=not_read(agent_name))
+            return
+        if waited is not None:
+            try:
+                self._check_responder(waited, admission)
+            except ResponderChanged as changed:
+                if queued is not None:
+                    raise
+                await lifecycle.finish("done", card=not_run(changed.message))
+                return
+        await lifecycle.written_by(agent_name, named=admission.config.thread_binding_kind is None)
         async with self.sessionmaker.begin() as session:
+            thread = await chat_store.record_agent(
+                session, thread, agent_id=agent_id, agent_name=agent_name
+            )
             intent = await create_turn_card_intent(
                 session,
                 tenant_id=tenant_id,
@@ -544,26 +632,65 @@ class WebTurns:
                     turn_finished=lifecycle.turn_finished,
                 )
 
-    async def _check_responder(self, wake: TaskContinuationRow, admission: Admission) -> None:
-        """Refuse a wake whose chat another agent answers now."""
+    async def _as_now(
+        self, session: AsyncSession, person: WebPersonRow
+    ) -> tuple[WebPersonRow, WebPrincipal] | None:
+        """The person with the role and groups they have now, which admission's waits can
+        outlive; None once they are suspended or gone from the workspace."""
+        found = await person_still_here(session, tenant_id=person.tenant_id, person_id=person.id)
+        return None if found is None else (found, await principal_now(session, found))
+
+    async def _may_use(self, person: WebPersonRow, agent_id: str) -> bool:
+        """Whether the agent is open to the person on the web, read after admission."""
         async with self.sessionmaker() as session:
-            live = await get_live_thread_session(
+            now = await self._as_now(session, person)
+            if now is None:
+                return False
+            person, principal = now
+            allows = await web_access(
                 session,
-                tenant_id=wake.tenant_id,
-                platform="web",
-                thread_id=wake.thread_id,
-                account_id=wake.requester_account_id,
+                person=person,
+                admin=principal.role is Role.ADMIN,
+                groups=principal.groups,
             )
-            asking = await load_asking_agent_id(
-                session, wake, live_ma_agent_id=None if live is None else live.ma_agent_id
-            )
+        return allows(agent_id)
+
+    async def _tried(
+        self, person: WebPersonRow, principal: WebPrincipal, thread: WebThreadRow
+    ) -> tuple[str | None, str | None, bool]:
+        """The agent of a message admission refused: its ID, its name if admission read it and
+        the person may know it, and whether it is closed to them. Another may answer by now."""
+        observed = current_outcome.get()
+        tried = read = None if observed is None else observed.agent_id
+        async with self.sessionmaker() as session:
+            now = await self._as_now(session, person)
+        agent = None
+        try:
+            if tried is None:  # refused before an agent was read, as a pin is
+                tried = await answering_id(
+                    self.deps, self.agents, person=person, principal=principal, thread=thread
+                )
+            if tried is not None and now is not None:
+                agent = await open_agent(
+                    self.deps, self.agents, tried, person=now[0], principal=now[1]
+                )
+        except anthropic.APIError as err:
+            log.info("web.refusal.agent_unknown", causes=backend_refusal_causes(err))
+            return tried, None, False  # the provider is away; the refusal says "This agent"
+        name = None if agent is None or read is None else agent.name
+        return tried, name, agent is None
+
+    def _check_responder(
+        self, wake: TaskContinuationRow | ContinuationRequest, admission: Admission
+    ) -> None:
+        """Refuse a wake that another agent than its own would run."""
+        current = admission.agent.name
         check_wake_responder(
             reason=wake.reason,
             target_ma_agent_id=wake.target_ma_agent_id,
-            target_name=wake.target_name,
+            target_name=_target_name(wake, current),
             admitted_ma_agent_id=str(admission.agent.id),
-            admitted_name=admission.agent.name,
-            asking_ma_agent_id=asking,
+            admitted_name=current,
         )
 
     async def _bind_and_run(
@@ -600,7 +727,10 @@ class WebTurns:
             await lifecycle.finish(
                 "done",
                 card=refusal_for(
-                    error, agent=thread.agent_name, admin=principal.role is Role.ADMIN
+                    error,
+                    agent=admission.agent.name,
+                    agent_id=str(admission.agent.id),
+                    admin=principal.role is Role.ADMIN,
                 ),
             )
             return
@@ -660,10 +790,18 @@ class WebTurns:
                 # A new session has seen nothing: replay this chat before the message.
                 async with self.sessionmaker() as session:
                     earlier = await chat_store.list_messages(session, thread_id=thread.id)
+                now = admission.agent.name
                 previous = [
-                    TranscriptTurn(role="user" if m.role == "user" else "agent", text=said(m))
+                    TranscriptTurn("user", said(m))
+                    if m.role == "user"
+                    else TranscriptTurn(
+                        "agent",
+                        said(m),
+                        name=None if m.blocks.agent_name == now else m.blocks.agent_name,
+                    )
                     for m in earlier
-                    if m.seq < message.seq and m.content
+                    # Refused before an agent took it: it may have been written to another one.
+                    if m.seq < message.seq and m.content and not m.blocks.unread
                 ]
                 if not previous:
                     return f"{controls}\n\n{prefix}{said(message)}"
@@ -673,6 +811,10 @@ class WebTurns:
                 )
                 return f"{controls}\n{history}\n\n{prefix}{said(message)}"
 
+            if message.blocks.unread:
+                read = message.blocks.model_copy(update={"unread": False})
+                async with self.sessionmaker.begin() as session:
+                    await chat_store.update_blocks(session, message_id=message.id, blocks=read)
             outcome = await run_prepared_turn(
                 deps,
                 prepared,

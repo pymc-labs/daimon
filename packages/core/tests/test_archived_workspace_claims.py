@@ -366,6 +366,9 @@ _EXEMPT: dict[tuple[str, str], str] = {
         "stores/file_grants.py",
         "cards_due",
     ): "ends or redraws a card already posted, for the workspaces this bot serves",
+    ("stores/host_call_cards.py", "list_unbegun"): (
+        "closes calls a stopped process left; an open approval must not outlive the workspace's archive"
+    ),
     ("stores/file_grants.py", "sweep"): _NO_POST,
     ("stores/file_grants.py", "_end_for_access_loss"): _NO_POST,
     (

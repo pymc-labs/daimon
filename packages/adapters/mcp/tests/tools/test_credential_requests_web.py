@@ -159,6 +159,7 @@ async def test_a_web_turn_key_request_notifies_the_web_process_without_the_token
             session, idempotency_key=notice.request_id
         )
     assert row is not None, "the notice names a stored request"
+    assert (row.responder_agent_id, row.responder_name) == ("ag_daimon", "Daimon"), "who asked"
     assert row.platform == "web", "the request belongs to the web chat"
     assert row.channel_id == _THREAD, "the card lands in the turn's own chat"
     assert row.requester_platform_user_id == "person-1", "only the requester may save it"

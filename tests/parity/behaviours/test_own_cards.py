@@ -62,22 +62,7 @@ async def test_the_requester_closes_the_card_and_it_shows_the_outcome(
 
 @pytest.mark.parametrize(
     ("first", "state"),
-    [
-        pytest.param(
-            "approve",
-            "approved",
-            marks=pytest.mark.xfail(
-                raises=AssertionError,
-                strict=True,
-                reason=(
-                    "a second press of an approved card shows it denied: `press_host_call` "
-                    "answers an answered card without `approved`, and the web route settles "
-                    "it as denied"
-                ),
-            ),
-        ),
-        ("deny", "denied"),
-    ],
+    [("approve", "approved"), ("deny", "denied")],
 )
 async def test_a_second_press_leaves_the_answer_as_it_was(
     web_driver: WebDriver,
@@ -90,7 +75,7 @@ async def test_a_second_press_leaves_the_answer_as_it_was(
 
     again = await web_driver.press_card(card_id, user_id=_REQUESTER, action="approve")
 
-    shown = again.card_after or web_driver.captured_messages()[-1]
+    shown = [m for m in web_driver.captured_messages() if "card_state" in m.native_flags][-1]
     assert shown.native_flags["card_state"] == state, again
 
 

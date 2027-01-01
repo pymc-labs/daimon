@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
 import type { Card, CardAnswer } from "./types"
 
-type Props = { card: Card; busy: boolean; onAnswer: (a: CardAnswer) => void; onSwitchBack?: () => Promise<string> }
+type Props = { card: Card; busy: boolean; onAnswer: (a: CardAnswer) => void; onSwitchBack?: (agent: string) => Promise<string> }
 
 function Icon({ icon: I, className }: { icon: LucideIcon; className?: string }) {
   return (
@@ -103,12 +103,12 @@ function Credential({ card, busy, onAnswer }: Props & { card: Extract<Card, { ki
   )
 }
 
-/** A reply that did not start: it says what happened and who can help. An admin may be offered the way back to Claude. */
-function Refusal({ card, onSwitchBack }: { card: Extract<Card, { kind: "refusal" }>; onSwitchBack?: () => Promise<string> }) {
+/** A reply that did not start: it says what happened and who can help. An admin may be offered the way back to Claude, for the agent the card names; an older card names none. */
+function Refusal({ card, onSwitchBack }: { card: Extract<Card, { kind: "refusal" }>; onSwitchBack?: (agent: string) => Promise<string> }) {
   const [back, setBack] = useState<{ pending: boolean; line: string | null }>({ pending: false, line: null })
   const go = async () => {
     setBack({ pending: true, line: null })
-    try { setBack({ pending: false, line: await onSwitchBack!() }) } catch (e) {
+    try { setBack({ pending: false, line: await onSwitchBack!(card.agent_id!) }) } catch (e) {
       setBack({ pending: false, line: null })
       toast.error(e instanceof Error ? e.message : "Couldn't switch back.")
     }
@@ -121,7 +121,7 @@ function Refusal({ card, onSwitchBack }: { card: Extract<Card, { kind: "refusal"
           <div className="text-sm font-medium">{card.title}</div>
           <p className="mt-0.5 text-sm text-muted-foreground">{card.body}</p>
           {card.help && <p className="mt-2.5 flex items-center gap-1.5 text-sm font-medium"><UserRound className="size-4 text-muted-foreground" />{card.help}</p>}
-          {card.action === "switch_back_to_claude" && onSwitchBack && (
+          {card.action === "switch_back_to_claude" && card.agent_id && onSwitchBack && (
             back.line ? <p className="mt-3 text-sm">{back.line}</p> : (
               <div className="mt-3 flex justify-end max-sm:[&>button]:flex-1">
                 <Button size="sm" disabled={back.pending} onClick={() => void go()}>Switch back to Claude</Button>

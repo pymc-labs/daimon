@@ -22,9 +22,12 @@ from daimon.core._models import (
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
+from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_ownership import record_agent_creator
 from daimon.core.anthropic_guard import AnthropicUnconfigured
-from daimon.core.authz import Subject
+from daimon.core.authz import Subject, Surface
+from daimon.core.backend_refusals import switch_back_to_claude
+from daimon.core.channel_backend import BackendActor, load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -589,6 +592,78 @@ async def test_round_trip_keeps_name_owner_threads_routines_and_rules(
     assert moved_thread is not None and moved_thread.ma_agent_id == final, "thread carries"
     assert owner == account.id, "owner carries"
     assert "analyst" in policy.agent_rules, "the name's rule survives"
+
+
+@pytest.mark.parametrize("surface", ["web", "chat app", "command line"])
+async def test_switching_back_leaves_a_record_that_took_the_name_since(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], surface: str
+) -> None:
+    """The record that was read for the press is replaced before the conversion holds the name."""
+    tenant = await make_tenant(db_session)
+    account = (await make_account(db_session, tenant=tenant)).id
+    await db_session.commit()
+    fake = _FakeMA()
+    fake.seed("agent_ma1", "analyst", tenant.id)
+    first = await convert_agent_to_daimon(
+        fake.client(), db_session_factory, tenant_id=tenant.id, name="analyst", subject=_ADMIN
+    )
+    read = await load_backend_agent(
+        fake.client(),
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_name="analyst",
+        actual_agent=first.agent if surface == "web" else None,
+    )
+    agents, scope = (
+        SelfHostedAgents(db_session_factory),
+        resource_scope(tenant_id=str(tenant.id), account_id=str(account)),
+    )
+    old = await agents.resolve(scope, "analyst")
+    await agents.archive(scope, old.ref, key="replace")
+    fake.seed("agent_ma2", "analyst", tenant.id)
+    second = await convert_agent_to_daimon(
+        fake.client(), db_session_factory, tenant_id=tenant.id, name="analyst", subject=_ADMIN
+    )
+    assert second.agent.id != first.agent.id
+    made = fake.creates
+
+    if surface == "command line":
+        moved = await convert_agent_to_anthropic(
+            fake.client(),
+            db_session_factory,
+            tenant_id=tenant.id,
+            name="analyst",
+            expected_record_id=None,
+            subject=_ADMIN,
+            public_url=None,
+        )
+        assert moved.agent.metadata[MA_METADATA_KEY_CONVERTED_FROM] == second.agent.id
+        return
+    with pytest.raises(AgentEditError) as refused:
+        await switch_back_to_claude(
+            db_session_factory,
+            read,
+            tenant_id=tenant.id,
+            platform="web" if surface == "web" else "discord",
+            channel_id="room",
+            actor=AgentActor(
+                tenant_id=tenant.id,
+                account_id=account,
+                subject=_ADMIN,
+                surface=Surface.WEB if surface == "web" else Surface.CHANNEL,
+            ),
+            backend_actor=BackendActor(tenant_id=tenant.id, account_id=account, subject=_ADMIN),
+            edit=AgentEditDeps(
+                client=fake.client(),
+                session_factory=db_session_factory,
+                public_url=None,
+                settings=None,
+            ),
+            backends=None,
+        )
+    assert str(refused.value) == "This changed since you looked. Try again."
+    assert (await agents.resolve(scope, "analyst")).ref.id == second.agent.id, "untouched"
+    assert (fake.creates, fake.live()) == (made, []), "nothing was made at Claude"
 
 
 async def test_rerun_after_a_crash_makes_one_claude_agent(

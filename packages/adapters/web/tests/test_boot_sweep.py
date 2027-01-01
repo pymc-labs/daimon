@@ -14,6 +14,7 @@ from daimon.adapters.web.boot_sweep import (
     sweep_expired_web_sessions_forever,
     sweep_orphaned_web_turns,
 )
+from daimon.core.stores import host_call_cards
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_sessions as sessions_store
 from daimon.core.stores.domain import WebMessageBlocks
@@ -87,6 +88,72 @@ async def test_the_sweep_ends_what_a_dead_process_left_running(
         assert await list_recoverable_turn_card_intents(db, platform="web") == []
         [_, reply] = await chat_store.list_messages(db, thread_id=thread.id)
     assert (reply.status, reply.content) == ("interrupted", "Half")
+
+
+async def test_the_sweep_closes_web_approvals_a_dead_process_never_began(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    ws = await funded_workspace(db_session_factory)
+    made: dict[str, uuid.UUID] = {}
+    async with db_session_factory.begin() as db:
+        for name, platform in (
+            ("yes", "web"),
+            ("begun", "web"),
+            ("open", "web"),
+            ("chat", "slack"),
+        ):
+            agent_id = uuid.uuid4()
+            card = await host_call_cards.create_card(
+                db,
+                tenant_id=ws.tenant_id,
+                origin_id=uuid.uuid4(),
+                requester_account_id=ws.person.account_id,
+                requester_platform_user_id=str(ws.person.id),
+                platform=platform,
+                channel_id="c",
+                thread_id="t",
+                executing_agent_id=agent_id,
+                executing_ma_agent_id="ag_w",
+                agent_name="Daimon",
+                tool_name="publish_report",
+                args_digest="d",
+                reference={"route": "daimon", "args": {}},
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            )
+            assert card is not None
+            made[name] = card.row.id
+            if name != "open":
+                await host_call_cards.claim(
+                    db,
+                    tenant_id=ws.tenant_id,
+                    card_id=card.row.id,
+                    to="approved",
+                    now=datetime.now(UTC),
+                )
+            if name == "begun":
+                await host_call_cards.consume(
+                    db,
+                    card_id=card.row.id,
+                    tool_name="publish_report",
+                    args_digest="d",
+                    executing_agent_id=agent_id,
+                    requester_account_id=ws.person.account_id,
+                    now=datetime.now(UTC),
+                )
+
+    await sweep_orphaned_web_turns(
+        build_fake_anthropic(lambda _: httpx.Response(200, json={"data": []})), db_session_factory
+    )
+
+    async with db_session_factory() as db:
+        rows = await host_call_cards.list_cards(db, tenant_id=ws.tenant_id)
+    left = {row.id: (row.status, row.outcome) for row in rows}
+    assert {name: left[card_id] for name, card_id in made.items()} == {
+        "yes": ("failed", "This didn't run. Ask again to retry."),
+        "begun": ("executing", None),
+        "open": ("pending", None),
+        "chat": ("approved", None),
+    }
 
 
 async def test_the_session_sweep_deletes_only_expired_sign_ins(

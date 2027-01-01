@@ -289,3 +289,36 @@ async def test_deleting_a_thread_erases_the_files_only_it_carried(
     assert not await kept(mine), "an attachment only this chat carried is erased"
     assert not await kept(mine_output), "a file the chat's reply made is erased"
     assert await kept(shared), "a file another chat still carries stays"
+
+
+async def test_a_chat_names_its_newest_agent_and_old_replies_keep_theirs(
+    db_session: AsyncSession,
+) -> None:
+    thread = await _thread(db_session)
+    said = {
+        "before": WebMessageBlocks(),
+        "named": WebMessageBlocks(agent_name="helper"),
+    }
+    for content, blocks in said.items():
+        await chat.upsert_assistant_message(
+            db_session,
+            tenant_id=thread.tenant_id,
+            thread_id=thread.id,
+            message_id=uuid.uuid4(),
+            turn_id=uuid.uuid4(),
+            content=content,
+            blocks=blocks,
+            status="done",
+        )
+
+    async def names() -> dict[str, str | None]:
+        rows = await chat.list_messages(db_session, thread_id=thread.id)
+        return {row.content: row.blocks.agent_name for row in rows}
+
+    renamed = await chat.record_agent(db_session, thread, agent_id="ag_1", agent_name="daimon two")
+    assert await names() == {"before": None, "named": "helper"}, "a new name for the same agent"
+    moved = await chat.record_agent(db_session, renamed, agent_id="ag_2", agent_name="other")
+    db_session.expire_all()
+    assert await names() == {"before": "daimon two", "named": "helper"}
+    stored = await chat.get_thread(db_session, person_id=thread.person_id, thread_id=thread.id)
+    assert stored == moved and (moved.agent_id, moved.agent_name) == ("ag_2", "other")

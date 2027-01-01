@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Annotated, Any, Literal
 
+import anthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web import directory
+from daimon.adapters.web.answering import (
+    CLOSED_LINE,
+    RELOAD_LINE,
+    agent_now,
+    answered_by,
+    answering_id,
+    changed_line,
+    open_agent,
+)
 from daimon.adapters.web.caller import FILES_OFF, WebCaller, build_caller, requires, viewer_of
 from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.chat_json import agent_json, message_json, session_json
@@ -24,18 +35,19 @@ from daimon.adapters.web.credential_cards import CredentialRefused
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.files import PERSON_UPLOAD_QUOTA_BYTES, download, open_attachment
 from daimon.adapters.web.paging import PageRequest, cut, page_of
+from daimon.adapters.web.refusals import NOBODY_LINE
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.stream import OTHER_TURN, Event, sse_response
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.authz import Subject
+from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.cursor import MAX_PAGE
-from daimon.core.host_calls import WAKE_SEED, wake_prefix
+from daimon.core.host_calls import wake_prefix
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import file_uploads, web_people
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
 from daimon.core.stores.domain import (
-    ContinuationReason,
     Role,
     WebAttachment,
     WebMessageBlocks,
@@ -43,7 +55,7 @@ from daimon.core.stores.domain import (
     WebThreadRow,
 )
 from daimon.core.stores.message_feedback import record_vote
-from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.core.stores.thread_agent_bindings import answers_here, create_binding, get_binding
 from daimon.core.turn.mutation_gate import send_prefix
 from daimon.core.web_identity import WebPrincipal, place_of, thread_key
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile
@@ -70,6 +82,14 @@ class PickModel(BaseModel):
     """A model as `provider:id` (or `default`)."""
 
     value: str = Field(min_length=1, max_length=200)
+    agent_id: str | None = Field(default=None, max_length=200)
+    """The agent whose models the person was shown; None from an older page."""
+
+
+class SwitchBack(BaseModel):
+    """The agent the refusal card was about; None from a card made before it was kept."""
+
+    agent_id: str | None = Field(default=None, max_length=200)
 
 
 class MessageContext(BaseModel):
@@ -83,6 +103,8 @@ class NewMessage(BaseModel):
     content: str = Field(max_length=100_000)
     attachments: list[WebAttachment] = Field(default_factory=list[WebAttachment], max_length=10)
     context: MessageContext | None = None
+    agent_id: str | None = Field(default=None, max_length=200)
+    """The agent shown beside the message box; None from an older page."""
 
 
 class CardAnswer(BaseModel):
@@ -110,11 +132,14 @@ def _live_message(reply_id: uuid.UUID, events: list[Event], created_at: str) -> 
     """The running reply as the browser would have it after `events`."""
     steps: dict[str, Any] = {}
     text = ""
+    writer: dict[str, str] = {}
     for event in events:
         if event["type"] == "step":
             steps[event["step"]["id"]] = event["step"]
         elif event["type"] == "text":
             text = event["text"]
+        elif event["type"] == "agent":
+            writer = {"agent": event["name"]}
     return {
         "id": str(reply_id),
         "role": "assistant",
@@ -122,6 +147,7 @@ def _live_message(reply_id: uuid.UUID, events: list[Event], created_at: str) -> 
         "created_at": created_at,
         "steps": list(steps.values()),
         "streaming": True,
+        **writer,
     }
 
 
@@ -206,9 +232,11 @@ async def post_message(
     attachments: tuple[WebAttachment, ...] = (),
     from_page: bool = False,
     selected_node: str | None = None,
+    seen: str | None = None,
 ) -> StreamingResponse:
     """Save the person's message and stream the turn that answers it, metered and gated
-    as every web chat turn is. `from_page`: a page's code wrote it (`daimon.ask`)."""
+    as every web chat turn is. `from_page`: a page's code wrote it (`daimon.ask`). `seen` is
+    the agent the person wrote to: another one does not read the message."""
     live = turns_of(runtime)
     if live.draining:
         raise HTTPException(status_code=503, detail="Restarting. Try again in a moment.")
@@ -222,7 +250,7 @@ async def post_message(
                 thread_id=thread.id,
                 message_id=message_id,
                 content=content,
-                blocks=WebMessageBlocks(attachments=attachments, from_page=from_page),
+                blocks=WebMessageBlocks(attachments=attachments, from_page=from_page, unread=True),
             )
         except LookupError:
             raise HTTPException(status_code=409, detail="This message was already sent.") from None
@@ -240,10 +268,29 @@ async def post_message(
             thread=thread,
             message=message,
             selected_node=selected_node,
+            seen=seen,
         )
     except RuntimeError:
         raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None
     return sse_response(stream, viewer_of(runtime, caller))
+
+
+async def read_now(runtime: WebRuntime, caller: WebCaller, thread: WebThreadRow) -> WebThreadRow:
+    """The chat as it is read: with the agent that answers now, or the one that answered
+    last when that is gone, is not open to this person, or can't be asked for."""
+    if runtime.turns is None:
+        return thread
+    async with runtime.sessionmaker() as db:
+        principal = await caller.principal(db)
+    deps, person = runtime.turns.deps, caller.person
+    with suppress(anthropic.APIError):
+        now = await answering_id(
+            deps, runtime.agents, person=person, principal=principal, thread=thread
+        )
+        if now is not None and now != thread.agent_id:
+            agent = await open_agent(deps, runtime.agents, now, person=person, principal=principal)
+            return thread if agent is None else answered_by(thread, agent)
+    return thread
 
 
 def chat_router(runtime: WebRuntime) -> APIRouter:
@@ -252,16 +299,39 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
     def turns() -> WebTurns:
         return turns_of(runtime)
 
-    async def chattable(
-        caller: WebCaller, *, only: str | None = None
-    ) -> list[BetaManagedAgentsAgent]:
-        return await chattable_agents(runtime, caller, only=only)
+    async def chattable(caller: WebCaller) -> list[BetaManagedAgentsAgent]:
+        return await chattable_agents(runtime, caller)
 
     async def thread_of(db: AsyncSession, caller: WebCaller, session_id: uuid.UUID) -> WebThreadRow:
         thread = await chat_store.get_thread(db, person_id=caller.person.id, thread_id=session_id)
         if thread is None:
             raise _not_found()
         return thread
+
+    async def open_now(caller: WebCaller, thread: WebThreadRow) -> BetaManagedAgentsAgent | None:
+        """The agent that answers the chat now, if it is open to this person."""
+        async with runtime.sessionmaker() as db:
+            principal = await caller.principal(db)
+        return await agent_now(
+            turns().deps, runtime.agents, person=caller.person, principal=principal, thread=thread
+        )
+
+    async def controlled(
+        caller: WebCaller, session_id: uuid.UUID, *, seen: str | None = None
+    ) -> tuple[WebThreadRow, BetaManagedAgentsAgent]:
+        """The chat and the one agent its controls act on: the one that answers now. Refused
+        (403) when there is none for this person, and (409) when it is not the one they were
+        shown, `seen`. A page from before the release names none: it means the stored agent."""
+        async with runtime.sessionmaker() as db:
+            thread = await thread_of(db, caller, session_id)
+        agent = await open_now(caller, thread)
+        if agent is None:
+            raise HTTPException(status_code=403, detail=NOBODY_LINE if seen else CLOSED_LINE)
+        if seen is None and agent.id != thread.agent_id:
+            raise HTTPException(status_code=409, detail=RELOAD_LINE)
+        if (line := changed_line(seen, agent.id)) is not None:
+            raise HTTPException(status_code=409, detail=line)
+        return thread, agent
 
     def require_files(caller: WebCaller) -> None:
         if "files.attach" not in caller.capabilities:
@@ -395,6 +465,16 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             )
             messages[:] = [m for m in messages if m["id"] != reply_id] + [live]
             out["resume_from"] = stream.event_id(stream.last_id)
+        now = await read_now(runtime, caller, thread)
+        if now.agent_id != thread.agent_id:
+            # Under another header, a reply that names no writer keeps the name it was shown
+            # under. One still running has its writer's, once it is admitted.
+            writer = stream.writer if stream is not None else None
+            for shown in messages:
+                name = writer if shown.get("streaming") else thread.agent_name
+                if shown["role"] == "assistant" and name is not None:
+                    shown.setdefault("agent", name)
+        thread = now
         agent = agent_of(caller, thread.agent_id)
         out["session"] = session_json(
             thread,
@@ -427,26 +507,30 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         )
 
     @router.post("/sessions/{session_id}/switch-back")
-    async def back_to_claude(session_id: uuid.UUID, caller: Caller) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    async def back_to_claude(  # pyright: ignore[reportUnusedFunction]
+        session_id: uuid.UUID, caller: Caller, body: SwitchBack | None = None
+    ) -> dict[str, str]:
         """The refusal card's way back: the agent answers on Claude again."""
-        async with runtime.sessionmaker() as db:
-            thread = await thread_of(db, caller, session_id)
+        runtime.agents.forget(caller.person.tenant_id)  # the change reads the agent as it is
+        _, agent = await controlled(caller, session_id, seen=body.agent_id if body else None)
         runtime.agents.forget(caller.person.tenant_id)
-        return {"line": await switch_back(runtime, caller, thread)}
+        return {"line": await switch_back(runtime, caller, agent)}
 
     @router.get("/sessions/{session_id}/models")
-    async def models(session_id: uuid.UUID, caller: Caller) -> ThreadModels:  # pyright: ignore[reportUnusedFunction]
-        """What this chat can pick its model from, and the pick it runs on."""
-        async with runtime.sessionmaker() as db:
-            thread = await thread_of(db, caller, session_id)
-        return await thread_models(runtime, caller, thread)
+    async def models(  # pyright: ignore[reportUnusedFunction]
+        session_id: uuid.UUID, caller: Caller, agent_id: str | None = None
+    ) -> ThreadModels:
+        """What this chat can pick its model from, and the pick it runs on. `agent_id` is the
+        agent the page shows; None from an older page."""
+        thread, agent = await controlled(caller, session_id, seen=agent_id)
+        return await thread_models(runtime, caller, thread, agent)
 
     @router.put("/sessions/{session_id}/model")
     async def pick_model(session_id: uuid.UUID, body: PickModel, caller: Caller) -> Picked:  # pyright: ignore[reportUnusedFunction]
         """Keep the pick for this chat; `default` is the agent's own."""
-        async with runtime.sessionmaker() as db:
-            thread = await thread_of(db, caller, session_id)
-        return await keep_thread_model(runtime, caller, thread, value=body.value)
+        runtime.agents.forget(caller.person.tenant_id)  # the pick reads the agent as it is
+        thread, agent = await controlled(caller, session_id, seen=body.agent_id)
+        return await keep_thread_model(runtime, caller, thread, agent, value=body.value)
 
     @router.delete("/sessions/{session_id}")
     async def delete(session_id: uuid.UUID, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
@@ -463,14 +547,24 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(status_code=422, detail="Write a message first.")
         async with runtime.sessionmaker() as db:
             thread = await thread_of(db, caller, session_id)
+            binding = await get_binding(
+                db,
+                tenant_id=thread.tenant_id,
+                platform="web",
+                parent_channel_id=place_of(thread.person_id),
+                thread_id=thread_key(thread.id),
+            )
         if thread.artifact_id is not None:
             # Only the page writes here, so its turns never carry the person's own words.
             raise HTTPException(status_code=409, detail="Ask from the page.")
         current = live.streams.get(thread.id)
         if current is not None and current.message_id == body.id:
             return sse_response(current, viewer_of(runtime, caller))  # a retried post re-attaches
-        if not await chattable(caller, only=thread.agent_id):
-            raise HTTPException(status_code=403, detail="This agent isn't available to you.")
+        if not body.agent_id:
+            await controlled(caller, session_id)
+        # In a chat bound to no agent, the turn checks the agent it is admitted for.
+        elif answers_here(binding, thread_key(thread.id)) and not await open_now(caller, thread):
+            raise HTTPException(status_code=403, detail=CLOSED_LINE)
         if live.streams.running(thread.id) is not None:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.")
         await require_own_uploads(caller, body.attachments)
@@ -482,6 +576,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             content=body.content,
             attachments=tuple(body.attachments),
             selected_node=body.context.selected_node if body.context else None,
+            seen=body.agent_id or thread.agent_id,
         )
 
     @router.get("/sessions/{session_id}/stream")
@@ -538,20 +633,18 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         if answered.follow_up is None:
             settled = await settled_json(answered.message)
             return JSONResponse({"type": "settled", "message": settled})
-        return await carry_on(
-            caller, thread, principal, answered.follow_up, "private_input_applied"
-        )
+        return await carry_on(caller, thread, principal, answered.follow_up)
 
     async def carry_on(
         caller: WebCaller,
         thread: WebThreadRow,
         principal: WebPrincipal,
-        content: str,
-        reason: ContinuationReason,
+        follow_up: ContinuationRequest,
         prefix: Callable[[], Awaitable[str]] | None = None,
+        call_id: uuid.UUID | None = None,
     ) -> Response:
-        """Carry the chat on in a new reply to `content`, the agent's cue: the wake the chat
-        apps queue for `reason`, run at once."""
+        """Carry the chat on in a new reply: `follow_up` is the wake the chat apps queue, run
+        at once; `call_id` the approved call it is for."""
         live = turns()
         # Not saved: the follow-up's message is the agent's cue, not the person's words.
         message = WebMessageRow(
@@ -559,7 +652,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             tenant_id=thread.tenant_id,
             thread_id=thread.id,
             role="user",
-            content=content,
+            content=follow_up.requested_work or "",
             blocks=WebMessageBlocks(),
             turn_id=None,
             status="done",
@@ -577,7 +670,8 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
                     principal=principal,
                     thread=thread,
                     message=message,
-                    wake=reason,
+                    follow_up=follow_up,
+                    call_id=call_id,
                 )
         except RuntimeError:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None
@@ -597,31 +691,43 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         if live.streams.running(thread.id) is not None:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.")
         try:
-            answered = await live.controls.answer(
+            async with live.controls.pressed(
                 thread=thread,
                 card_id=card_id,
                 clicker=principal.external_id,
                 is_admin=principal.role is Role.ADMIN,
                 choice=choice,
-            )
+            ) as answered:
+                if answered.follow_up is not None and live.draining:
+                    raise HTTPException(
+                        status_code=503, detail="Restarting. Try again in a moment."
+                    )
+                waiting = answered.follow_up
+                prefix = (
+                    None
+                    if waiting is None
+                    else wake_prefix(
+                        live.sessionmaker,
+                        live.deps.mcp,
+                        tenant_id=thread.tenant_id,
+                        platform="web",
+                        thread_id=thread_key(thread.id),
+                        target_ma_agent_id=waiting.target_ma_agent_id,
+                        card_id=answered.call_id,
+                    )
+                )
+                if waiting is not None and prefix is not None:
+                    return await carry_on(
+                        caller, thread, principal, waiting, prefix, answered.call_id
+                    )
+                if answered.call_id is not None:
+                    await live.controls.close_unrun(
+                        answered.call_id, thread.id
+                    )  # nothing here can run it
+                settled = await settled_json(answered.message)
+                return JSONResponse({"type": "settled", "message": settled})
         except ControlRefused as refused:
             raise HTTPException(status_code=409, detail=str(refused)) from None
-        prefix = (
-            None
-            if answered.wake_agent is None
-            else wake_prefix(
-                live.sessionmaker,
-                live.deps.mcp,
-                tenant_id=thread.tenant_id,
-                platform="web",
-                thread_id=thread_key(thread.id),
-                target_ma_agent_id=answered.wake_agent,
-            )
-        )
-        if prefix is None:
-            settled = await settled_json(answered.message)
-            return JSONResponse({"type": "settled", "message": settled})
-        return await carry_on(caller, thread, principal, WAKE_SEED, "confirmed_call", prefix)
 
     @router.post("/sessions/{session_id}/cards/{card_id}")
     async def answer(  # pyright: ignore[reportUnusedFunction]

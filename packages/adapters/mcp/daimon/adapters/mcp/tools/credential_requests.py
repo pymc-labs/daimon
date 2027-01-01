@@ -500,6 +500,7 @@ async def _mint_and_post(
             target_name=ma_agent.name,
             requested_work=requested_work,
             responder_name=responder_name,
+            responder_agent_id=origin.responder_ma_agent_id,
             replaces_updated_at=replaces_updated_at,
             platform=origin.platform,
             parent_channel_id=origin.parent_channel_id,

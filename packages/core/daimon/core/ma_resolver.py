@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from time import monotonic
 from typing import Literal, overload
 
@@ -26,6 +26,7 @@ from anthropic import APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from anthropic.types.beta.skill_list_response import SkillListResponse
 from cachetools import TTLCache
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.builtin_agent import route_builtin_agent
 from daimon.core.defaults.ma_index import (
@@ -372,13 +373,20 @@ async def _list_tag_ids(
     tenant_id: uuid.UUID,
     kind: Kind,
 ) -> dict[str, str]:
-    agents: list[BetaManagedAgentsAgent] | None = None
     # Anthropic's own only: a record's name is settled before this, and the cache
     # these fill also serves callers that must never get a record.
     if kind == "agent":
-        resources = agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
-    else:
-        resources = await list_environments_by_tenant(client, tenant_id=tenant_id)
+        agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
+        return _tag_ids(agents, tenant_id, kind)
+    return _tag_ids(await list_environments_by_tenant(client, tenant_id=tenant_id), tenant_id, kind)
+
+
+def _tag_ids(
+    resources: Sequence[BetaManagedAgentsAgent] | Sequence[BetaEnvironment],
+    tenant_id: uuid.UUID,
+    kind: Kind,
+) -> dict[str, str]:
+    """The id each name in a listing means: of two with one name, the newer."""
     canonical: dict[str, tuple[str, object, str | None]] = {}
     duplicates: dict[str, list[str | None]] = {}
     for resource in resources:
@@ -408,8 +416,10 @@ async def _list_tag_ids(
                 duplicate_accounts=accounts,
             )
     found = {name: resource_id for name, (resource_id, _, _) in canonical.items()}
-    if agents is not None:
-        _route_builtin(found, agents, tenant_id)
+    if kind == "agent":
+        _route_builtin(
+            found, [r for r in resources if isinstance(r, BetaManagedAgentsAgent)], tenant_id
+        )
     return found
 
 
@@ -497,17 +507,24 @@ async def find_agent_id_cached(
     tenant_id: uuid.UUID,
     name: str,
     records: async_sessionmaker[AsyncSession] | None = None,
+    listed: Callable[[AsyncAnthropic], Awaitable[Sequence[BetaManagedAgentsAgent]]] | None = None,
 ) -> str | None:
     """The live agent `name` (its daimon tag) resolves to: the Daimon record it names, else
     from the cache or one shared listing; None when there is none or no Anthropic key.
-    Unlike `resolve_agent`, never applies defaults."""
+    Unlike `resolve_agent`, never applies defaults. A caller that keeps a listing of its own
+    gives it as `listed`, read in place of a second one."""
     scope = resource_scope(tenant_id=str(tenant_id))
     if records is not None and (record := await named_record(records, scope, "agent", name)):
         return record.ref.id
     if not anthropic_configured(client):
         return None
     found = cache.get((tenant_id, "agent", name))
-    return found or (await _lookup_tags(client, tenant_id, "agent", cache)).get(name)
+    if found is not None or listed is None:
+        return found or (await _lookup_tags(client, tenant_id, "agent", cache)).get(name)
+    # Records are left out: their names were settled above. Nothing is cached: a kept listing
+    # can be older than the cache, and would bring back an agent a turn just found gone.
+    agents = [a for a in await listed(client) if not a.id.startswith(DAIMON_ID_PREFIXES)]
+    return _tag_ids(agents, tenant_id, "agent").get(name)
 
 
 async def resolve_agent(

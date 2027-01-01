@@ -1445,7 +1445,7 @@ _SITE_COUNTS = {
         "packages/adapters/teams/daimon/adapters/teams/app.py",
         "TeamsApp._run_turn_observed_guarded",
     ): (2, 1),
-    ("packages/adapters/web/daimon/adapters/web/turns.py", "WebTurns._admitted"): (2, 2),
+    ("packages/adapters/web/daimon/adapters/web/turns.py", "WebTurns._admitted"): (3, 2),
     ("packages/adapters/web/daimon/adapters/web/watch_runner.py", "WebWatchRunner.run"): (2, 0),
     ("packages/adapters/web/daimon/adapters/web/watch_runner.py", "_owner"): (1, 0),
     ("packages/adapters/web/daimon/adapters/web/watch_runner.py", "_report_chat"): (2, 0),

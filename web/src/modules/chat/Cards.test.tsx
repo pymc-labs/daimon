@@ -5,8 +5,8 @@ import { describe, expect, it, vi } from "vitest"
 import { CardView } from "./Cards"
 import type { Card } from "./types"
 
-const card = (action: "switch_back_to_claude" | null): Card => ({ id: "c1", kind: "refusal", title: "GPT can't answer.", body: "It can't run right now.", help: "Switch back to Claude.", action })
-const view = (c: Card, onSwitchBack = vi.fn(async () => "Claude answers here again.")) => {
+const card = (action: "switch_back_to_claude" | null): Card => ({ id: "c1", kind: "refusal", title: "GPT can't answer.", body: "It can't run right now.", help: "Switch back to Claude.", action, agent_id: action && "ag_card" })
+const view = (c: Card, onSwitchBack = vi.fn(async (_agent: string) => "Claude answers here again.")) => {
   render(<CardView card={c} busy={false} onAnswer={() => {}} onSwitchBack={onSwitchBack} />)
   return onSwitchBack
 }
@@ -15,9 +15,14 @@ describe("refusal card", () => {
   it("offers the way back to Claude when the card carries it, and says what changed", async () => {
     const back = view(card("switch_back_to_claude"))
     await userEvent.click(screen.getByRole("button", { name: "Switch back to Claude" }))
-    expect(back).toHaveBeenCalledOnce()
+    expect(back.mock.calls, "for the agent the card is about").toEqual([["ag_card"]])
     expect(await screen.findByText("Claude answers here again.")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Switch back to Claude" }), "button gone").not.toBeInTheDocument()
+  })
+
+  it("has no button on an older card, which does not say whose switch it is", () => {
+    view({ ...card("switch_back_to_claude"), agent_id: undefined } as Card)
+    expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 
   it("has no button for someone who can't switch", () => {

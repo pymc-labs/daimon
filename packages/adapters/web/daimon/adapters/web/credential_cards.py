@@ -21,6 +21,7 @@ from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.agent_pins import FormPinRefused, request_pin_refusal
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
+from daimon.core.continuity.continuation import ContinuationRequest, build_input_continuation
 from daimon.core.credential_submit import apply_env_submit, env_name_refusal, prepare_env_submit
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
@@ -57,11 +58,11 @@ class CredentialRefused(Exception):
 
 @dataclass(frozen=True)
 class CredentialAnswered:
-    """An answer taken: the message showing the settled card, and the follow-up turn's
-    message when the agent has work waiting on the key."""
+    """An answer taken: the message showing the settled card, and the wake that carries the
+    chat on when the agent has work waiting on the key."""
 
     message: WebMessageRow | None
-    follow_up: str | None
+    follow_up: ContinuationRequest | None
 
 
 def card_for(
@@ -126,8 +127,17 @@ class WebCredentialCards:
         if value is None:
             return CredentialAnswered(await self._skip(row), None)
         message = await self._save(row, value, clicker, clicker_platform, is_admin)
-        follow_up = f"[form] {row.target} was saved.\n\n{row.requested_work}"
-        return CredentialAnswered(message, follow_up if row.requested_work else None)
+        waiting = build_input_continuation(row, platform="web") if row.requested_work else None
+        if waiting is None:
+            return CredentialAnswered(message, None)
+        # The key may be another agent's: the one that asked goes on. A request made before its
+        # id was kept names none, and nobody goes on with it.
+        asker = {
+            "requested_work": f"[form] {row.target} was saved.\n\n{row.requested_work}",
+            "target_ma_agent_id": row.responder_agent_id or "",
+            "target_name": row.responder_name or "another agent",
+        }
+        return CredentialAnswered(message, waiting.model_copy(update=asker))
 
     async def _open_request(
         self, thread: WebThreadRow, card_id: str, clicker: str

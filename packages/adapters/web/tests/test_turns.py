@@ -898,7 +898,7 @@ async def test_a_turn_sends_nothing_for_a_person_who_is_no_longer_here(
     ws = await funded_workspace(db_session_factory)
     person = ws.person
     if kind == "visitor":
-        person = await visitor_of(db_session_factory, ws)
+        person = await visitor_of(db_session_factory, ws, agent_ids=(AGENT_ID,))
         await _exhaust(db_session_factory, ws, str(person.id), spent=False)
     opened: list[str] = []
     sent: list[dict[str, Any]] = []

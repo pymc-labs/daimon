@@ -69,6 +69,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("connector_tokens", "agent_id"),
         ("context_provider_bindings", "agent_id"),
         ("credential_requests", "agent_id"),
+        ("credential_requests", "responder_agent_id"),
         ("credential_requests", "target_ma_agent_id"),
         ("feature_values", "agent_id"),
         ("github_access_requests", "agent_id"),

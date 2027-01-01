@@ -14,6 +14,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 import structlog
+from daimon.adapters.web.directory import principal_now
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.continuity.continuation import HumanMessage, RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
@@ -21,7 +22,6 @@ from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_notices import poll_watch_notices
 from daimon.core.continuity.watch_reports import dispatch_watch_report, run_watch_report_poller
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people
 from daimon.core.stores.domain import (
     TaskContinuationRow,
@@ -40,8 +40,8 @@ from daimon.core.stores.watches import (
     record_delivery_thread,
 )
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.web_identity import WebPrincipal, principal_of, thread_key
-from daimon.core.web_roles_rules import person_still_here, roles_of
+from daimon.core.web_identity import WebPrincipal, thread_key
+from daimon.core.web_roles_rules import person_still_here
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -193,10 +193,7 @@ async def _owner(db: AsyncSession, row: TaskContinuationRow) -> tuple[WebPersonR
         or not await person_still_here(db, tenant_id=row.tenant_id, person_id=person.id)
     ):
         raise AdmissionDenied(reason="invoker_not_allowed")
-    role = (await roles_of(db, [person]))[person.id]
-    identities = await identities_store.list_for_person(db, person_id=person.id)
-    groups = frozenset(g for identity in identities for g in identity.groups)
-    return person, await principal_of(db, person, role, groups=groups)
+    return person, await principal_now(db, person)
 
 
 async def _report_chat(

@@ -2,8 +2,9 @@
 
 Managed Agents keeps running (and billing) a turn whose render loop died with its
 process. Before serving, this clears the turn markers, interrupts the orphaned sessions,
-retires the card intents and marks every reply still running as interrupted. One web
-process per deployment: a live sibling's turns would look like leftovers.
+retires the card intents, marks every reply still running as interrupted and closes the
+calls approved but not begun, with their cards. One web process per deployment: a live
+sibling's turns would look like leftovers.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from datetime import UTC, datetime
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.adapters.web.control_cards import close_all_unrun
 from daimon.adapters.web.files import UNREFERENCED_UPLOAD_TTL
 from daimon.core.stores import artifact_pages, file_uploads, helper_asks
 from daimon.core.stores import web_chat as chat_store
@@ -53,12 +55,14 @@ async def sweep_orphaned_web_turns(
             )
     async with sessionmaker.begin() as session:
         replies = await chat_store.mark_running_interrupted(session)
-    if orphans or intents or replies:
+    unbegun = await close_all_unrun(sessionmaker)
+    if orphans or intents or replies or unbegun:
         log.info(
             "web.turn.orphans_retired",
             markers=len(orphans),
             intents=len(intents),
             replies=len(replies),
+            calls=unbegun,
         )
 
 

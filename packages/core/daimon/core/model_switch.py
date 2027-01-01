@@ -361,10 +361,12 @@ async def back_to_claude(
     platform: str,
     channel_id: str,
     admin: bool,
+    actual_agent: BetaManagedAgentsAgent | None = None,
 ) -> str | SwitchRefusal:
-    """The "Switch back to Claude" button: the line to show, or why it was refused."""
+    """The "Switch back to Claude" button: the line to show, or why it was refused. A caller
+    that knows the exact agent gives it as `actual_agent`, which no namesake can replace."""
     try:
-        agent, backend = await _load(service, edit, actor, agent_name)
+        agent, backend = await _load(service, edit, actor, agent_name, actual_agent)
         return await switch_back_to_claude(
             edit.session_factory,
             agent,

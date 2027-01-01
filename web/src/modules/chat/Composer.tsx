@@ -4,12 +4,14 @@ import { useEffect, useRef, useState } from "react"
 import { bytes, MAX_FILE_BYTES } from "./format"
 import { cn } from "@/lib/utils"
 
-export function Composer({ onSend, onStop, busy, placeholder, disabled, picker, autoFocus, canAttach, fill }: {
-  /** A returned promise keeps the draft until it resolves; a rejection keeps it for another try. */
-  onSend: (text: string, files: File[]) => unknown; onStop?: () => void; busy: boolean; canAttach: boolean
+export function Composer({ onSend, onStop, busy, placeholder, disabled, picker, autoFocus, canAttach, fill, agent }: {
+  /** A returned promise keeps the draft until it resolves; a rejection keeps it for another try. `agent` is the one the draft was begun for. */
+  onSend: (text: string, files: File[], agent?: string) => unknown; onStop?: () => void; busy: boolean; canAttach: boolean
   placeholder: string; disabled?: boolean; picker: React.ReactNode; autoFocus?: boolean
   /** Puts text in the box and focuses it; a new `id` does it again. */
   fill?: { text: string; id: number }
+  /** The id of the agent shown by the box, where it can change under a draft. */
+  agent?: string
 }) {
   const [text, setText] = useState("")
   const [files, setFiles] = useState<File[]>([])
@@ -17,7 +19,9 @@ export function Composer({ onSend, onStop, busy, placeholder, disabled, picker, 
   const ref = useRef<HTMLTextAreaElement>(null)
   const pick = useRef<HTMLInputElement>(null)
   const [filled, setFilled] = useState(fill)
-  if (fill !== filled) { setFilled(fill); if (fill) setText(fill.text) }
+  // The agent a draft is for: the one shown when it was begun, whoever is shown by the time it is sent.
+  const [to, setTo] = useState(agent)
+  if (fill !== filled) { setFilled(fill); if (fill) { setText(fill.text); setTo(agent) } }
   useEffect(() => { if (fill) ref.current?.focus() }, [fill])
   useEffect(() => {
     const t = ref.current
@@ -27,10 +31,11 @@ export function Composer({ onSend, onStop, busy, placeholder, disabled, picker, 
   }, [text])
   // Files staged before attaching was turned off are never shown or sent.
   const staged = canAttach ? files : []
+  if (!text && !staged.length && to !== agent) setTo(agent)
   const canSend = (!!text.trim() || staged.length > 0) && !busy && !disabled
   const submit = () => {
     if (!canSend) return
-    Promise.resolve(onSend(text.trim(), staged)).then(() => {
+    Promise.resolve(onSend(text.trim(), staged, to)).then(() => {
       setText("")
       setFiles([])
       setTooBig([])

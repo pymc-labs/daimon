@@ -144,6 +144,18 @@ async def _press(
                     text("SELECT count(*) FROM pending_skill_adds WHERE consumed_at IS NULL")
                 )
             stamped.append((await read_running_origin(factory, ws.tenant_id, "web"), previews))
+        async with factory.begin() as session:  # as Daimon's own server takes and runs it
+            taken = await cards.consume(
+                session,
+                card_id=uuid.UUID(card["id"].removeprefix("hcc:")),
+                tool_name="publish_report",
+                args_digest="d",
+                executing_agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID),
+                requester_account_id=ws.person.account_id,
+                now=datetime.now(UTC),
+            )
+            assert taken is not None, "the approved call waits for its turn"
+            await cards.finish(session, card_id=taken.id, status="applied", outcome="Published.")
         return "ran"
 
     with (

@@ -1,11 +1,11 @@
 import { QueryClient } from "@tanstack/react-query"
-import { renderHook, waitFor } from "@testing-library/react"
+import { act, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { Me } from "@/lib/types"
 import { events, json } from "@/test/render"
 import type { Msg, SessionDetail } from "./types"
-import { answer, hydrate, loadEarlier, send, useThread } from "./turns"
+import { answer, hydrate, loadEarlier, send, switchBack, useThread } from "./turns"
 
 const reply = (content: string, extra: Partial<Msg> = {}): Msg => ({ id: "m2", role: "assistant", content, created_at: "2030-01-01T00:00:00Z", ...extra })
 const detail = (messages: Msg[], resume_from?: string) => ({ session: { id: "s" }, messages, resume_from }) as unknown as SessionDetail
@@ -115,6 +115,65 @@ describe("a refused turn", () => {
   })
 })
 
+describe("a message another agent would have to read", () => {
+  const card = { id: "c_1", kind: "refusal" as const, title: "Your message wasn't read.", body: "Daimon answers here now.", help: "Send it again to ask Daimon.", action: null }
+  const refused = { type: "done", message: reply("", { card }) }
+  const cut = () => events([], { drop: true })
+
+  // `saved` is what each read of the chat says, after the message itself.
+  it.each<[string, { post: () => Response; saved: [Msg, string?][]; stream?: () => Response }]>([
+    ["live", { post: () => events([refused]), saved: [[reply("", { card })]] }],
+    ["when the connection dropped and it was refused by then", { post: cut, saved: [[reply("", { card })]] }],
+    ["when it is refused on the stream after the reconnect", {
+      post: cut, saved: [[reply("", { streaming: true }), "1"], [reply("", { card })]], stream: () => events([refused]),
+    }],
+    ["when it is refused before the reconnect finds the stream", {
+      post: cut, saved: [[reply("", { streaming: true }), "1"], [reply("", { card })]], stream: () => json({ detail: "Nothing is running in this chat." }, 404),
+    }],
+  ])("stays in the chat under its card %s, and the page asks who answers now", async (how, { post, saved, stream }) => {
+    const sid = `s-unread ${how}`
+    hydrate(sid, { messages: [user] })
+    let posted = user
+    const save = () => ({ id: posted.id, role: "user" as const, content: "the prices", created_at: user.created_at, attachments: [{ name: "notes.txt", size: 1 }] })
+    const f = server({
+      "POST /api/chat/uploads": [() => json({ id: "up_1" })],
+      [`POST /api/chat/sessions/${sid}/messages`]: [() => {
+        posted = JSON.parse(String(f.mock.calls.at(-1)![1]!.body)) as Msg
+        return post()
+      }],
+      [`GET /api/chat/sessions/${sid}`]: saved.map(([answer, from]) => () => json(detail([user, save(), answer], from))),
+      [`GET /api/chat/sessions/${sid}/stream`]: [stream ?? (() => json({ detail: "Not found" }, 404))],
+    })
+    const qc = new QueryClient()
+    const read = vi.spyOn(qc, "invalidateQueries")
+    const { result } = renderHook(() => useThread(sid))
+    await send(qc, sid, "the prices", [new File(["a"], "notes.txt")], { agent: "ag_w" })
+    const seen = () => result.current.messages.map((m) => [m.content, m.attachments?.[0]?.name, m.card?.kind === "refusal" ? `${m.card.title} ${m.card.body} ${m.card.help}` : undefined])
+    const shown = [
+      ["hi", undefined, undefined],
+      ["the prices", "notes.txt", undefined],
+      ["", undefined, "Your message wasn't read. Daimon answers here now. Send it again to ask Daimon."],
+    ]
+    expect(seen()).toEqual(shown)
+    expect(read).toHaveBeenCalledWith({ queryKey: ["chat", "session", sid], exact: true })
+    act(() => hydrate(sid, detail([user, save(), reply("", { card })])))
+    expect(seen(), "after a reload").toEqual(shown)
+  })
+
+  it("leaves a message that was not sent on the page, which alone has it", async () => {
+    const sid = "s-not-sent"
+    hydrate(sid, { messages: [] })
+    server({ [`POST /api/chat/sessions/${sid}/messages`]: [() => json({ detail: "This chat has another agent now. Reload the page." }, 409)] })
+    const qc = new QueryClient()
+    const read = vi.spyOn(qc, "invalidateQueries")
+    const { result } = renderHook(() => useThread(sid))
+    await send(qc, sid, "the prices")
+    expect(result.current.messages[0]).toMatchObject({ content: "the prices" })
+    expect(result.current.messages[1]?.card).toMatchObject({ title: "Not sent.", body: "This chat has another agent now. Reload the page." })
+    expect(read).not.toHaveBeenCalledWith({ queryKey: ["chat", "session", sid], exact: true })
+  })
+})
+
 describe("a card answer whose response is lost", () => {
   const card = (state: "pending" | "approved"): Msg => ({ ...user, id: "m0", role: "assistant", content: "", card: { id: "c1", kind: "approval", state, title: "Send it?", details: [], always_allowed: false } })
   const lost = (sid: string, after: Msg[]) => server({
@@ -187,4 +246,42 @@ describe("earlier messages", () => {
     await loadEarlier(sid)
     expect(f).toHaveBeenCalledTimes(1)
   })
+})
+
+it.each([
+  ["a denied call", { answer: "deny" }, { id: "c1", kind: "approval", title: "Delete it", state: "pending" }, { state: "denied" }],
+  ["a skipped key", { answer: "skip" }, { id: "c1", kind: "credential", title: "A key", state: "pending" }, { state: "skipped" }],
+])("keeps the name a reply was shown under after %s, whoever answers now", async (_, a, card, settled) => {
+  const sid = `s-named-${a.answer}`
+  hydrate(sid, { messages: [reply("", { card: card as never, agent: "Scout" })] })
+  const answered = { type: "settled", message: reply("", { card: { ...card, ...settled } as never }) }
+  server({ [`POST /api/chat/sessions/${sid}/cards/c1`]: [() => json(answered)] })
+  await answer(new QueryClient(), sid, "c1", a as never)
+  const { result } = renderHook(() => useThread(sid))
+  expect(result.current.messages.map((m) => [m.agent, (m.card as { state?: string }).state])).toEqual([["Scout", settled.state]])
+})
+
+it("names the live reply's writer as soon as the stream does", async () => {
+  const sid = "s-writer"
+  hydrate(sid, { messages: [] })
+  const done = { type: "done", message: reply("Hi", { agent: "Scout" }) }
+  server({ [`POST /api/chat/sessions/${sid}/messages`]: [() => events([{ type: "agent", name: "Scout" }, { type: "delta", text: "H" }, done])] })
+  const live: (string | undefined)[] = []
+  renderHook(() => {
+    const last = useThread(sid).messages.at(-1)
+    if (last?.streaming && last.content) live.push(last.agent)
+  })
+  await send(new QueryClient(), sid, "hi")
+  expect(new Set(live)).toEqual(new Set(["Scout"]))
+})
+
+it("switches back the agent its card is about, and reads the chat again when it was refused", async () => {
+  const sid = "s-back"
+  const refusal = "This changed since you looked. Try again."
+  const f = server({ [`POST /api/chat/sessions/${sid}/switch-back`]: [() => json({ detail: refusal }, 409)] })
+  const qc = new QueryClient()
+  const refetched = vi.spyOn(qc, "invalidateQueries")
+  await expect(switchBack(qc, sid, "ag_card")).rejects.toThrow(refusal)
+  expect(JSON.parse(String(f.mock.calls[0]![1]!.body))).toEqual({ agent_id: "ag_card" })
+  expect(refetched).toHaveBeenCalledWith({ queryKey: ["chat", "session", sid] })
 })
