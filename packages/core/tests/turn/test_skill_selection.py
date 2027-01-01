@@ -64,7 +64,8 @@ class _ByProvider:
 
 _NAMES_TOOLS = daimon_tools(now=True)
 # The agent's own skills | the values set for its workspace | its tools | attached | loaded |
-# left out past the attached limit. The room has a skill of its own in every case.
+# left out past the attached limit. In every case the room has a skill of its own, and one
+# that another agent keeps there.
 _CASES: dict[str, tuple[int, dict[str, str], dict[str, Any], set[str], set[str], set[str]]] = {
     "all-on": (1, {}, daimon_tools(True), {"skill_01", GUIDE, ARTIFACTS, ROOM_SKILL}, set(), set()),
     "no-artifacts": (
@@ -97,6 +98,8 @@ _CASES: dict[str, tuple[int, dict[str, str], dict[str, Any], set[str], set[str],
         50, {"agent_skills": DYNAMIC}, _NAMES_TOOLS, {*own_skills(50)}, set(),
         {GUIDE, ROOM_SKILL},
     ),
+    # Nothing is asked: the guide's id is remembered, and no id is known for the capability's.
+    "no-provider-client": (1, {}, daimon_tools(True), {"skill_01", GUIDE, ROOM_SKILL}, set(), set()),
 }  # fmt: skip
 
 
@@ -111,10 +114,11 @@ async def test_a_session_takes_its_skills_from_one_selection(
             db_session, tenant_id=tenant.id, name=name, content_hash="1",
             anthropic_id=f"skill_{name}",
         )  # fmt: skip
-    await add_channel_skill(
-        db_session, tenant_id=tenant.id, platform="discord", channel_id="C1", skill_id=ROOM_SKILL,
-        version="1", name="room", owner_agent_name=None, actor_account_id=None,
-    )  # fmt: skip
+    for skill, name, owner in ((ROOM_SKILL, "room", None), ("skill_others", "others", "other")):
+        await add_channel_skill(
+            db_session, tenant_id=tenant.id, platform="discord", channel_id="C1", skill_id=skill,
+            version="1", name=name, owner_agent_name=owner, actor_account_id=None,
+        )  # fmt: skip
     for key, value in {"artifacts": "on", **values}.items():
         await set_feature_value(
             db_session, tenant_id=tenant.id, target=FeatureTarget("workspace"), key=key,
@@ -148,9 +152,10 @@ async def test_a_session_takes_its_skills_from_one_selection(
         for name, refs in load_platform_skills(_DEFAULTS).items()
     }
     account, now = uuid.uuid4(), datetime.now(UTC)
-    deps = _ByProvider(
-        build_fake_anthropic(listed), db_session_factory, settings, added, PlatformSkillMemory()
-    )
+    asks = case != "no-provider-client"
+    memory = PlatformSkillMemory({} if asks else {(tenant.id, "workflow-authoring"): GUIDE})
+    client = build_fake_anthropic(listed) if asks else None
+    deps = _ByProvider(client, db_session_factory, settings, added, memory)
     where = FeaturePlace.of(tenant.id, "discord", "C1", agent_id=agent.id, backend="anthropic")
     place = SkillPlace(tenant.id, "discord", "C1", ("default",))
     turn = Admission(
