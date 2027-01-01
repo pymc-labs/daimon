@@ -31,6 +31,7 @@ from daimon.core.posted_controls.confirmation import (
     build_confirmation_card,
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.tool_safety import ToolCall
 from daimon.testing.coordination import (
     MEMBERSHIP_APPROVAL_CASES,
@@ -1166,6 +1167,10 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     settings.crypto.keys = ()
     settings.anthropic.skills_requests_per_minute = 10
     monkeypatch.setattr(runtime, "open_slack_http_session", nullcontext)
-    await check_rule_shutdown(
-        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=1
-    )
+
+    def build():
+        return runtime.build_runtime(
+            settings, hold_key=lambda *_args, **_kwargs: nullcontext(OwnerHeartbeat())
+        )
+
+    await check_rule_shutdown(monkeypatch, runtime, build, mode=mode, engines=2)

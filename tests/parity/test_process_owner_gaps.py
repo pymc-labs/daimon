@@ -1,7 +1,7 @@
 """Executable record of which chat platforms hold their owner key by the shared rule.
 
 `daimon.core.process_owner.hold_owner_key` keeps a process's owner key, beats, and gives the
-key up for good when it cannot. Teams uses it. The others are listed here with the reason;
+key up for good when it cannot. Slack and Teams use it. The others are listed here with the reason;
 when one moves to the shared rule, take it off the list rather than delete the record.
 """
 
@@ -26,7 +26,6 @@ _GAPS: dict[str, tuple[set[str], str]] = {
         "gives up a retry budget after a failed beat, not at 140 s: its successor opens the "
         "gateway once the grace has passed, so the old process must be gone by then",
     ),
-    "slack": (set(), "holds no owner key yet: its message claims name no process"),
 }
 
 

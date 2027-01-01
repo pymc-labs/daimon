@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import os
 import re
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
@@ -13,12 +14,15 @@ import pytest
 import yarl
 from aioresponses import CallbackResult
 from aioresponses import aioresponses as AioResponsesMock
+from cryptography.fernet import Fernet
 from daimon.adapters.slack.app import SlackApp
+from daimon.testing.db import DatabasePreflight
 from daimon.testing.db import committing_sessionmaker as committing_sessionmaker
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import db_engine as db_engine
+from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import db_schema as db_schema
 from daimon.testing.db import db_session as db_session
 from daimon.testing.db import db_session_factory as db_session_factory
@@ -253,3 +257,20 @@ def fake_slack_web_client() -> Iterator[FakeSlackWebClient]:
             client=AsyncWebClient(token="xoxb-test"),
             mock=mock,
         )
+
+
+@pytest.fixture
+def slack_process_env(monkeypatch: pytest.MonkeyPatch, db_preflight: DatabasePreflight) -> None:
+    """The settings of a real Slack process, read from its environment."""
+    for name in [name for name in os.environ if name.startswith("DAIMON_")]:
+        monkeypatch.delenv(name)
+    for name, value in {
+        "DATABASE__URL": db_preflight.url,
+        "ANTHROPIC__API_KEY": "test-key",
+        "ANTHROPIC__BASE_URL": "http://127.0.0.1:9",  # nobody listens there
+        "CRYPTO__KEYS": f'["{Fernet.generate_key().decode()}"]',
+        "SLACK__SIGNING_SECRET": "test-signing-secret",
+        "SLACK__APP_TOKEN": "xapp-test-token",
+        "SLACK__HEALTH_PORT": "0",  # any free port
+    }.items():
+        monkeypatch.setenv(f"DAIMON_{name}", value)

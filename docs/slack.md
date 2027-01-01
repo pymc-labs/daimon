@@ -232,3 +232,13 @@ See [architecture](architecture.md) and
 rendering are optional. See
 [agent identity](agent-identity.md) and
 [`DAIMON_TABLE_RENDERING`](configuration.md#daimon_table_rendering).
+
+### Restart behaviour
+
+A Slack process stops when its heartbeat to the database has failed for 140
+seconds, or when the database rejects it, normally within 90 seconds more. It
+does not start without a database either. Under Docker Compose the container
+then restarts until the database is back; a process you start by hand needs a
+supervisor, or a restart by you. At the next start Daimon tries to update the
+status cards of replies that were cut off. Check the thread then, and ask again
+if your message still has no answer.
