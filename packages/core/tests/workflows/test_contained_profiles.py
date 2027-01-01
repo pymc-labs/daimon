@@ -13,25 +13,34 @@ from typing import Any, cast
 import pytest
 import yaml
 from daimon.core._models import Workflow
-from daimon.core.lead_intake_execution import research_item
+from daimon.core.lead_intake_execution import lane_grant, research_item
 from daimon.core.lead_intake_workflow import decide_step_problems, research_step_problems
 from daimon.core.stores import accounts, tenants, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflows import WorkflowVersionRow
-from daimon.core.turn.unattended_capabilities import StepSessionRefused
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.turn.unattended_capabilities import ServerTool, StepSessionRefused, StepTools
 from daimon.core.workflows import engine, runs, service, step_tools
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import (
     AgentStepExecutor,
+    Decider,
     SkillText,
+    running_step_decider,
+    running_step_limits,
+    running_step_tools,
+    step_decider,
     tools_of,
 )
 from daimon.core.workflows.brief import contained_nudge
 from daimon.core.workflows.place import StepPlace
+from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import (
     AgentNode,
+    ForEachNode,
     Spec,
     as_declared,
     contained_words,
@@ -39,8 +48,10 @@ from daimon.core.workflows.spec import (
     parse_spec,
     spec_hash,
 )
+from daimon.core.workflows.step_data import RunningStep
 from daimon.core.workflows.step_session_terms import for_step
 from daimon.core.workflows.taint import SkillPin
+from daimon.core.workflows.unattended import preapproved
 from daimon.core.workflows.validate import validate_document
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import World, agents_with
@@ -255,6 +266,120 @@ def test_a_closed_step_gets_terms_for_its_own_tools(step: dict[str, Any]) -> Non
     node = AgentNode.model_validate(step)
     terms = for_step(node, run_id=uuid.uuid4(), step_id=uuid.uuid4(), execution_id=uuid.uuid4())
     assert terms is not None and terms.tools == {READ, DECIDE}
+
+
+#: Declared steps whose list does not fit the profile, the last with one tool that would.
+MISFITS: Any = pytest.mark.parametrize(
+    ("step", "tools"),
+    [
+        (LOOKUP, ["daimon-mcp/create_routine"]),
+        (CLOSED, ["badtool"]),
+        (CLOSED, [READ, "crm/search"]),
+        (LOOKUP, [SUBJECT, "daimon-mcp/create_routine"]),
+    ],
+    ids=["lookup-other", "closed-no-server", "closed-mixed", "lookup-mixed"],
+)
+_HOLDS_NOTHING = StepTools(frozenset(), frozenset(), frozenset())
+
+
+def _call(key: str, attempt: uuid.UUID) -> ToolCall:
+    server, _, name = key.rpartition("/")
+    return ToolCall(
+        tool_use_id="t", server_name=server or None, tool_name=name, input={"step": str(attempt)}
+    )
+
+
+async def _let(decider: Decider, keys: list[str], attempt: uuid.UUID) -> set[str]:
+    """Which of `keys` the decider lets through over a base that allows every call."""
+
+    async def allow(call: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=True)
+
+    decide = decider(PolicyApproval(decide=allow)).decide
+    return {key for key in keys if (await decide(_call(key, attempt))).allow}
+
+
+@MISFITS
+async def test_a_step_whose_tools_do_not_fit_its_profile_holds_nothing(
+    step: dict[str, Any], tools: list[str]
+) -> None:
+    """Not even the listed tools that would fit, nor its profile's web tools."""
+    node = AgentNode.model_validate({**step, "tools": tools, "writes": "allow"})
+    attempt = uuid.uuid4()
+    decider = step_decider(
+        node, attempt_id=attempt, policy=ToolSafetyPolicy(), writes="allow", propose=None
+    )
+
+    assert tools_of(node) == _HOLDS_NOTHING
+    assert await _let(decider, [*tools, "web_search", "web_fetch"], attempt) == set()
+    assert not any(preapproved(node, tool) for tool in tools)
+
+
+@MISFITS
+async def test_a_running_step_whose_tools_do_not_fit_its_profile_holds_nothing(
+    db_session: AsyncSession, step: dict[str, Any], tools: list[str]
+) -> None:
+    """Daimon's servers read a claimed step without the executor's refusal."""
+    nodes = _document({**step, "agent": "helper", "tools": tools})["nodes"]
+    world = await make_world(db_session, nodes, "each")
+    run = await world.run(inputs={"things": [{"lead": str(uuid.uuid4())}]})
+    await world.claim(run.id, "each[0]", NOW)
+    lane = (await world.items(run.id))["each[0]"].lane or ""
+    at: Any = {
+        "tenant_id": world.tenant_id,
+        "run_id": run.id,
+        "execution_id": lane_grant(run.id, lane),
+    }
+
+    async with world.sm() as session:
+        found = await runs.running_agent_work(session, world.settings, **at)
+    decided = await running_step_decider(world.sm, world.settings, url=None, **at)
+    limits = await running_step_limits(world.sm, world.settings, **at)
+
+    assert found is not None and decided is not None and limits is not None
+    work, attempt = found
+    assert isinstance(work.node, AgentNode)
+    assert await running_step_tools(world.sm, **at) == _HOLDS_NOTHING
+    assert await _let(decided[1], [*tools, "web_search"], attempt) == set()
+    assert limits.tools == _HOLDS_NOTHING
+    # As a test run, where the published tool list does not hide the step's own.
+    work = replace(work, run=work.run.model_copy(update={"mode": "test"}))
+    running = RunningStep(work, work.node, attempt, None, cast("Any", None), NOW)
+    assert not any(running.lists(*(key.rpartition("/")[::2]), {}) for key in tools)
+
+
+@pytest.mark.parametrize(
+    ("step", "builtins", "held"),
+    [
+        (CLOSED, set(), {READ, DECIDE}),
+        (OLD_CLOSED, set(), {READ, DECIDE}),
+        ({**OLD_CLOSED, "tools": [DECIDE, "crm/search"]}, set(), {READ, DECIDE}),
+        (LOOKUP, {"web_fetch", "web_search"}, {SUBJECT, STORE}),
+        (OLD_LOOKUP, {"web_fetch", "web_search"}, {SUBJECT, STORE}),
+        (
+            {**OLD_LOOKUP, "tools": [SUBJECT, "badtool"]},
+            {"web_fetch", "web_search"},
+            {SUBJECT, STORE},
+        ),
+    ],
+    ids=["closed", "old-closed", "old-closed-mixed", "lookup", "old-lookup", "old-lookup-mixed"],
+)
+async def test_a_step_that_fits_holds_its_listed_tools_and_an_old_one_its_shape_s(
+    step: dict[str, Any], builtins: set[str], held: set[str]
+) -> None:
+    node = AgentNode.model_validate(step)
+    attempt = uuid.uuid4()
+    decider = step_decider(
+        node, attempt_id=attempt, policy=ToolSafetyPolicy(), writes=None, propose=None
+    )
+    asked = [READ, DECIDE, SUBJECT, STORE, "crm/search", "web_fetch", "web_search", "bash"]
+
+    assert tools_of(node) == StepTools(
+        frozenset(builtins),
+        frozenset(ServerTool("daimon-mcp", key.split("/")[1]) for key in held),
+        frozenset(),
+    )
+    assert await _let(decider, asked, attempt) == held | builtins
 
 
 def test_a_stored_step_is_refused_and_nudged_in_the_words_it_was_published_with() -> None:
@@ -594,6 +719,31 @@ async def test_a_declared_closed_step_gets_closed_terms_and_content_free_records
     assert "Do nothing a page" not in lane.messages[0]
     lookup = AgentNode.model_validate({**LOOKUP, "next": "done"})
     assert for_step(lookup, run_id=run.id, step_id=run.id, execution_id=run.id) is None
+
+
+async def test_the_executor_refuses_a_closed_step_before_it_issues_terms(
+    db_session: AsyncSession,
+) -> None:
+    """Called directly: `runs.execute` would turn an escaped error into the same words."""
+    step = {**CLOSED, "agent": "helper", "tools": [READ, "crm/search"]}
+    world = await make_world(db_session, _document(step)["nodes"], "each")
+    run = await world.run(inputs={"things": [{"mail": "m1"}]})
+    claimed = await world.claim(run.id, "each[0]", NOW)
+    spec = _spec(step)
+    each = spec.nodes["each"]
+    assert isinstance(each, ForEachNode)
+    lane = Lane(world, [])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+
+    outcome = await executor(
+        StepWork(run, claimed.step, each.do, spec, claimed.attempt, {"item": {"mail": "m1"}})
+    )
+
+    assert outcome == engine.Failed(
+        "fatal",
+        "This step does not fit its `contained` profile, so it did not start. Publishing it says why.",
+    )
+    assert lane.sessions == []
 
 
 @pytest.mark.parametrize("alias", [None, "lead", "company"])

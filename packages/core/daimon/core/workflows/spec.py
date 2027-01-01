@@ -14,7 +14,7 @@ import re
 from datetime import date, timedelta
 from typing import Annotated, Final, Literal
 
-from daimon.core.workflows.tool_declarations import LEGACY_STEPS, LegacyStep, Profile
+from daimon.core.workflows.tool_declarations import LEGACY_STEPS, LegacyStep, Profile, tools_fit
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -249,6 +249,18 @@ def as_declared(node: AgentNode) -> AgentNode:
 def containment(node: object) -> Containment | None:
     """The step's containment; None for every other node."""
     return as_declared(node).contained if isinstance(node, AgentNode) else None
+
+
+def held_tools(node: AgentNode) -> frozenset[str]:
+    """The tools a contained step holds: all it lists when the list fits its profile, else
+    none, never the part that fits. Whatever allows, lists or issues a contained step's tools
+    reads them here, as not every reader of a running step comes after the executor's own
+    refusal. Empty for a step that is not contained."""
+    step = as_declared(node)
+    if step.contained is None or not isinstance(step.tools, list):
+        return frozenset()
+    fits = tools_fit(step.contained.profile, step.tools)
+    return frozenset(step.tools) if fits else frozenset()
 
 
 def is_content_free(node: object) -> bool:

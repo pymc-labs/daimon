@@ -35,6 +35,7 @@ from daimon.core.workflows.spec import (
     WriteRule,
     WriteScope,
     containment,
+    held_tools,
 )
 from daimon.core.workflows.taint import Catalog, node_scopes, tainted_steps, waiver_of
 from pydantic import JsonValue
@@ -144,7 +145,10 @@ def unset_rule(writes: StepWrites, tool: str) -> bool:
 
 def preapproved(node: AgentNode, tool: str) -> bool:
     """Whether publishing approved this tool for the step: listed, with its writes allowed. A
-    step with no `tools` list approves only what its `writes` names, never by `*` or a word."""
+    step with no `tools` list approves only what its `writes` names, never by `*` or a word.
+    A declared contained step approves only a tool it holds."""
+    if node.contained is not None and tool not in held_tools(node):
+        return False
     if isinstance(node.tools, list):
         return tool in node.tools and write_rule(node.writes, tool) == "allow"
     return isinstance(node.writes, Mapping) and node.writes.get(tool) == "allow"

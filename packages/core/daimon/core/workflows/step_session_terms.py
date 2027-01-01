@@ -12,8 +12,7 @@ from weakref import WeakSet
 
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.workflows.spec import AgentNode, as_declared, is_content_free
-from daimon.core.workflows.tool_declarations import tools_fit
+from daimon.core.workflows.spec import AgentNode, held_tools, is_content_free
 
 
 class StepSessionTerms:
@@ -85,10 +84,8 @@ def for_step(
     fit the profile: None would give it an ordinary session."""
     if not isinstance(node, AgentNode) or not is_content_free(node):
         return None
-    listed = as_declared(node).tools
-    if not isinstance(listed, list) or not tools_fit("closed", listed):
+    if not (tools := held_tools(node)):
         raise ValueError(TOOLS_REFUSED)
-    tools = frozenset(listed)
     terms = StepSessionTerms._issue(tools, run_id, step_id, execution_id)  # pyright: ignore[reportPrivateUsage]
     _ISSUED.add(terms)
     return terms

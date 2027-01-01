@@ -46,7 +46,8 @@ type Ctx = { spec: Spec; catalog?: Catalog }
 const agentName = (c: Ctx, key: unknown) => c.catalog?.agents.find((a) => a.key === key)?.name ?? text(key)
 const placeName = (c: Ctx, v: unknown, people: boolean) => placeOptions(c.catalog, text(v), people).find((o) => o.value === v)?.label ?? text(v)
 const choice = (choices: Choices) => (_: Ctx, v: unknown) => labelOf(choices, text(v))
-const containedName = (v: unknown) => labelOf(CONTAINED, (v as NonNullable<Node["contained"]>).profile)
+// A draft mid-edit may hold any shape here, such as `{}` or a bare word.
+const containedName = (v: unknown) => (typeof v === "object" && v !== null && "profile" in v ? labelOf(CONTAINED, text(v.profile)) : text(v))
 const yesNo = (_: Ctx, v: unknown) => (v ? "Yes" : "No")
 
 /** Fields the inspector words differently from the spec: its label and the value as it shows it. */

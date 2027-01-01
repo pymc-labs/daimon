@@ -57,6 +57,15 @@ describe("reviewDiff", () => {
     expect(r.nodes.find((n) => n.id === "each")!.changes).toContainEqual({ label: "Each item contained", from: null, to: "Lookup" })
   })
 
+  it.each([[{}, "{}"], ["closed", "closed"]])("words an unfinished contained field %j as text", (contained, to) => {
+    const s = clone(live)
+    s.nodes.research = { ...s.nodes.research!, contained } as unknown as (typeof s.nodes)[string]
+    s.nodes.each = { kind: "for_each", items: "${{ inputs.things }}", do: { kind: "agent", instructions: "Look up.", contained } } as unknown as (typeof s.nodes)[string]
+    const r = reviewDiff(live, s)
+    expect(r.nodes.find((n) => n.id === "research")!.changes).toEqual([{ label: "Contained", from: null, to }])
+    expect(r.nodes.find((n) => n.id === "each")!.changes).toContainEqual({ label: "Each item contained", from: null, to })
+  })
+
   it("words a reaction on a post and on a finish", () => {
     const s = clone(live)
     s.nodes.react = { kind: "post", to: "origin", react: "🐢" }

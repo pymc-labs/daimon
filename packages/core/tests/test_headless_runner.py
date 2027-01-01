@@ -23,7 +23,7 @@ import datetime as dt
 import io
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from typing import Any, Literal
 from unittest.mock import AsyncMock
@@ -628,10 +628,24 @@ async def _lookup_turn(
     *,
     declared: bool,
     keeps_overrides: bool = True,
+    off: Collection[str] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """A lookup step's turn with an agent that has one skill: the bodies of its session's
     creation, of its tool updates and of its messages. Without `keeps_overrides` the
-    provider opens the session with the agent as it is."""
+    provider opens the session with the agent as it is. The workspace locks the tools in
+    `off` off."""
+    async with sessions.begin() as db:
+        for tool in off:
+            await set_feature_value(
+                db,
+                tenant_id=identity.tenant_id,
+                target=FeatureTarget("workspace"),
+                key=f"tool.{tool}",
+                value="off",
+                locked=True,
+                set_by=None,
+                surface="cli",
+            )
     node = AgentNode.model_validate(
         {
             "kind": "agent",
@@ -672,6 +686,7 @@ async def _lookup_turn(
                 workflow_step_id=uuid.uuid4(),
                 on_session=AsyncMock(return_value=None),
             ),
+            feature_settings=make_settings() if off else None,
         )
     except StepSessionRefused:
         assert updated == [] and sent == [], "nothing reaches the model"
@@ -680,24 +695,37 @@ async def _lookup_turn(
 
 
 @pytest.mark.parametrize(
-    ("declared", "skills", "builtins"),
+    ("declared", "off", "skills", "builtins"),
     [
-        (True, [], {"web_fetch", "web_search"}),
-        (False, ["xlsx"], {"read", "web_fetch", "web_search"}),
+        (True, [], [], {"web_fetch", "web_search"}),
+        (False, [], ["xlsx"], {"read", "web_fetch", "web_search"}),
+        (True, ["web_search"], [], {"web_fetch"}),
+        (True, ["web_fetch"], [], {"web_search"}),
+        (True, ["web_search", "web_fetch"], [], set()),
+        (False, ["web_search", "web_fetch"], ["xlsx"], {"read", "web_fetch", "web_search"}),
     ],
-    ids=["declared", "old-shape"],
+    ids=[
+        "declared",
+        "old-shape",
+        "declared-search-off",
+        "declared-fetch-off",
+        "declared-both-off",
+        "old-shape-both-off",
+    ],
 )
 async def test_a_lookup_step_s_session_leaves_out_its_agent_s_skills(
     run_turn: RunTurn,
     db_session_factory: async_sessionmaker[AsyncSession],
     headless_identity: HeadlessIdentity,
     declared: bool,
+    off: list[str],
     skills: list[str],
     builtins: set[str],
 ) -> None:
-    """One stored before `contained` keeps its agent's skill, and `read` to open it."""
+    """Nor has it a web tool its workspace turned off. One stored before `contained` keeps
+    its agent's skill, `read` to open it, and both web tools whatever the workspace says."""
     created, updated, sent = await _lookup_turn(
-        run_turn, db_session_factory, headless_identity, declared=declared
+        run_turn, db_session_factory, headless_identity, declared=declared, off=off
     )
     assert [s["skill_id"] for s in created[0]["agent"].get("skills", [_XLSX])] == skills
     [toolset] = [t for t in updated[0]["agent"]["tools"] if t["type"] == "agent_toolset_20260401"]

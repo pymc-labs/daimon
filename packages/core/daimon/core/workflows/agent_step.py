@@ -137,6 +137,7 @@ from daimon.core.workflows.spec import (
     WriteScope,
     as_declared,
     contained_words,
+    held_tools,
     is_content_free,
     legacy_step,
     parse_duration,
@@ -495,10 +496,10 @@ def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
     node = as_declared(node)
     if node.contained is not None:
         # What it lists and nothing more: not even the step tools, so it ends only with
-        # its ending tool.
-        kept = node.tools if isinstance(node.tools, list) else []
+        # its ending tool. One whose list does not fit its profile holds no built-in either.
+        kept = held_tools(node)
         return StepTools(
-            PROFILE_BUILTINS[node.contained.profile],
+            PROFILE_BUILTINS[node.contained.profile] if kept else frozenset(),
             frozenset(ServerTool(*key.split("/", 1)) for key in kept),
             frozenset(),
         )
@@ -685,7 +686,7 @@ def step_decider(
     words = contained_words(node)
     node = as_declared(node)
     contained = node.contained is not None
-    held = frozenset(node.tools) if isinstance(node.tools, list) else frozenset[str]()
+    held = held_tools(node)
     web = tools_of(node).builtins if contained else frozenset[str]()
     # Daimon's memory tools stand for the built-ins a Claude step reads its memory with.
     memory = not MEMORY_BUILTINS.isdisjoint(tools_of(node).builtins)

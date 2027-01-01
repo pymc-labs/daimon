@@ -146,8 +146,9 @@ class StepTools:
     own_tools: frozenset[str] = frozenset()
     #: What a call outside these limits is told, in place of the usual words.
     refusal: str | None = None
-    #: False: the session holds none of its agent's own skills and no built-in but
-    #: `builtins`. One that holds either is refused before anything is sent.
+    #: False, for a declared `lookup` step: the session holds none of its agent's own
+    #: skills and, of `builtins`, only those it had on, so a tool its place turned off stays
+    #: off. One that holds more is refused before anything is sent.
     agent_skills: bool = True
 
     def allowlist(self, daimon_server: str) -> frozenset[ServerTool] | None:
@@ -822,7 +823,8 @@ async def constrain_capabilities(
     disabled (a card cannot be shown here, so they would only refuse); Daimon's
     `protected_tools` and rule tools are listed as `session_tools_for_policy`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
-    workflow step further: only its reviewed built-ins, only its listed tools.
+    workflow step further: only its reviewed built-ins, only its listed tools. One without
+    its agent's skills (`StepTools.agent_skills`) turns on no built-in the session has off.
     `reads_windows` switches `ROOM_WINDOW_TOOLS` on (`session_reads_windows`).
     A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
     restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
@@ -837,6 +839,9 @@ async def constrain_capabilities(
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     require_allowed_capabilities(snapshot, allow_skills=allow_skills)
     actual = original = SessionToolConfig.of(snapshot)
+    if step_tools is not None and not step_tools.agent_skills:
+        had = cast("list[Tool]", actual.tools)
+        keep = frozenset(name for name in keep if builtin_enabled(had, name))
     if snapshot.agent.skills:
         keep |= {SKILL_READER}
         # A session stripped before this rule is restored with read on, not as it was.
@@ -904,7 +909,7 @@ async def constrain_capabilities(
     if step_tools is not None and not step_tools.agent_skills:
         toolsets = cast("list[Tool]", send.tools)
         on = {name for name in BUILTIN_TOOL_NAMES if builtin_enabled(toolsets, name)}
-        if snapshot.agent.skills or on - step_tools.builtins:
+        if snapshot.agent.skills or on - keep:
             log.warning("unattended.step_session_refused", builtins=sorted(on))
             raise StepSessionRefused
     return ConstrainedSession(send=send, original=original, changed=send != actual)
