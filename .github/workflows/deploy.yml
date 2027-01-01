@@ -131,7 +131,7 @@ jobs:
                 echo "superseded=true" >> "$GITHUB_OUTPUT"
                 echo "::notice::Deploy of $SHA skipped: superseded by $head (main's newer run deploys it)."
               fi
-          - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+          - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             timeout-minutes: 3
           # The first start of gcloud waits for a cold disk; the sign-in below then finds it warm.
           - name: Start gcloud once
@@ -166,7 +166,7 @@ jobs:
 
       - id: auth
         if: steps.fresh.outputs.superseded != 'true'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
