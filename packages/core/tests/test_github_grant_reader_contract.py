@@ -28,6 +28,7 @@ DIRECT_GRANT_STORES = {
 INVENTORY_PROJECTION_CALLERS = {
     "packages/core/daimon/core/agent_github.py": "manager-only agent GitHub endpoint",
     "packages/core/daimon/core/github_connect_flow.py": "grant setup and confirmation",
+    f"{STORE}github_request_choices.py": "whether the agent of a request already uses a repo",
     "packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py": (
         "manager repository counts"
     ),
