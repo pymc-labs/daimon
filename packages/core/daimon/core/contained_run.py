@@ -509,6 +509,8 @@ class KindRules:
     stand_in: bool = True
     # May continue its own conversation; otherwise one request in the whole run.
     continued: bool = True
+    # Its runs may be sent to a provider whose driver asks a check before each call.
+    dispatched: bool = False
 
 
 @dataclass(frozen=True)
@@ -518,7 +520,7 @@ class _Kind:
 
 
 _KINDS: Mapping[str, _Kind] = {
-    "private_job": _Kind(_private_authority),
+    "private_job": _Kind(_private_authority, KindRules(dispatched=True)),
     "watch_report": _Kind(_watch_authority),
 }
 

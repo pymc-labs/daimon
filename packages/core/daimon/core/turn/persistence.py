@@ -21,7 +21,7 @@ from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import CancelReceipt, OperationStatus
 from mux.contracts.resources import ProviderBinding
 from mux.drivers.anthropic import classify_mutation_failure, single_attempt_mutation
-from mux.errors import MuxError, ProviderError, ScopeViolation
+from mux.errors import ContainmentRefused, MuxError, ProviderError, ScopeViolation
 from mux.state.journal import JournalAppend, JournalEntry
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.mutation_retry import MutationFailure, MutationRetryPolicy, RetryStop
@@ -58,10 +58,21 @@ _UNCOUNTED_KINDS = frozenset({"cancel", "archive", "recovery-interrupt"})
 _STOP_KINDS = frozenset({"cancel", "recovery-stop", "recovery-interrupt"})
 
 _NOT_SENT_CANCELLED = MutationFailure("rejected", retryable=False, reason="cancelled_before_send")
+_NOT_SENT_REFUSED = MutationFailure("rejected", retryable=False, reason="refused_before_dispatch")
 
 
 class _CancelledBeforeSend(Exception):
     """A claimed retry found the turn cancelled before its provider call."""
+
+
+def _failure_of(error: BaseException) -> MutationFailure:
+    """What a failed attempt proves. A check's refusal proves that nothing was sent only where
+    the driver marked it so: a check can also refuse what the provider already accepted."""
+    if isinstance(error, _CancelledBeforeSend):
+        return _NOT_SENT_CANCELLED
+    if isinstance(error, ContainmentRefused) and error.before_dispatch:
+        return _NOT_SENT_REFUSED
+    return classify_mutation_failure(error)
 
 
 current_persistence: ContextVar[TurnPersistence | None] = ContextVar(
@@ -511,7 +522,7 @@ class TurnPersistence:
             except Exception as error:
                 if not may_retry:
                     raise
-                failure = classify_mutation_failure(error)
+                failure = _failure_of(error)
                 if not failure.retryable:
                     error.add_note(
                         f"{kind}: attempt {attempt + 1} of {self._retry.policy.max_attempts} "
@@ -659,11 +670,7 @@ class TurnPersistence:
         except BaseException as error:
             # Only a driver-classified refusal proves this request was not
             # executed; everything else, including cancellation, stays unknown.
-            failure = (
-                _NOT_SENT_CANCELLED
-                if isinstance(error, _CancelledBeforeSend)
-                else classify_mutation_failure(error)
-            )
+            failure = _failure_of(error)
             refused = failure.delivery == "rejected"
             with contextlib.suppress(StaleFence):
                 await self.store.advance_operation(

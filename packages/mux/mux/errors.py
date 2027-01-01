@@ -28,6 +28,10 @@ from mux.contracts.errors import (
 class ContainmentRefused(ScopeViolation):
     """A dispatch check refused an outbound operation before it was sent."""
 
+    before_dispatch: bool = False
+    """Set by the driver alone, where it asks about a request before it posts it: nothing was
+    sent. Without it nothing is known, since a check is also told of what was made."""
+
 
 __all__ = [
     "CERTIFICATE_UNVERIFIED",

@@ -3,6 +3,24 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@dataclass(frozen=True)
+class SharedGate:
+    """A send gate that can read on its caller's connection.
+
+    A caller that already holds one passes it to `check`: a send's budget has no room for
+    another (`session_preparation_gate.pool_headroom`). Called as any other gate, it opens
+    its own."""
+
+    check: Callable[[AsyncSession | None], Awaitable[None]]
+
+    async def __call__(self) -> None:
+        await self.check(None)
+
 
 unattended_execution: ContextVar[bool] = ContextVar("turn_unattended_execution", default=False)
 

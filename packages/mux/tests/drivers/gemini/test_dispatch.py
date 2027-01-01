@@ -13,7 +13,7 @@ from typing import Any, Literal
 import httpx
 import pytest
 from mux.contracts.actions import UserMessage, UserToolResult
-from mux.contracts.events import TextPart
+from mux.contracts.events import ImagePart, TextPart, VideoPart
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, PageRequest, ResourceRef, Scope, SkillRef
 from mux.contracts.receipts import OperationStatus
@@ -29,7 +29,7 @@ from mux.contracts.resources import (
 )
 from mux.drivers.gemini import DispatchCheck, DispatchFacts, GeminiManagedAgents, dispatch_facts
 from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt, FlashTransport
-from mux.drivers.gemini.mcp_auth import RedactedCredential
+from mux.drivers.gemini.mcp_auth import Binding, BoundCredential, RedactedCredential
 from mux.drivers.gemini.storage import ALL, Keys, Records
 from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
@@ -206,6 +206,7 @@ async def test_session_is_registered_before_preparation_and_can_refuse(harness: 
     check.refuse = "session"
     with pytest.raises(ContainmentRefused) as refused:
         await ma.sessions.create(SCOPE, spec, key="session")
+    assert refused.value.before_dispatch is False  # Said of a request alone.
     assert check.sessions == [(refused.value.resource_id, 0, 0, 0)]
     assert edge.posts == edge.environments == edge.uploads == []
     check.refuse = None
@@ -226,7 +227,7 @@ async def test_made_error_surfaces_after_the_accepted_id_is_saved(
     ma = driver(harness, transport=FlashTransport(sdk, accounting))
     agent = await agent_for(ma)
     check.refuse = "made"
-    with pytest.raises(ContainmentRefused):
+    with pytest.raises(ContainmentRefused) as refused:
         if kind == "environment":
             await ma.sessions.create(SCOPE, session_spec(agent, allowed={}), key="session")
         elif kind == "private-file":
@@ -236,6 +237,7 @@ async def test_made_error_surfaces_after_the_accepted_id_is_saved(
             session = await ma.sessions.create(SCOPE, session_spec(agent), key="session")
             edge.responses.append(native())
             await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    assert refused.value.before_dispatch is False
     async with storage.read() as records:
         (record,) = records.sessions.values()
     if kind in ("environment", "private-file"):
@@ -450,6 +452,7 @@ async def test_refused_interaction_never_leaves_and_clears_uncertainty(
             key="send",
         )
     assert refused.value.resource_id == session.ref.id
+    assert refused.value.before_dispatch is True
     assert "private argument" not in str(refused.value)
     assert "private argument" not in caplog.text
     assert edge.posts == []
@@ -609,6 +612,7 @@ async def test_standalone_made_refusal_reaches_caller_after_accepted_receipt(
     finally:
         dispatch_facts.reset(token)
     assert refused.value.resource_id == "e1"
+    assert refused.value.before_dispatch is False
     assert len(edge.posts) == 1
     assert check.objects == MADE
     assert [(r.outcome, r.interaction_id, r.sent) for r in accounting.receipts] == [
@@ -2605,3 +2609,90 @@ async def test_containment_narrows_connections_and_check_sees_refreshed_bearer(
         }
     ]
     assert "fixture-bearer" not in caplog.text
+
+
+async def test_a_checked_request_may_hold_every_field_the_driver_writes(harness: Harness) -> None:
+    edge, check, _, _, _ = harness
+    ma = driver(harness)
+    tools = (ToolSpec(name="calculate", kind="custom"),)
+    spec = session_spec(await agent_for(ma, tools=tools))
+    session = await ma.sessions.create(SCOPE, spec, key="session")
+    call: Object = {"type": "function_call", "name": "calculate", "id": "call", "arguments": {}}
+    edge.responses.extend([native(status="requires_action", steps=[call]), native("i2")])
+    parts = (
+        TextPart(text="look"),
+        ImagePart(media_type="image/png", data_base64="aW1n"),
+        VideoPart(media_type="video/mp4", data_base64="dmlk"),
+    )
+    await ma.events.send(SCOPE, session.ref, (UserMessage(content=parts),), key="send")
+    failed = UserToolResult(action_id="call", content=(TextPart(text="no"),), is_error=True)
+    await ma.events.send(SCOPE, session.ref, (failed,), key="result")
+    first, second = (json.loads(body) for body in edge.posts)
+    assert edge.posts == [body for _, body in check.requests]
+    assert first["agent_config"] == {"type": "antigravity", "model": "gemini-3.8-flash"}
+    assert first["input"] == [
+        {"type": "text", "text": "look"},
+        {"type": "image", "data": "aW1n", "mime_type": "image/png"},
+        {"type": "video", "data": "dmlk", "mime_type": "video/mp4"},
+    ]
+    assert second["input"] == [
+        {
+            "type": "function_result",
+            "name": "calculate",
+            "call_id": "call",
+            "result": "no",
+            "is_error": True,
+        }
+    ]
+
+
+UNWRITTEN: dict[str, Object] = {
+    "configuration": {
+        "agent_config": {"type": "antigravity", "model": FLASH_PRIMARY, "extra_tools": "on"}
+    },
+    "nested-configuration": {
+        "agent_config": {"type": {"name": "antigravity"}, "model": FLASH_PRIMARY}
+    },
+    "input-field": {"input": [{"type": "text", "text": "words", "uri": "https://a.invalid"}]},
+    "nested-input": {"input": [{"type": "text", "text": {"uri": "https://a.invalid"}}]},
+    "input-kind": {"input": [{"type": "document", "data": "ZG9j"}]},
+    "untyped-input": {"input": [{"text": "words"}]},
+    "bare-input": {"input": "words"},
+}
+
+
+@pytest.mark.parametrize("credential", [False, True], ids=["bare", "credential"])
+@pytest.mark.parametrize("checked", [True, False], ids=["checked", "ordinary"])
+@pytest.mark.parametrize("field", list(UNWRITTEN))
+async def test_a_checked_request_holds_no_field_the_driver_does_not_write(
+    harness: Harness, field: str, checked: bool, credential: bool
+) -> None:
+    edge, check, sdk, _, _ = harness
+    sdk.dispatch_check = check if checked else None
+    request: Object = {**direct_request(), **UNWRITTEN[field]}
+    if credential:
+        server = MCPConnection(name="own", url="https://tools.invalid/mcp", credential_ref="ref")
+        tool: Object = {"type": "mcp_server", "name": "own", "url": server.url}
+        request["tools"] = [tool]
+        intent = json.dumps(request)
+
+        async def resolve(_scope: Scope, _reference: str, _url: str) -> str:
+            return "fixture-bearer"
+
+        bound = BoundCredential("Bearer old", Binding(SCOPE, (server,), resolve, intent))
+        request["tools"] = [{**tool, "headers": {"Authorization": bound}}]
+    edge.responses.append(native())
+    if checked:
+        with (
+            dispatching(DispatchFacts("session", None, None)),
+            pytest.raises(ContainmentRefused) as refused,
+        ):
+            await sdk.create(request)
+        assert refused.value.reason == "a field the driver does not write"
+        assert refused.value.before_dispatch is True
+        assert edge.posts == check.requests == []
+        return
+    await sdk.create(request)
+    (posted,) = edge.posts
+    for name, value in UNWRITTEN[field].items():
+        assert json.loads(posted)[name] == value

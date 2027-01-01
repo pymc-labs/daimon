@@ -39,7 +39,7 @@ from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
-from mux.errors import ProviderError
+from mux.errors import ContainmentRefused, ProviderError
 from mux.state.lease import Lease, Slot, StaleFence
 from mux.state.mutation_retry import MutationFailure, MutationRetryPolicy
 from mux.state.operations import Begun, OperationRecord
@@ -534,6 +534,53 @@ async def test_a_send_timeout_after_possible_acceptance_is_never_resent(
         await restarted.run(lambda: deliver(restarted))
     assert sends == ["root:send:0"]
     assert await statuses(store) == ["outcome_unknown", None, None, None, None, None]
+
+
+@pytest.mark.parametrize("marked", [True, False], ids=["before-dispatch", "unmarked"])
+async def test_a_checks_refusal_is_recorded_as_unsent_only_where_the_driver_says_so(
+    stores: Callable[[], PostgresStateStore], marked: bool
+) -> None:
+    """One error type: a check can also refuse what the provider has already accepted."""
+    from mux.contracts.receipts import SendReceipt
+
+    store = stores()
+    sends: list[str] = []
+
+    async def refuse(key: str) -> SendReceipt:
+        sends.append(key)
+        error = ContainmentRefused("session", "private_job: tools")
+        error.before_dispatch = marked
+        raise error
+
+    async def deliver(persistence: TurnPersistence) -> SendReceipt:
+        return await persistence.mutate(
+            SESSION, "send", {"text": "q"}, refuse, SendReceipt, lambda receipt: "accepted"
+        )
+
+    first = context(store)
+    with pytest.raises(ContainmentRefused):
+        await first.run(lambda: deliver(first))
+    assert sends == ["root:send:0"], "never retried in the call"
+    record = await store.get_operation(SCOPE, "root:send:0")
+    assert record is not None
+    assert (record.operation.status, record.result.get("failure")) == (
+        (
+            "failed",
+            {
+                "delivery": "rejected",
+                "retryable": False,
+                "reason": "refused_before_dispatch",
+                "retry_after_s": None,
+            },
+        )
+        if marked
+        else ("outcome_unknown", None)
+    )
+    # A new invocation: nothing was sent, or nobody can say.
+    restarted = context(stores())
+    with pytest.raises(ContainmentRefused if marked else UncertainSend):
+        await restarted.run(lambda: deliver(restarted))
+    assert sends == (["root:send:0", "root:send:1"] if marked else ["root:send:0"])
 
 
 async def test_a_crash_after_the_claim_is_never_resent(
