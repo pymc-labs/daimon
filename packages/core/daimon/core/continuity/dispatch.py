@@ -29,6 +29,7 @@ from daimon.core.continuity.continuation import (
     ContinuationContextUnavailable,
     ContinuationDecision,
     ContinuationRequest,
+    NothingLeftToRun,
     RecentMessages,
     ResponderChanged,
     decide_continuation,
@@ -38,6 +39,7 @@ from daimon.core.continuity.wakes import (
     WakeClaim,
     busy_retry_at,
     claim_wake,
+    is_transient_denial,
     keep_wake,
     list_dispatchable_wakes,
     release_wake,
@@ -124,6 +126,8 @@ async def dispatch_pending_continuations(
     run_decision: RunDecision | None = None,
     notify_missing_seed: bool = True,
     only: Collection[ContinuationReason] | None = None,
+    billed_here: bool = False,
+    tells_provider_denials: bool = False,
 ) -> None:
     """Claim and settle every continuation or due wake this thread may run now, oldest first.
 
@@ -143,6 +147,10 @@ async def dispatch_pending_continuations(
     Teams settles before notices; Discord and Slack settle after them.
     The clock is read afresh at each queue transition.
     With `only`, the thread's other rows are left as they are.
+    With `billed_here`, a conversation billed to another channel raises before the claim, and its
+    rows keep waiting (`provider_at_fire` says why).
+    With `tells_provider_denials`, a provider that stayed busy, cooling or out of reach until the
+    retries ended is told here. Threads leave it out: the turn's card may have told each try.
     Worker completion uses the injected host decision, never the legacy agent
     lookup or human-message supersession rule. An absent/unready decision defers
     the existing row; it cannot authorize a turn by falling back to that lookup.
@@ -210,6 +218,7 @@ async def dispatch_pending_continuations(
                 caller_id=row.requester_external_user_id,
                 force=row.target_ma_agent_id.startswith("sh_agent_"),
                 agent=AnsweringAgent.of(row.tenant_id, row.target_ma_agent_id),
+                billed_here=billed_here,
             ),
         ):
             claim = await claim_wake(sessionmaker, idempotency_key=row.idempotency_key, now=now())
@@ -307,6 +316,8 @@ async def dispatch_pending_continuations(
                 log.info("continuation.bot_access_unavailable", row_id=str(row.id))
                 retry_at = busy_retry_at(row, now=now(), delay=BOT_ACCESS_RETRY_DELAY)
                 await release_wake(sessionmaker, claim, retry_at=retry_at)
+            except NothingLeftToRun:
+                await _settle(sessionmaker, claim, "skip_superseded", now, row=row)
             except SessionPreparationFailed:
                 await _settle(sessionmaker, claim, "blocked_preparation_failed", now, row=row)
             except ResponderChanged as exc:
@@ -327,12 +338,20 @@ async def dispatch_pending_continuations(
                 if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
                     continue
                 reason = f"admission_denied:{exc.reason}"
-                if exc.reason == "membership_unavailable" and not exc.send_attempted:
+                if not exc.send_attempted and (
+                    exc.reason == "membership_unavailable"
+                    or (tells_provider_denials and is_transient_denial(exc))
+                ):
                     if settle_before_notice:
                         await _settle(sessionmaker, claim, reason, now, row=row)
                     await notify(
                         row,
-                        admission_refusal_text(exc.reason, RefusalNouns.for_caller(platform)),
+                        admission_refusal_text(
+                            exc.reason,
+                            RefusalNouns.for_caller(platform),
+                            cause=exc.cause,
+                            provider=exc.provider,
+                        ),
                         reason=reason,
                     )
                     if not settle_before_notice:

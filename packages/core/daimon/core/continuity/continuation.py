@@ -277,6 +277,33 @@ class ResponderChanged(DaimonError):
         super().__init__(self.message)
 
 
+class NothingLeftToRun(DaimonError):
+    """An earlier turn ran every call this `confirmed_call` wake was queued for."""
+
+
+async def approved_calls_left(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    work: ContinuationRequest | TaskContinuationRow,
+    *,
+    now: datetime,
+) -> bool:
+    """Whether `work` still has a call to run: one turn runs every approved call of a thread."""
+    from daimon.core.host_calls import has_approved_calls
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    return work.reason != "confirmed_call" or await has_approved_calls(
+        sessionmaker,
+        tenant_id=work.tenant_id,
+        platform=work.platform,
+        thread_id=work.thread_id,
+        executing_agent_id=derive_agent_uuid(
+            tenant_id=work.tenant_id, ma_agent_id=work.target_ma_agent_id
+        ),
+        requester_account_id=work.requester_account_id,
+        now=now,
+    )
+
+
 def check_wake_responder(
     *,
     reason: ContinuationReason,
@@ -602,23 +629,8 @@ async def decide_continuation(
             ),
         )
 
-    if request.reason == "confirmed_call":
-        from daimon.core.host_calls import has_approved_calls
-        from daimon.core.ma_identity import derive_agent_uuid
-
-        # One wake runs every approved call for the thread; a second finds none left.
-        if not await has_approved_calls(
-            sessionmaker,
-            tenant_id=request.tenant_id,
-            platform=request.platform,
-            thread_id=request.thread_id,
-            executing_agent_id=derive_agent_uuid(
-                tenant_id=request.tenant_id, ma_agent_id=request.target_ma_agent_id
-            ),
-            requester_account_id=request.requester_account_id,
-            now=now,
-        ):
-            return ContinuationDecision(action="skip_superseded")
+    if not await approved_calls_left(sessionmaker, request, now=now):
+        return ContinuationDecision(action="skip_superseded")
 
     if request.reason in WATCH_REASONS:
         from daimon.core.stores.watches import watch_seed

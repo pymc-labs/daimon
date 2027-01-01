@@ -58,7 +58,7 @@ from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.db_faults import MARK_TURN, connection_refused, database_refuses
-from daimon.testing.factories import make_tenant, make_thread_session
+from daimon.testing.factories import make_dm_conversation, make_tenant, make_thread_session
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.errors import ProviderError
@@ -1414,6 +1414,10 @@ async def test_continuation_admits_a_dm_scope_as_a_dm(
     outside every pin and under the DM memory rule."""
     tenant = await make_tenant(db_session, platform="slack", workspace_id=f"T_DM_{is_dm}")
     requester = await _get_or_create_platform_principal(db_session, tenant_id=tenant.id)
+    if is_dm:
+        await make_dm_conversation(
+            db_session, tenant=tenant, account_id=requester.account_id, scope_id=thread_id
+        )
     await db_session.commit()
     app = _make_app(db_session_factory, tenant_id_str=str(tenant.id))
     row = _make_continuation_row(

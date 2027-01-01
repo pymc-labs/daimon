@@ -1604,7 +1604,7 @@ async def _admit_gates(
                     at=now,
                 )
                 if previous is not None:
-                    if previous.channel_id not in (None, channel_id):
+                    if previous.ran_in not in (None, channel_id):
                         raise ScopeViolation(
                             previous.ma_session_id,
                             "session history differs from authorized channel",

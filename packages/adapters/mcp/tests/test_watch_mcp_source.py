@@ -12,6 +12,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import discord
 import httpx
 import jwt as pyjwt
 import pytest
@@ -55,14 +57,17 @@ from daimon.core.mcp_tool_call import McpCallError, McpToolSession, mcp_tool_ses
 from daimon.core.stores import agent_tool_rules, connection_approvals, watches
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.connections import drop_share, list_shares
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.turn_origin import turn_origin
 from daimon.testing import ma_agent
 from daimon.testing.asgi import INIT_BODY, asgi_lifespan
 from daimon.testing.db import statements
+from daimon.testing.factories import make_dm_conversation
 from daimon.testing.mcp_fixture_server import build_fixture_server
 from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
@@ -74,7 +79,11 @@ from pydantic import SecretStr
 from sqlalchemy import text
 from starlette.applications import Starlette
 
-from .test_watch_polling import attended_owner, runtime_watch  # noqa: F401
+from .test_watch_polling import (  # noqa: F401
+    attended_owner,
+    real_poll_read_place,
+    runtime_watch,
+)
 
 pytestmark = pytest.mark.fresh_schema
 
@@ -279,7 +288,7 @@ async def create(fx: SimpleNamespace, tool: str = "fixture_counter_read", **kwar
         arguments=kwargs.pop("arguments", {}),
         projection=kwargs.pop("projection", ".markers"),
         rule=kwargs.pop("rule", "added"),
-        interval=60,
+        interval=kwargs.pop("interval", 60),
         **kwargs,
     )
 
@@ -337,6 +346,65 @@ async def test_a_delisted_tools_queued_wake_never_runs(bridge, monkeypatch):
     assert not await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
     current = await get(fx, watch.id)
     assert current.status == "paused" and current.source_state["reason"] == "tool_unlisted"
+
+
+@pytest.mark.parametrize("server", [DAIMON_SERVER_NAME, "fixture-bridge"])
+@pytest.mark.parametrize("opened_from", [None, "4241"], ids=["by itself", "from a channel"])
+async def test_a_poll_asked_for_in_a_discord_dm_is_refused_and_leaves_nothing(
+    bridge, monkeypatch, server: str, opened_from: str | None
+) -> None:
+    """Discord itself is asked for the place, as in production."""
+    runtime = bridge.runtime
+    auth = bridge.auth = replace(bridge.auth, external_id="777")  # Discord's ids are numbers.
+
+    async def login(_http: discord.http.HTTPClient, _token: str) -> dict[str, str]:
+        return {"id": "1", "username": "Daimon", "discriminator": "0", "avatar": None}
+
+    async def request(_http: discord.http.HTTPClient, route: discord.http.Route, **_: object):
+        if route.url.endswith("/members/123"):
+            user = {"id": "123", "username": "maya", "discriminator": "0", "avatar": None}
+            return {"user": user, "roles": [], "joined_at": None, "deaf": False, "mute": False,
+                    "flags": 0}  # fmt: skip
+        assert route.path == "/guilds/{guild_id}", route.url
+        return {"id": auth.external_id, "name": "Acme", "roles": [], "emojis": [], "features": []}
+
+    monkeypatch.setattr(discord.http.HTTPClient, "static_login", login)
+    monkeypatch.setattr(discord.http.HTTPClient, "request", request)
+    monkeypatch.setattr(watch_polling, "poll_read_place", real_poll_read_place)
+    runtime.settings.discord = SimpleNamespace(bot_token=SecretStr("bot"))
+    async with runtime.session_factory.begin() as db:
+        await db.execute(text("UPDATE tenants SET external_id='777'"))
+        tenant = await get_tenant(db, auth.tenant_id)
+        assert tenant is not None
+        chat = await make_dm_conversation(
+            db, tenant=tenant, account_id=auth.account_id, route_key="5151",
+            external_user_id="123", scope_id="dm:scope", source_channel_id=opened_from,
+        )  # fmt: skip
+        await create_thread_session(
+            db, tenant_id=tenant.id, platform="discord", thread_id=chat.scope_id,
+            channel_id=opened_from or chat.channel_id, account_id=auth.account_id,
+            ma_session_id="session-dm", ma_agent_id="agent-bound",
+        )  # fmt: skip
+    source: dict[str, Any] = (
+        {"tool": "read_thread", "arguments": {"thread_id": "4343"}, "projection": ".rows",
+         "rule": "change", "interval": 300}
+        if server == DAIMON_SERVER_NAME
+        else {}
+    )  # fmt: skip
+    async with turn_origin(
+        runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id,
+        platform="discord", parent_channel_id=chat.channel_id, thread_id=chat.scope_id,
+        responder_ma_agent_id="agent-bound", responder_name="analyst", role=Role.USER,
+        chat_session_id=auth.chat_session_id, attended=True, sender_foreign=False,
+        shared_channel=False,
+    ) as origin:  # fmt: skip
+        bridge.origin = str(origin.id)
+        with pytest.raises(ToolError) as refused:
+            await create(bridge, server=server, **source)
+    async with runtime.session_factory() as db:
+        kept = list(await db.scalars(text("SELECT id FROM watches")))
+    assert kept == [bridge.native.id], "only the fixture's own watch in a channel"
+    assert str(refused.value) == "A watch can't be made in a DM here. Make it in a channel."
 
 
 async def test_an_unlisted_mislabeled_write_is_refused_and_never_called(bridge):

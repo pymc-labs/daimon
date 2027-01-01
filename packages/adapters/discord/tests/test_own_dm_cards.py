@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.credential_modals import EnvCredentialModal
@@ -25,8 +27,10 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.workflow_cards import WorkflowCardControl
 from daimon.core.config import LongJobsSettings, McpSettings
 from daimon.core.connections.model import Person
+from daimon.core.continuity.timers import list_timers, schedule_timer
 from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.direct_messages import reply_to_dm_result
 from daimon.core.discord_card import component_text
 from daimon.core.host_calls import card_custom_id, requested_call_card
 from daimon.core.long_job_models import LongJob, LongJobManifest
@@ -39,6 +43,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import host_call_cards, long_jobs
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.channel_budgets import set_channel_budget
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
     DirectMessageRow,
@@ -60,14 +65,17 @@ from daimon.core.workflows import chat_cards
 from daimon.testing.connect_contract import (
     AGENT,
     ANSWER,
+    SOURCE,
     PrivateRooms,
     Who,
     private_rooms,
 )
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
+from daimon.testing.migrations import load_migration
 from daimon.testing.workflows import make_settings, make_world
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -457,6 +465,26 @@ async def finished_job(dm: Dm) -> None:
         ), "the job ends"  # fmt: skip
 
 
+async def talked(dm: Dm) -> None:
+    """Maya wrote here before and was answered, in the conversation she opened from a channel.
+    Its session is billed to that channel."""
+    assert dm.chat.source_channel_id not in (None, dm.chat.channel_id)
+    earlier = discord.utils.time_snowflake(datetime.now(UTC) - timedelta(minutes=1))
+    reply = await reply_to_dm_result(
+        dm.bot.runtime.turn_deps, platform="discord", route_key=dm.chat.route_key,
+        external_user_id=str(MAYA), message_id=str(earlier), expected_scope_id=dm.chat.scope_id,
+        text="Good morning", role=Role.USER, verified_membership=True,
+        platform_channel_id=dm.chat.channel_id,
+    )  # fmt: skip
+    assert reply is not None and len(dm.rooms.asked()) == 1, "the earlier turn ran"
+    dm.rooms.sent.clear()
+
+
+def _say_where_private_sessions_run(connection: Connection) -> None:
+    with Operations.context(MigrationContext.configure(connection)):
+        load_migration("private_session_place").upgrade()
+
+
 async def pressed_approval(dm: Dm) -> None:
     await (await approval(dm)).press(MAYA)
 
@@ -484,15 +512,88 @@ async def handed_over(dm: Dm) -> None:
     ],
     ids=lambda value: getattr(value, "__name__", ""),
 )
+@pytest.mark.parametrize("before", [False, True], ids=["first turn", "later turn"])
 async def test_the_agent_goes_on_in_the_dm_once_with_what_waited(
-    dm: Dm, start: Callable[[Dm], Awaitable[None]], told: str
+    dm: Dm, start: Callable[[Dm], Awaitable[None]], told: str, before: bool
 ) -> None:
+    if before:
+        await talked(dm)
     await start(dm)
     answers = await dm.poll()
     assert answers == [ANSWER], (answers, dm.notices, dm.channel.send.call_args_list)
     [asked] = dm.rooms.asked()
     assert told in asked, asked
     assert await dm.poll() == [] and len(dm.rooms.asked()) == 1, "and only once"
+
+
+@pytest.mark.parametrize("newest", ["live", "dead"])
+async def test_an_approved_call_starts_in_a_conversation_from_before_sessions_kept_their_place(
+    dm: Dm, newest: str
+) -> None:
+    await talked(dm)
+    async with dm.sessions.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET origin_platform = NULL, origin_channel_id = NULL, "
+                "origin_thread_id = NULL, status = :newest"
+            ),
+            {"newest": newest},
+        )
+        connection = await session.connection()
+        await connection.run_sync(_say_where_private_sessions_run)
+        repaired = await session.execute(
+            text(
+                "SELECT origin_platform, origin_channel_id, origin_thread_id, public_thread "
+                "FROM thread_sessions"
+            )
+        )
+        assert tuple(repaired.one()) == ("discord", str(CHANNEL), dm.chat.scope_id, False)
+    await pressed_approval(dm)
+    assert await dm.poll() == [ANSWER], dm.notices
+    [asked] = dm.rooms.asked()
+    assert "delete_allowance" in asked
+
+
+async def test_a_timer_can_be_set_in_a_dm_opened_from_a_channel(dm: Dm) -> None:
+    """It answers in a conversation of its own, so the one it was set in may be paid elsewhere."""
+    await talked(dm)
+    timer = await schedule_timer(
+        dm.sessions, tenant_id=dm.tenant_id, platform="discord", parent_channel_id=str(CHANNEL),
+        thread_id=dm.chat.scope_id, requester_account_id=dm.chat.account_id,
+        requester_external_user_id=str(MAYA), target_ma_agent_id=AGENT, target_name="helper",
+        note="log my hours", fire_at=datetime.now(UTC) + timedelta(hours=1),
+    )  # fmt: skip
+    waiting = await list_timers(dm.sessions, tenant_id=dm.tenant_id, account_id=dm.chat.account_id)
+    assert [(row.idempotency_key, row.status) for row in waiting] == [(timer, "pending")]
+
+
+@pytest.mark.parametrize(
+    "start", [pressed_approval, github_ready, finished_job], ids=lambda s: s.__name__
+)
+@pytest.mark.parametrize("limit", [5, 0], ids=["has room", "used up"])
+async def test_work_in_a_dm_is_paid_by_the_channel_the_dm_came_from(
+    dm: Dm, start: Callable[[Dm], Awaitable[None]], limit: int
+) -> None:
+    async with dm.sessions.begin() as session:
+        await set_channel_budget(
+            session, tenant_id=dm.tenant_id, platform="discord", channel_id=SOURCE,
+            limit_usd=Decimal(limit), window="monthly", starts_at=None, ends_at=None,
+            set_by_account_id=None,
+        )  # fmt: skip
+    await start(dm)
+    answers = await dm.poll()
+    sends = [call.kwargs for call in dm.channel.send.call_args_list]
+    views = [component_text(sent["view"].to_components()) for sent in sends if sent.get("view")]
+    said = "\n".join([*answers, *(line for view in views for line in view)])
+    async with dm.sessions() as session:
+        paid = (await session.scalars(text("SELECT channel_id FROM usage_events"))).all()
+    if limit:
+        assert ANSWER in said and paid == [SOURCE], (said, paid)
+    else:
+        assert "The channel budget for this conversation is used up." in said, said
+        assert dm.rooms.asked() == [] and paid == [], "no turn runs"
+    sent = dm.channel.send.call_count
+    assert await dm.poll() == [] and dm.channel.send.call_count == sent, "and it is settled"
 
 
 async def _left(dm: Dm) -> None:
@@ -513,6 +614,41 @@ async def test_nothing_goes_on_where_the_person_may_not_read_it_any_more(
     await end(dm)
     assert await dm.poll() == [] and dm.rooms.asked() == [], "no turn runs"
     assert not dm.channel.send.called, "and nothing is posted"
+
+
+async def test_nothing_goes_on_in_a_conversation_replaced_while_its_turn_waits(dm: Dm) -> None:
+    await github_ready(dm)
+    assert await dm.rooms.while_it_waits("member", dm.poll, lambda: replaced(dm)) == []
+    assert dm.rooms.asked() == [], "no turn runs"
+    assert not dm.channel.send.called and dm.notices == [], "and nothing is posted"
+
+
+async def test_two_approvals_whose_turns_overlap_are_one_turn(dm: Dm) -> None:
+    """The second was still to run when its turn began to wait for the first one's."""
+    await pressed_approval(dm)
+    await pressed_approval(dm)
+
+    async def both_started() -> bool:
+        async with dm.sessions() as session:
+            started = text("SELECT count(started_at) FROM task_continuations")
+            return await session.scalar(started) == 2
+
+    async def second_poll() -> None:
+        later = asyncio.create_task(dm.poll())
+        assert await eventually(both_started), "both turns are on their way"
+        overlapping.append(later)
+
+    overlapping: list[asyncio.Task[list[str]]] = []
+    said = await dm.rooms.while_it_waits("member", dm.poll, second_poll)
+    await asyncio.gather(*overlapping)
+    assert said == [ANSWER] and len(dm.rooms.asked()) == 1, "one turn runs both calls"
+    async with dm.sessions() as session:
+        rows = await session.execute(
+            text("SELECT status, skip_reason FROM task_continuations ORDER BY created_at")
+        )
+        assert sorted(tuple(row) for row in rows) == [
+            ("delivered", None), ("skipped", "skip_superseded")
+        ]  # fmt: skip
 
 
 @pytest.mark.parametrize("start", [pressed_approval, finished_job], ids=lambda s: s.__name__)

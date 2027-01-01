@@ -82,6 +82,7 @@ from .test_own_dm_cards import (
     Dm,
     posted_data,
     replaced,
+    talked,
 )
 from .test_own_dm_cards import dm as dm
 
@@ -402,7 +403,10 @@ async def confirm(dm: Dm, url: str, name: str) -> None:
     assert delivered == 1
 
 
-async def test_an_admin_adds_a_connected_repo_and_the_agent_goes_on(dm: Dm) -> None:
+@pytest.mark.parametrize("before", [False, True], ids=["first turn", "later turn"])
+async def test_an_admin_adds_a_connected_repo_and_the_agent_goes_on(dm: Dm, before: bool) -> None:
+    if before:
+        await talked(dm)
     chat = await ask(dm, ("Add repo", "approve"))
     await connect(dm, SITE)
     await chat.press("Add repo")

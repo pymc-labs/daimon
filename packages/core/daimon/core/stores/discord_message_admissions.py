@@ -6,6 +6,7 @@ from enum import Enum, auto
 from uuid import UUID
 
 from daimon.core._models import DiscordMessageAdmission, ThreadSession, TurnCardIntent
+from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.worker_ownership import owner_is_alive
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -114,20 +115,24 @@ async def replay_channels(
     ).where(
         DiscordMessageAdmission.tenant_id == tenant_id, DiscordMessageAdmission.created_at >= cutoff
     )
+    # Only a server's channels are scanned: a direct message would use up the limit.
+    in_a_server = ThreadSession.thread_id.not_like(f"{DM_SCOPE_PREFIX}%")
     threads = select(
         ThreadSession.thread_id.label("channel_id"), ThreadSession.updated_at.label("at")
     ).where(
         ThreadSession.tenant_id == tenant_id,
         ThreadSession.platform == "discord",
         ThreadSession.updated_at >= cutoff,
+        in_a_server,
     )
     parents = select(
-        ThreadSession.channel_id.label("channel_id"), ThreadSession.updated_at.label("at")
+        ThreadSession.ran_in().label("channel_id"), ThreadSession.updated_at.label("at")
     ).where(
         ThreadSession.tenant_id == tenant_id,
         ThreadSession.platform == "discord",
         ThreadSession.updated_at >= cutoff,
-        ThreadSession.channel_id.is_not(None),
+        ThreadSession.ran_in().is_not(None),
+        in_a_server,
     )
     recent = activity.union_all(threads, parents).subquery()
     channels = await session.scalars(

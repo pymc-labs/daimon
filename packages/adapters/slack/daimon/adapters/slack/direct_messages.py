@@ -41,7 +41,11 @@ from daimon.core.card_step import as_notice
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.continuity.continuation import WATCH_REASONS
-from daimon.core.continuity.private_chats import PRIVATE_REASONS, dispatch_private_continuations
+from daimon.core.continuity.private_chats import (
+    PRIVATE_REASONS,
+    dispatch_private_continuations,
+    queue_has_the_word,
+)
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     COLD_DM_START_LOST,
@@ -88,7 +92,7 @@ from daimon.core.notice_facts import brief
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled
-from daimon.core.stores.domain import Role, TaskContinuationRow
+from daimon.core.stores.domain import ContinuationReason, Role, TaskContinuationRow
 from daimon.core.stores.github_access_requests import added_by_admin, lookup_request
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
@@ -543,6 +547,7 @@ async def _answer_burst(
         return
     seconds = await debounce_seconds(runtime.sessionmaker, runtime.settings, tenant_id, "slack")
     react = partial(_react, client, channel_id)
+    starts = conversation is None
     if conversation is None:
         role = await _live_role(client, user_id=user_id, team_id=team_id)
         decision, groups = await _decide_cold(
@@ -577,16 +582,7 @@ async def _answer_burst(
             if isinstance(route, DmStart):
                 await _tell_lost_cold_start(runtime, client, key, burst=burst, thread=thread)
             return  # a pick that ended already told the person
-    else:
-        groups = await lookup_dm_groups(
-            runtime.sessionmaker,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            groups=user_group_lookup(runtime, client, team_id=team_id),
-        )
-    answer = _answerer(
-        runtime, client, conversation, key, groups=groups, thread=thread, burst=burst
-    )
+    answer = _answerer(runtime, client, conversation, key, thread=thread, burst=burst, fresh=starts)
     await burst.answer(seconds, react, answer)
 
 
@@ -635,14 +631,18 @@ def _answerer(
     conversation: DirectMessageRow,
     key: tuple[str, str, str],
     *,
-    groups: frozenset[str] | None,
     thread: dict[str, Any],
     continues: TaskContinuationRow | None = None,
     burst: DmBurst[dict[str, Any]] | None = None,
+    fresh: bool = False,
 ) -> Callable[[list[dict[str, Any]]], Awaitable[None]]:
     """One turn per group of messages in `conversation`; its failure is told, not raised.
 
-    `continues` is the queued work the turn carries on, its key and text as the group."""
+    `continues` is the queued work the turn carries on, its key and text as the group. Its
+    failure is raised too, and told unless that is the queue's to do.
+
+    `fresh` asks Slack for the person's groups, not the cache: for queued work, which may have
+    waited, and for a conversation that starts here, which was decided on a fresh answer."""
     team_id, channel_id, user_id = key
     identity: AgentIdentity | None = None
 
@@ -698,9 +698,23 @@ def _answerer(
         files = [cast("SlackFile", f) for e in group for f in e.get("files") or ()]
         if not content and not files:
             return
+
+        async def standing() -> tuple[Role, frozenset[str] | None]:
+            """Queued work is tried again where Slack does not say who the person is."""
+            try:
+                role = await _live_role(client, user_id=user_id, team_id=team_id)
+            except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
+                if continues is None:
+                    raise
+                raise AdmissionDenied(reason="membership_unavailable") from exc
+            return role, await lookup_dm_groups(
+                runtime.sessionmaker,
+                tenant_id=conversation.tenant_id,
+                user_id=user_id,
+                groups=user_group_lookup(runtime, client, team_id=team_id, fresh=fresh),
+            )
+
         try:
-            # Read per group: one queued behind a running turn must not run on a stale role.
-            role = await _live_role(client, user_id=user_id, team_id=team_id)
             media = await _media(runtime, client.token or "", files, team_id)
             prefix = media.text
 
@@ -719,9 +733,8 @@ def _answerer(
                 text=content,
                 prefix=prefix,
                 reseed_prefix=reseed_prefix,
-                role=role,
+                standing=standing,
                 on_agent=on_agent,
-                groups=groups,
                 image_blocks=list(media.images) or None,
                 video_attachments=media.videos,
                 workspace_files=media.files,
@@ -747,9 +760,12 @@ def _answerer(
                     runtime, client, reply, team_id=team_id, channel_id=channel_id, thread=thread
                 )
         except TURN_ERRORS as exc:
-            await _tell_failure(
-                runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
-            )
+            if continues is None or not queue_has_the_word(exc):
+                await _tell_failure(
+                    runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
+                )
+            if continues is not None:
+                raise
 
     return answer
 
@@ -764,7 +780,10 @@ def _sent_at(message_id: str) -> datetime | None:
 
 #: A finished job is not read out in a Slack direct message, and a timer or a watch is no answer
 #: to the person: those stay with the general dispatcher.
-_NEXT_TURN: Final = PRIVATE_REASONS.difference(("job_finished",), WATCH_REASONS)
+LEFT_IN_PRIVATE: Final[frozenset[ContinuationReason]] = frozenset(
+    (*WATCH_REASONS, "timer", "job_finished")
+)
+_NEXT_TURN: Final = PRIVATE_REASONS - LEFT_IN_PRIVATE
 
 
 async def go_on_in_private(
@@ -799,15 +818,8 @@ async def go_on_in_private(
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
         if row.reason == "github_access_ready":
             await as_notice(lambda: show_ready(row.idempotency_key), call="slack.ready_card")
-        user_id = chat.external_user_id
-        groups = await lookup_dm_groups(
-            runtime.sessionmaker,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            groups=user_group_lookup(runtime, client, team_id=team_id),
-        )
-        key = (team_id, chat.channel_id, user_id)
-        answer = _answerer(runtime, client, chat, key, groups=groups, thread={}, continues=row)
+        key = (team_id, chat.channel_id, chat.external_user_id)
+        answer = _answerer(runtime, client, chat, key, thread={}, continues=row, fresh=True)
         prefix = (
             wake_prefix(
                 runtime.sessionmaker,
@@ -821,7 +833,9 @@ async def go_on_in_private(
             else None
         )
         async with send_prefix(prefix):
-            await answer([{"ts": str(row.idempotency_key), "text": seed}])
+            # A new id for each try: the conversation answers one id only once, and work that
+            # was put back before its turn started is tried again. The queue runs it once.
+            await answer([{"ts": f"{row.idempotency_key}:{uuid.uuid4()}", "text": seed}])
 
     async def tell(row: TaskContinuationRow, text: str) -> None:
         await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
@@ -837,7 +851,7 @@ async def go_on_in_private(
         run_turn=run_turn,
         sent_at=_sent_at,
         tell=tell,
-        dispatch_errors=(SlackApiError,),
+        dispatch_errors=TURN_ERRORS,
         reasons=_NEXT_TURN,
     )
 

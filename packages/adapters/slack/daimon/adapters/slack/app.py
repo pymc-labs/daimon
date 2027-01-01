@@ -104,6 +104,7 @@ from daimon.adapters.slack.credential_requests import (
 )
 from daimon.adapters.slack.direct_messages import (
     DM_PICK_ACTION_ID,
+    LEFT_IN_PRIVATE,
     go_on_in_private,
     handle_direct_message,
     handle_dm_agent_pick,
@@ -316,6 +317,7 @@ from daimon.core.platform_words import words_for
 from daimon.core.routine_delivery import run_delivery_poller
 from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.credential_requests import peek_credential_request
+from daimon.core.stores.direct_messages import get_conversation_in_scope
 from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
@@ -3751,6 +3753,13 @@ class SlackApp:
         role = Role.ADMIN if standing.is_admin else Role.USER
         in_dm = thread_id.startswith(DM_SCOPE_PREFIX)
         thread_ts = real_thread_id(thread_id)  # none in a private chat
+        if in_dm:
+            async with self.runtime.sessionmaker() as session:
+                chat = await get_conversation_in_scope(
+                    session, tenant_id=tenant_id, scope_id=thread_id
+                )
+            if chat is None:
+                raise ScopeViolation(thread_id, "the private chat was replaced")
         follow_admission = await admit(
             self.runtime.turn_deps,
             event_role_ids=None,
@@ -4218,6 +4227,7 @@ class SlackApp:
             thread_id=thread_id,
             active_turn=live_row is not None and live_row.active_turn_message_id is not None,
             page_limit=self._history_page_limit(),
+            only=LEFT_IN_PRIVATE if thread_id.startswith(DM_SCOPE_PREFIX) else None,
             run_follow_up=lambda row, seed: self._run_continuation_turn(
                 row,
                 seed,
