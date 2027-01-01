@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
 
 import structlog
+from daimon.core.process_owner import OwnerConnection
 from daimon.core.stores.worker_ownership import owner_is_alive
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -30,6 +30,7 @@ log = structlog.get_logger()
 DISCORD_GATEWAY_LOCK_KEY = 0x44_49_53_43_47_41_54_45  # "DISCGATE"
 GATEWAY_POLL_INTERVAL_S = 0.2
 GATEWAY_OP_TIMEOUT_S = 5.0
+_TASK = "discord.gateway_lease_query"
 
 
 class GatewayLeaseUnavailable(Exception):
@@ -43,8 +44,9 @@ class GatewayLeaseLost(Exception):
 class GatewayLease:
     """The gateway lease of one process, taken on its owner connection.
 
-    `connection` returns the owner connection currently in use (None while it is
-    being replaced); `lock` serialises every use of it with the owner heartbeat.
+    `line` is that connection, shared with the owner heartbeat. A query that is given up
+    cuts it: the lock is gone then, and the owner guard replaces the connection and
+    confirms a held lease on it, or fails stop.
     """
 
     held: bool
@@ -52,17 +54,15 @@ class GatewayLease:
     def __init__(
         self,
         owner_key: int,
+        line: OwnerConnection,
         *,
-        connection: Callable[[], AsyncConnection | None],
-        lock: asyncio.Lock,
         lock_key: int = DISCORD_GATEWAY_LOCK_KEY,
         poll_interval_s: float = GATEWAY_POLL_INTERVAL_S,
         op_timeout_s: float = GATEWAY_OP_TIMEOUT_S,
     ) -> None:
         self.owner_key = owner_key
         self.held = False
-        self._connection = connection
-        self._lock = lock
+        self._line = line
         self._lock_key = lock_key
         self._poll_interval_s = poll_interval_s
         self._op_timeout_s = op_timeout_s
@@ -73,59 +73,66 @@ class GatewayLease:
         announced = False
         taken_on: AsyncConnection | None = None
         previous: tuple[int, bool] | None = None  # (holder key, released cleanly)
+
+        async def attempt() -> int | None:
+            nonlocal taken_on, previous
+            conn = self._line.usable
+            if conn is not taken_on:
+                taken_on = None  # the connection was replaced: the lock went with it
+            if conn is not None and taken_on is None:
+                got = await conn.scalar(
+                    text("SELECT pg_try_advisory_lock(:key)"), {"key": self._lock_key}
+                )
+                if got:
+                    taken_on = conn
+                    row = (
+                        await conn.execute(
+                            text("""SELECT holder_owner_key, released_at IS NOT NULL
+                                 FROM discord_gateway_lease WHERE id = 1""")
+                        )
+                    ).first()
+                    previous = (row[0], row[1]) if row is not None else None
+                await conn.commit()
+            if conn is not None and taken_on is not None:
+                # A process from before the lease may be connected
+                # without holding it: on the first rollout, and again
+                # after a rollback, when an old row is still there.
+                blocked = await self._other_owner_alive(conn)
+                if not blocked and previous is not None:
+                    # Our own unreleased row means our earlier take
+                    # committed but its acknowledgement was lost.
+                    blocked = (
+                        not previous[1]
+                        and previous[0] != self.owner_key
+                        and await owner_is_alive(conn, previous[0])
+                    )
+                if not blocked:
+                    await conn.execute(
+                        text("""INSERT INTO discord_gateway_lease
+                             (id, holder_owner_key, acquired_at, released_at)
+                             VALUES (1, :key, clock_timestamp(), NULL)
+                             ON CONFLICT (id) DO UPDATE SET
+                               holder_owner_key = :key,
+                               acquired_at = clock_timestamp(),
+                               released_at = NULL"""),
+                        {"key": self.owner_key},
+                    )
+                    await conn.commit()
+                    self.held = True
+                    waited_ms = int((time.monotonic() - started) * 1000)
+                    log.info("discord.gateway_lease_acquired", waited_ms=waited_ms)
+                    return waited_ms
+                await conn.commit()
+            return None
+
         try:
             while True:
                 if ownership_lost.is_set():
                     raise GatewayLeaseUnavailable("owner connection lost while waiting")
                 try:
-                    async with asyncio.timeout(self._op_timeout_s), self._lock:
-                        conn = self._connection()
-                        if conn is not taken_on:
-                            taken_on = None  # the connection was replaced: the lock went with it
-                        if conn is not None and taken_on is None:
-                            got = await conn.scalar(
-                                text("SELECT pg_try_advisory_lock(:key)"), {"key": self._lock_key}
-                            )
-                            if got:
-                                taken_on = conn
-                                row = (
-                                    await conn.execute(
-                                        text("""SELECT holder_owner_key, released_at IS NOT NULL
-                                             FROM discord_gateway_lease WHERE id = 1""")
-                                    )
-                                ).first()
-                                previous = (row[0], row[1]) if row is not None else None
-                            await conn.commit()
-                        if conn is not None and taken_on is not None:
-                            # A process from before the lease may be connected
-                            # without holding it: on the first rollout, and again
-                            # after a rollback, when an old row is still there.
-                            blocked = await self._other_owner_alive(conn)
-                            if not blocked and previous is not None:
-                                # Our own unreleased row means our earlier take
-                                # committed but its acknowledgement was lost.
-                                blocked = (
-                                    not previous[1]
-                                    and previous[0] != self.owner_key
-                                    and await owner_is_alive(conn, previous[0])
-                                )
-                            if not blocked:
-                                await conn.execute(
-                                    text("""INSERT INTO discord_gateway_lease
-                                         (id, holder_owner_key, acquired_at, released_at)
-                                         VALUES (1, :key, clock_timestamp(), NULL)
-                                         ON CONFLICT (id) DO UPDATE SET
-                                           holder_owner_key = :key,
-                                           acquired_at = clock_timestamp(),
-                                           released_at = NULL"""),
-                                    {"key": self.owner_key},
-                                )
-                                await conn.commit()
-                                self.held = True
-                                waited_ms = int((time.monotonic() - started) * 1000)
-                                log.info("discord.gateway_lease_acquired", waited_ms=waited_ms)
-                                return waited_ms
-                            await conn.commit()
+                    waited_ms = await self._line.alone(self._op_timeout_s, attempt, name=_TASK)
+                    if waited_ms is not None:
+                        return waited_ms
                 except (Exception, TimeoutError) as err:
                     log.warning("discord.gateway_lease_retry", error_type=type(err).__name__)
                 if not announced:
@@ -136,7 +143,9 @@ class GatewayLease:
                     )
                 await asyncio.sleep(self._poll_interval_s)
         except asyncio.CancelledError:
-            if taken_on is not None and not self.held:
+            if self.held:  # Taken as the cancel came: nobody will connect on it.
+                await self.release()
+            elif taken_on is not None:
                 await self._unlock(taken_on)
             raise
 
@@ -191,35 +200,38 @@ class GatewayLease:
         """Hand the lease over after a clean close: record it, then unlock."""
         if not self.held:
             return
+
+        async def hand_over() -> None:
+            conn = self._line.usable
+            if conn is None:
+                return
+            await conn.execute(
+                text("""UPDATE discord_gateway_lease SET released_at = clock_timestamp()
+                     WHERE id = 1 AND holder_owner_key = :key"""),
+                {"key": self.owner_key},
+            )
+            # Commit before unlocking: the unlock takes effect at once, and a
+            # waiter that read the release uncommitted would treat it as
+            # unclean and wait for this process to stop being alive.
+            await conn.commit()
+            await conn.scalar(text("SELECT pg_advisory_unlock(:key)"), {"key": self._lock_key})
+            await conn.commit()
+            self.held = False
+            log.info("discord.gateway_lease_released")
+
         try:
-            async with asyncio.timeout(self._op_timeout_s), self._lock:
-                conn = self._connection()
-                if conn is None:
-                    return
-                await conn.execute(
-                    text("""UPDATE discord_gateway_lease SET released_at = clock_timestamp()
-                         WHERE id = 1 AND holder_owner_key = :key"""),
-                    {"key": self.owner_key},
-                )
-                # Commit before unlocking: the unlock takes effect at once, and a
-                # waiter that read the release uncommitted would treat it as
-                # unclean and wait for this process to stop being alive.
-                await conn.commit()
-                await conn.scalar(text("SELECT pg_advisory_unlock(:key)"), {"key": self._lock_key})
-                await conn.commit()
-                self.held = False
-                log.info("discord.gateway_lease_released")
+            await self._line.alone(self._op_timeout_s, hand_over, name=_TASK)
         except (Exception, TimeoutError) as err:
             # The lock drops with the connection when the process exits.
             log.warning("discord.gateway_lease_release_failed", error_type=type(err).__name__)
 
     async def _unlock(self, conn: AsyncConnection) -> None:
+        async def unlock() -> None:
+            if self._line.usable is conn:
+                await conn.scalar(text("SELECT pg_advisory_unlock(:key)"), {"key": self._lock_key})
+                await conn.commit()
+
         try:
-            async with asyncio.timeout(self._op_timeout_s), self._lock:
-                if self._connection() is conn:
-                    await conn.scalar(
-                        text("SELECT pg_advisory_unlock(:key)"), {"key": self._lock_key}
-                    )
-                    await conn.commit()
+            await self._line.alone(self._op_timeout_s, unlock, name=_TASK)
         except (Exception, TimeoutError) as err:
             log.warning("discord.gateway_lease_abandon_failed", error_type=type(err).__name__)

@@ -13,12 +13,12 @@ and one forced process kill in a run.
 
 | Model action | Code |
 | --- | --- |
-| `Build`, `Probe`, `GiveUp`, `Exit` | [Owner connection and supervision](../../packages/adapters/discord/daimon/adapters/discord/runtime.py#L63) |
+| `Build`, `Probe`, `GiveUp`, `Exit` | [Owner connection and supervision](../../packages/adapters/discord/daimon/adapters/discord/runtime.py#L64) |
 | `PollLock`, `ReadLease`, `Recheck`, `Take` | [Gateway acquisition](../../packages/core/daimon/core/stores/discord_gateway_lease.py#L70) |
-| `AcquireOwner`, `AdvanceAcquisition`, `Retake`, `Revalidate`, `Recover` | [Owner reconnect](../../packages/adapters/discord/daimon/adapters/discord/runtime.py#L96) and [lease revalidation](../../packages/core/daimon/core/stores/discord_gateway_lease.py#L157) |
+| `AcquireOwner`, `AdvanceAcquisition`, `Retake`, `Revalidate`, `Recover` | [Owner reconnect](../../packages/adapters/discord/daimon/adapters/discord/runtime.py#L99) and [lease revalidation](../../packages/core/daimon/core/stores/discord_gateway_lease.py#L166) |
 | `Connect`, `Term`, `HardExit` | [Gateway entry](../../packages/adapters/discord/daimon/adapters/discord/__main__.py#L75) and [owner loss](../../packages/adapters/discord/daimon/adapters/discord/__main__.py#L37) |
 | `DrainDone`, `CloseGw` | [Ordinary drain](../../packages/adapters/discord/daimon/adapters/discord/bot.py#L1300) |
-| `WriteReleased`, `Unlock` | [Lease release](../../packages/core/daimon/core/stores/discord_gateway_lease.py#L190) |
+| `WriteReleased`, `Unlock` | [Lease release](../../packages/core/daimon/core/stores/discord_gateway_lease.py#L199) |
 
 The lease poll checks all live owners from before the lease. That includes histories
 with an empty row, a released row or a row naming the acquiring process. A recorded
