@@ -108,6 +108,23 @@ Where it would have, the run stops at that step until a person decides, and a Fo
 fails. The same holds when a spending limit stops the step. A loop that returns to the step
 can send the change again.
 
+## Sealed workflows
+
+A private workflow with `sealed: true` runs only as its owner, and only its owner publishes
+it. A run's inputs, outputs and messages show only to the person it ran as, so a later owner
+sees none of them. Others see each step's status, timings and error class. Only that person
+can rerun or fork a sealed run.
+
+A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
+call it. It may call an unsealed workflow, whose runs follow that workflow's own visibility.
+Its `retention_days` keeps finished runs for fewer days than the deployment does, at least 1.
+A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
+Actions then write the locked page. Such Actions get data back, `{revision, deleted}` from a
+write and `{revision, documents}` from `artifact_db_query`, and it is outside input.
+
+`daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
+as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
+
 ## Trust outside input
 
 A spec's `untrusted_waiver: <reason>` lets every step write after reading outside
