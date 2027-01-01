@@ -837,6 +837,9 @@ _ADDED_RULES = {
     (CORE + "door_selection.py", "hosted_saved_agent_allowed"): ProviderRule(
         "runtime", "false", "current credential and saved hosted agent identity"
     ),
+    (CORE + "connector_relay.py", "record_connector_access"): ProviderRule(
+        "runtime", "false", "current gate path and the local record's card and confirmation"
+    ),
     (CORE + "door_selection.py", "receiver_record_allowed"): ProviderRule(
         "runtime", "false", "current provider receiver and agent record identity"
     ),

@@ -65,8 +65,6 @@ from daimon.core.config import (
     load_watches_settings,
 )
 from daimon.core.continuity.continuation import ContinuationRequest
-from daimon.core.defaults.builtin_agent import find_agent_or_builtin
-from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -91,7 +89,7 @@ from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outside_place import identity_server_closure
 from daimon.core.place_decision import Operation
-from daimon.core.signed_server_access import list_refusal
+from daimon.core.signed_server_access import caller_refusal
 from daimon.core.stores import watches
 from daimon.core.stores.domain import (
     ChatPlatform,
@@ -331,35 +329,6 @@ def _is_poll_message(message: object, tool: str) -> bool:
         method == "tools/call"
         and isinstance(params, dict)
         and cast("dict[str, object]", params).get("name") == tool
-    )
-
-
-async def _is_seeded(
-    anthropic: AsyncAnthropic | None,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    binding: RelayBinding,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-) -> bool:
-    """Whether the calling agent is the one Daimon seeded, so that a list naming it by its
-    other built-in name still counts (`signed_server_access.list_refusal`); a workspace's
-    own agent of either name never passes this way."""
-    try:
-        agent = await find_agent_or_builtin(
-            anthropic,
-            tenant_id=tenant_id,
-            name=binding.agent_name,
-            records=sessionmaker,
-            surface="identity_relay",
-        )
-    except Exception as exc:  # boundary: an unverified agent is refused
-        log.warning("mcp_identity.relay_builtin_lookup_failed", error_type=type(exc).__name__)
-        return False
-    return (
-        agent is not None
-        and agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true"
-        and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id) == agent_id
     )
 
 
@@ -773,7 +742,7 @@ class SignedServers:
         """Whether this request may reach `server`: the hold, the server's workspaces and
         agents, who asks (`caller.verify`) and the room rule. Sends nothing."""
         source, sessionmaker = caller.source, self.sessionmaker
-        binding, tenant_id, platform = source.binding, source.tenant_id, source.platform
+        tenant_id, platform = source.tenant_id, source.platform
         on_provider = caller.provider_turn is not None
         if caller.hold is not None and (
             # No provider's held turn reaches a connector (`mcp_hold.held_connectors`).
@@ -785,18 +754,14 @@ class SignedServers:
             # A held session is in a room outsiders may read, or nobody can vouch for: in
             # `on` it mounts no signed-identity server, so this token is a leftover. Refused.
             return self._not_sent(403, "held_session", server, tenant_id)
-        unlisted = await list_refusal(
+        unlisted = await caller_refusal(
             server,
+            anthropic=self.anthropic,
+            sessions=sessionmaker,
+            tenant_id=tenant_id,
             workspace=f"{platform}:{source.workspace}",
-            agent_name=binding.agent_name,
+            agent_name=source.binding.agent_name,
             agent_id=source.agent_id,
-            is_seeded=lambda: _is_seeded(
-                self.anthropic,
-                sessionmaker,
-                binding,
-                tenant_id=tenant_id,
-                agent_id=source.agent_id,
-            ),
             must_be_named=on_provider,
         )
         if unlisted is not None:

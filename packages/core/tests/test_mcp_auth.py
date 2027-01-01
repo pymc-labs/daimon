@@ -23,14 +23,25 @@ import jwt as pyjwt
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
+from daimon.core.contained_run import (
+    ContainedClaim,
+    ContainedGrant,
+    ContainedRun,
+    RunIdentity,
+    verified_grant,
+)
 from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
+    CONTAINED_CLAIM,
     CONTENT_FREE_CLAIM,
     HOST_BUILTINS_CLAIM,
     TEMPLATE_TURN_LABELS,
+    SessionCredential,
     authorize_coding_token,
     coding_key_ttl_days,
     coding_token_channel,
+    live_session_token_row,
     mint_agent_mcp_token,
     mint_chat_mcp_token,
     mint_cli_mcp_token,
@@ -811,6 +822,155 @@ async def test_provider_turn_credential_lasts_past_minute_twenty(db_session: Asy
     assert registered_agent_claims_match(
         one_call, one_call_claims, now=now, chat_execution=True, allow_session_grant=True
     )
+
+
+async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 25, tzinfo=dt.UTC)
+    run = ContainedRun("future_step", frozenset({"now"}), frozenset(), (), (), agent_id="agent_one")
+    grant = ContainedGrant(
+        run.kind,
+        run.daimon_tools,
+        run.builtins,
+        run.skills,
+        run.servers,
+        (),
+        run.agent_id,
+        "https://example.test/mcp",
+    )
+    contained = ContainedClaim.of(
+        grant,
+        RunIdentity(
+            grant.kind, uuid.uuid4(), tenant_id, account_id, grant.agent_id, "room-1", "discord"
+        ),
+    )
+    arguments = dict(
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=run.agent_id),
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=120 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+        platform="discord",
+        channel_id="room-1",
+        contained_grant=grant,
+        contained_id=contained.id,
+    )
+    token = await mint_agent_mcp_token(db_session, **arguments)
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    assert claims[CONTAINED_CLAIM] == contained.as_dict()
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+    assert row.contained == grant.to_record()
+    assert verified_grant(contained, row) is not None
+    assert row.expires_at is not None
+    credential = SessionCredential(
+        tenant_id,
+        account_id,
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=run.agent_id),
+        "origin",
+        None,
+        row.jti,
+        row.expires_at,
+        None,
+    )
+    assert live_session_token_row(row, authority=credential, jti=row.jti, expires_at=row.expires_at)
+    assert not live_session_token_row(
+        row.model_copy(update={"contained": None}),
+        authority=credential,
+        jti=row.jti,
+        expires_at=row.expires_at,
+    )
+    for changed in (
+        {"account_id": uuid.uuid4()},
+        {"platform": "slack"},
+        {"channel_id": "room-2"},
+        {"tenant_id": uuid.uuid4()},
+    ):
+        assert verified_grant(contained, row.model_copy(update=changed)) is None
+    assert (
+        verified_grant(ContainedClaim(contained.kind, contained.digest, uuid.uuid4()), row) is None
+    )
+    reminted = await mint_agent_mcp_token(db_session, **arguments)
+    reminted_claims = pyjwt.decode(reminted, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    assert reminted_claims["jti"] != claims["jti"]
+    assert reminted_claims[CONTAINED_CLAIM] == claims[CONTAINED_CLAIM]
+    reminted_row = await get_mcp_token(db_session, jti=uuid.UUID(reminted_claims["jti"]))
+    assert reminted_row is not None and reminted_row.contained == row.contained
+    from daimon.core.turn_hold import TurnHold
+
+    held = await mint_agent_mcp_token(
+        db_session,
+        **{**arguments, "platform": None, "channel_id": None},
+        hold=TurnHold("discord", "room-2", False),
+    )
+    held_claims = pyjwt.decode(held, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    held_row = await get_mcp_token(db_session, jti=uuid.UUID(held_claims["jti"]))
+    assert held_row is not None
+    assert held_row.channel_id == "room-2"
+    parsed_held = ContainedClaim(
+        contained.kind,
+        held_claims[CONTAINED_CLAIM]["digest"],
+        contained.id,
+    )
+    assert parsed_held.digest != contained.digest
+    assert verified_grant(parsed_held, held_row) is not None
+    assert registered_agent_claims_match(row, claims, now=now, chat_execution=True)
+    assert not registered_agent_claims_match(
+        row,
+        {**claims, CONTAINED_CLAIM: {**contained.as_dict(), "digest": "wrong"}},
+        now=now,
+        chat_execution=True,
+    )
+    assert not registered_agent_claims_match(
+        row, {**claims, HOST_BUILTINS_CLAIM: True}, now=now, chat_execution=True
+    )
+    # A person's press never rides on a contained credential.
+    assert not registered_agent_claims_match(
+        row,
+        {**claims, "chat_session_id": "origin", "confirmed_call": str(uuid.uuid4())},
+        now=now,
+        chat_execution=True,
+        allow_session_grant=True,
+    )
+    with pytest.raises(ValueError, match="without host built-ins"):
+        await mint_agent_mcp_token(db_session, **arguments, host_builtins=True)
+    with pytest.raises(ValueError, match="private routine fire"):
+        await mint_agent_mcp_token(
+            db_session,
+            **{**arguments, "contained_grant": replace(grant, kind="private_job")},
+        )
+    # Today's kinds are never a workflow's step, whatever else the credential carries.
+    step = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
+    for kind, fire in (
+        ("watch_report", None),
+        ("private_job", None),
+        ("private_job", (uuid.uuid4(), contained.id)),
+    ):
+        with pytest.raises(ValueError, match="carries no workflow step"):
+            await mint_agent_mcp_token(
+                db_session,
+                **{**arguments, "contained_grant": replace(grant, kind=kind)},
+                routine_fire=fire,
+                workflow_execution=step,
+            )
+    with pytest.raises(ValueError, match="provider turn"):
+        await mint_agent_mcp_token(db_session, **{**arguments, "chat_execution": False})
+    empty = ContainedGrant(
+        grant.kind, frozenset(), frozenset(), (), (), (), run.agent_id, grant.own_url
+    )
+    with pytest.raises(ValueError, match="empty contained grant"):
+        await mint_agent_mcp_token(db_session, **{**arguments, "contained_grant": empty})
+    oversized = ContainedGrant(
+        grant.kind, frozenset({"x" * 65536}), frozenset(), (), (), (), run.agent_id, grant.own_url
+    )
+    with pytest.raises(ValueError, match="size limit"):
+        await mint_agent_mcp_token(db_session, **{**arguments, "contained_grant": oversized})
 
 
 @pytest.mark.parametrize(

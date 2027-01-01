@@ -17,9 +17,17 @@ import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable
 from typing import Final, Literal
 
-from daimon.core.config import SignedIdentityServer, agent_entry_id
-from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES
-from daimon.core.stores.agent_avatars import normalize_agent_name
+import structlog
+from anthropic import AsyncAnthropic
+from daimon.core.agent_names import normalize_agent_name
+from daimon.core.config import Settings, SignedIdentityServer, agent_entry_id
+from daimon.core.defaults.builtin_agent import find_agent_or_builtin
+from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES, MA_METADATA_KEY_MANAGED
+from daimon.core.ma_identity import derive_agent_uuid
+from mux.contracts.resources import AgentSpec
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 ListRefusal = Literal["workspace_not_allowed", "agent_list_missing", "agent_not_allowed"]
 LIST_REFUSALS: Final[frozenset[str]] = frozenset(
@@ -64,6 +72,104 @@ async def list_refusal(
     ):
         return None
     return "agent_not_allowed"
+
+
+async def caller_refusal(
+    server: SignedIdentityServer,
+    *,
+    anthropic: AsyncAnthropic | None,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    workspace: str,
+    agent_name: str,
+    agent_id: uuid.UUID,
+    must_be_named: bool,
+) -> ListRefusal | None:
+    """`list_refusal` of a caller, by the one name its turn calls the agent: for each request, and
+    for what a contained run is given and shown before it makes one."""
+
+    async def is_seeded() -> bool:
+        """A list naming the seeded agent by its other built-in name still counts; a workspace's
+        own agent of either name never passes this way."""
+        try:
+            agent = await find_agent_or_builtin(
+                anthropic,
+                tenant_id=tenant_id,
+                name=agent_name,
+                records=sessions,
+                surface="identity_relay",
+            )
+        except Exception as exc:  # boundary: an unverified agent is refused
+            log.warning("mcp_identity.relay_builtin_lookup_failed", error_type=type(exc).__name__)
+            return False
+        return (
+            agent is not None
+            and agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true"
+            and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id) == agent_id
+        )
+
+    return await list_refusal(
+        server,
+        workspace=workspace,
+        agent_name=agent_name,
+        agent_id=agent_id,
+        is_seeded=is_seeded,
+        must_be_named=must_be_named,
+    )
+
+
+async def dialled_servers(
+    sessions: async_sessionmaker[AsyncSession],
+    anthropic: AsyncAnthropic | None,
+    settings: Settings,
+    spec: AgentSpec,
+    *,
+    tenant_id: uuid.UUID,
+    workspace: str,
+    agent_id: uuid.UUID,
+    agent_name: str,
+    thread_id: str,
+    public_url: str,
+) -> frozenset[str]:
+    """Those of its agent's own servers that a contained run in `thread_id` may use, in the
+    `workspace` (`platform:id`).
+
+    At an address where Daimon signs: only a server that this deployment serves to this agent,
+    by the name its turn calls it (`caller_refusal`, as the relay decides each request), and not
+    in a direct message, where no provider's turn is signed for a watch (`provider_caller`). Never
+    the App's GitHub router, which calls under a key of its own, whether the agent has its address
+    or GitHub's, which the relay then takes there.
+    """
+    from daimon.core.connector_relay import connectors_of
+    from daimon.core.mcp_identity import identity_relay_urls, relay_server_name
+    from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
+    from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
+
+    app = settings.github_app
+    routed = app.app_id is not None and app.private_key is not None
+    ordinary = {server.name: server for server in settings.mcp_identity.ordinary_servers}
+
+    async def dials(url: str) -> bool:
+        if not identity_relay_urls((url,), public_url=public_url):
+            return not same_mcp_url(url, github_router_url(public_url)) and not (
+                routed and same_mcp_url(url, GITHUB_COPILOT_MCP_URL)
+            )
+        server = ordinary.get(relay_server_name(url, public_url) or "")
+        if server is None or thread_id.startswith(DM_SCOPE_PREFIX):
+            return False
+        refused = await caller_refusal(
+            server,
+            anthropic=anthropic,
+            sessions=sessions,
+            tenant_id=tenant_id,
+            workspace=workspace,
+            agent_name=agent_name,
+            agent_id=agent_id,
+            must_be_named=True,
+        )
+        return refused is None
+
+    return frozenset([key for key, own in connectors_of(spec).items() if await dials(own.url)])
 
 
 def applying_lists(
@@ -122,6 +228,8 @@ __all__ = [
     "LIST_REFUSALS",
     "ListRefusal",
     "applying_lists",
+    "caller_refusal",
+    "dialled_servers",
     "list_refusal",
     "names_builtin",
     "rename_refusal",

@@ -14,7 +14,12 @@ from typing import Literal
 
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
-from daimon.core.stores.domain import TaskContinuationRow, WatchRow
+from daimon.core.stores.domain import (
+    TaskContinuationRow,
+    TurnOriginRow,
+    WatchFiringRow,
+    WatchRow,
+)
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.stores.watches import (
     get_firing,
@@ -122,6 +127,22 @@ async def require_watch_send(
         != (tenant_id, platform, admission.account_id, admission.agent.id)
     ):
         raise AdmissionDenied(reason="invoker_not_allowed")
+    if not watch_delivery_place(
+        row, watch, firing, origin, session_id=session_id, thread_id=thread_id
+    ):
+        raise AdmissionDenied(reason="invoker_not_allowed")
+
+
+def watch_delivery_place(
+    row: TaskContinuationRow,
+    watch: WatchRow,
+    firing: WatchFiringRow,
+    origin: TurnOriginRow,
+    *,
+    session_id: str,
+    thread_id: str,
+) -> bool:
+    """The live send and contained call agree on the report's delivery place."""
     if watch.delivery == "dm":
         # A private scope of the owner's, on the session this firing made and recorded.
         place_ok = (
@@ -141,8 +162,7 @@ async def require_watch_send(
             and row.thread_id == thread_id
             and (origin.parent_channel_id, origin.thread_id) == (row.parent_channel_id, thread_id)
         )
-    if not place_ok:
-        raise AdmissionDenied(reason="invoker_not_allowed")
+    return place_ok
 
 
 def validate_watch_snapshot(snapshot: BetaManagedAgentsSession) -> None:

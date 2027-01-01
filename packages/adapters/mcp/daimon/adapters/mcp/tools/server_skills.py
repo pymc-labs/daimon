@@ -10,6 +10,7 @@ from typing import Annotated
 
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.contained_access import decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -32,6 +33,7 @@ from daimon.core.node_exchange import (
     visible_to,
     workspace_of,
 )
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.server_skills.follows import apply_held_update, set_agent_follow
 from daimon.core.server_skills.mirror import add_server_skill
 from daimon.core.server_skills.node import (
@@ -144,6 +146,11 @@ def _sync_deps(runtime: McpRuntime, node: SkillsNode) -> SyncDeps:
     )
 
 
+async def _refuse_contained(runtime: McpRuntime, auth: AuthIdentity) -> None:
+    if await decide_contained(runtime, auth) is not None:
+        raise ToolError(RUN_UNAVAILABLE)
+
+
 async def _require_editor(runtime: McpRuntime, auth: AuthIdentity) -> None:
     """The web app's agent editors: anyone here but a visitor or a suspended person."""
     async with runtime.session_factory() as db:
@@ -215,6 +222,7 @@ async def _add_impl(
     serves: ServesCache,
     origin_context_id: str | None = None,
 ) -> ServerSkills:
+    await _refuse_contained(runtime, auth)
     # First, so a workspace the server doesn't serve is never asked to confirm anything.
     node = _node(runtime, auth)
     await _require_editor(runtime, auth)
@@ -272,6 +280,7 @@ async def _add_impl(
 
 
 async def _check_impl(runtime: McpRuntime, auth: AuthIdentity, skill_id: str) -> ServerSkillCheck:
+    await _refuse_contained(runtime, auth)
     node = _node(runtime, auth)
     await _require_editor(runtime, auth)
     _require_library_admin(auth)
@@ -284,6 +293,7 @@ async def _check_impl(runtime: McpRuntime, auth: AuthIdentity, skill_id: str) ->
 async def _approve_impl(
     runtime: McpRuntime, auth: AuthIdentity, skill_id: str, digest: str, origin_context_id: str
 ) -> ServerSkillCheck:
+    await _refuse_contained(runtime, auth)
     node = _node(runtime, auth)
     await _require_editor(runtime, auth)
     _require_library_admin(auth)
@@ -319,6 +329,7 @@ async def _checked(
 async def _fork_impl(
     runtime: McpRuntime, auth: AuthIdentity, skill_id: str, name: str
 ) -> LibrarySkill:
+    await _refuse_contained(runtime, auth)
     await _require_editor(runtime, auth)
     try:
         ref = await fork_library_skill(
@@ -336,6 +347,7 @@ async def _fork_impl(
 async def _follow_impl(
     runtime: McpRuntime, auth: AuthIdentity, agent_id: str, skill_id: str, follow: bool
 ) -> str:
+    await _refuse_contained(runtime, auth)
     await _require_editor(runtime, auth)
     actor = _edit_actor(auth)
     try:
@@ -363,6 +375,7 @@ async def _follow_impl(
 
 
 async def _apply_impl(runtime: McpRuntime, auth: AuthIdentity, agent_id: str, skill_id: str) -> str:
+    await _refuse_contained(runtime, auth)
     await _require_editor(runtime, auth)
     try:
         await apply_held_update(

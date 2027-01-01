@@ -71,7 +71,11 @@ async def test_a_listed_step_is_shown_and_runs_only_its_tools(db_session: AsyncS
     shown = await scene.call("what_can_i_use", identity=step)
     found = await scene.call("find_tools", {"query": "search post"}, identity=step)
 
-    assert "Tools: search (reads)" in shown and "post" not in shown, shown
+    assert shown == (
+        "- Docs (docs)\n  Tools: search (reads)\n\n"
+        "Run a tool with use_tool, and one that says ask first with make_change. "
+        "find_tools searches them by what they do."
+    )
     assert "search on Docs" in found and "post on" not in found, found
     for name, sent in {
         "make_change": SEARCH | {"tool": "post"},

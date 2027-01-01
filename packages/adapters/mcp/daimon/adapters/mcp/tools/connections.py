@@ -15,6 +15,7 @@ from typing import Annotated
 import httpx
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.contained_access import decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
@@ -76,6 +77,7 @@ from daimon.core.connections.people import (
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_words import space_for
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
@@ -215,6 +217,8 @@ async def _asker(
     An agent asks only for the person who asks it now: never in a routine, a watch or a helper's
     turn, nor in another person's. `private` is for what no room may hear, and `card` names a
     tool that runs only on that person's press."""
+    if await decide_contained(runtime, auth) is not None:
+        raise ToolError(RUN_UNAVAILABLE)
     deps = runtime.connections
     if deps is None:
         raise ToolError(NOT_SET_UP)
