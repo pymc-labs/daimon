@@ -137,7 +137,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from .test_fan_out import spend_caller, spent_caller
+from .test_fan_out import each_of_state, retry, set_state, spend_caller, spent_caller
 
 Agent = Callable[["Lane", StepWork, str], Awaitable[Failed | None]]
 _ROOT = Path(__file__).resolve().parents[4]
@@ -516,6 +516,46 @@ async def test_redriving_an_archived_lane_opens_a_fresh_agent_session(
     assert lane.sessions == [None, None], "the retried step receives no old session"
     done = await world.get(run.id)
     assert done.status == "succeeded", done
+
+
+@pytest.mark.parametrize("session", ["main", "fresh"])
+async def test_a_retried_item_continues_its_own_conversation_when_the_list_changed(
+    db_session: AsyncSession, session: str
+) -> None:
+    nodes = each_of_state()
+    nodes["each"]["do"]["session"] = session
+    world = await make_world(db_session, nodes, "each")
+    await set_state(world, names=["Acme", "Globex"])
+    run = await world.run()
+
+    async def fails(lane: Lane, work: StepWork, message: str) -> Failed:
+        return Failed("fatal", "Stopped before the end.")
+
+    lane = Lane(world, [fails, completes({}), completes({})])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+
+    async def work_item(key: str) -> None:
+        claimed = await world.claim(run.id, key)
+        await runs.execute(
+            world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+        )
+
+    await work_item("each[0]")
+    await set_state(world, names=["Umbrella", "Initech"])
+    await retry(world, run.id)
+    await work_item("each[0]")
+    await work_item("each[1]")
+    items = await world.items(run.id)
+    assert [items[f"each[{i}]"].inputs for i in (0, 1)] == [
+        {"item": "Acme", "index": 0},
+        {"item": "Globex", "index": 1},
+    ]
+    assert lane.sessions == [None, "ses_1", None], "the retry goes on in its own conversation"
+    named = [
+        [n for n in ("Acme", "Globex", "Umbrella", "Initech") if n in m] for m in lane.messages
+    ]
+    assert named == [["Acme"], ["Acme"], ["Globex"]], "each brief is about its row's item"
+    assert (await world.get(run.id)).status == "succeeded"
 
 
 async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_steps_hold(
