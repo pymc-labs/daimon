@@ -2,7 +2,7 @@
 # Build from the repository root (the context supplies uv.lock):
 #   docker build -f apps/compute-session/Dockerfile -t compute-session .
 # Nothing here is a credential. The session token arrives at run time in MCP_AUTH_TOKEN.
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS builder
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy
 WORKDIR /workspace
@@ -16,7 +16,7 @@ RUN --mount=type=bind,source=apps/compute-session,target=/src,readonly \
     uv build --wheel /src --out-dir /tmp/wheels && \
     uv pip install --python /opt/compute-session/bin/python --no-deps /tmp/wheels/*.whl
 
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /uvx /usr/local/bin/
 # bash, coreutils (timeout, base64, tail, nohup) and util-linux (setsid) run
 # background commands. gcc, g++ and make compile PyMC models. tini reaps the
