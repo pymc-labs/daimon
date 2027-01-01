@@ -88,6 +88,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     list_response,
     make_fake_memory_store_handler,
+    patch_agent_metadata,
     send_events_response,
     sse_response,
 )
@@ -400,6 +401,10 @@ def _provider(source_tenant: uuid.UUID, created: list[dict[str, Any]]) -> MARout
         body = json.loads(request.content)
         if rest:
             created.append({"kind": "update", "id": rest.strip("/"), **body})
+            if kind == "agents" and "metadata" in body:
+                body["metadata"] = patch_agent_metadata(
+                    pool[rest.strip("/")]["metadata"], body["metadata"]
+                )
             pool[rest.strip("/")] |= body
             return httpx.Response(200, json=pool[rest.strip("/")])
         created.append({"kind": kind, **body})

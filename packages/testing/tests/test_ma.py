@@ -175,6 +175,31 @@ async def test_make_fake_ma_handler_creates_agent() -> None:
     assert agent.name == "test-agent", "created agent should have the requested name"
 
 
+async def test_make_fake_ma_handler_patches_an_agents_metadata() -> None:
+    """Observed live 2026-12-31 UTC: a key an update leaves out is kept, only null deletes it."""
+    agents = build_fake_anthropic(make_fake_ma_handler()).beta.agents
+    made = await agents.create(
+        name="probe", model="claude-sonnet-4-6", metadata={"probe_a": "1", "probe_b": "2"}
+    )
+
+    one = await agents.update(made.id, version=1, metadata={"probe_a": "3"})
+    assert one.metadata == {"probe_a": "3", "probe_b": "2"}
+    two = await agents.update(made.id, version=2, metadata={"probe_b": None})
+    assert two.metadata == {"probe_a": "3"}
+    three = await agents.update(made.id, version=3, description="probe")
+    assert three.metadata == {"probe_a": "3"}
+
+    read_back = [
+        (await agents.retrieve(made.id, version=version)).metadata for version in (1, 2, 3, 4)
+    ]
+    assert read_back == [
+        {"probe_a": "1", "probe_b": "2"},
+        {"probe_a": "3", "probe_b": "2"},
+        {"probe_a": "3"},
+        {"probe_a": "3"},
+    ]
+
+
 def test_environment_response_builder_returns_valid_sdk_type() -> None:
     """_environment_response builds a real BetaEnvironment serializable via model_dump."""
     result = _environment_response(environment_id="env_test123", name="my-env")

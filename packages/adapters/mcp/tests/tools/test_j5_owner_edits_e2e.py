@@ -28,7 +28,7 @@ from daimon.adapters.mcp.tools.agents import (
 )
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.specs import AgentSpec
-from mux.testing.drivers.anthropic.ma import list_response
+from mux.testing.drivers.anthropic.ma import list_response, patch_agent_metadata
 
 from .test_j2_gemini_root_e2e import fresh_chat as fresh_chat
 
@@ -52,6 +52,8 @@ async def owner(fresh_chat):
         # Managed Agents reads an attached skill back pinned to its current version.
         for skill in payload.get("skills") or ():
             skill.setdefault("version", "1")
+        if "metadata" in payload:
+            payload["metadata"] = patch_agent_metadata(stored["metadata"], payload["metadata"])
         stored.update(payload)
         stored["version"] = int(stored.get("version") or 1) + 1
         return httpx.Response(200, json=stored)

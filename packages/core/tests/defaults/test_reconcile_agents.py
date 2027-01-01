@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -16,6 +16,7 @@ from daimon.core.agent_guidance import (
     CREDENTIAL_GUIDANCE_BLOCK,
     apply_credential_guidance,
 )
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_MANAGED,
@@ -32,7 +33,7 @@ from daimon.core.defaults.report import (
     ResourceOutcome,
     classify_verification,
 )
-from daimon.core.errors import DefaultsError
+from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.specs import AgentSpec, SkillRef, SpecError
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_tenant
@@ -991,6 +992,70 @@ async def test_reconcile_agent_keeps_a_duplicate_a_space_may_reach(
     assert sent == ([] if dry_run else archived)
 
 
+async def test_reconcile_agent_archives_a_duplicate_once_the_kept_agent_answers_its_space(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The first apply marks the newest `daimon` as Daimon's own, so from then on that one
+    answers the Space's `default`, and the next dry run and apply let the older one go."""
+    tenant = await make_tenant(db_session)
+    await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "default"})
+    await db_session.commit()
+    state, sent = FakeMAState(), list[str]()
+    for id_, year, metadata in (
+        ("ag_newest", 2026, {}),
+        ("ag_oldest", 2024, {MA_METADATA_KEY_MANAGED: "true"}),
+    ):
+        state.agents[id_] = ma_agent(
+            id=id_,
+            name="daimon",
+            tenant_id=tenant.id,
+            metadata=metadata,
+            created_at=datetime(year, 1, 1, tzinfo=UTC),
+        ).model_dump(mode="json")
+    crud = make_fake_ma_handler(state)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/archive"):
+            sent.append(request.url.path)
+            return make_archive_agent_handler()(request)
+        return crud(request)
+
+    client = build_fake_anthropic_http(respond)
+
+    async def run(*, dry_run: bool) -> list[ResourceOutcome]:
+        rows: list[ResourceOutcome] = []
+        kept = await reconcile_agent(
+            client,
+            AgentSpec(name="daimon", model="claude-sonnet-4-6"),
+            tenant_id=tenant.id,
+            dry_run=dry_run,
+            on_duplicate_archived=rows.append,
+            sessions=db_session_factory,
+            settings=None,
+        )
+        return [*rows, kept]
+
+    def row(action: Action, id_: str, error: str | None = None) -> ResourceOutcome:
+        return ResourceOutcome(
+            kind="agent", name="daimon", action=action, anthropic_id=id_, error=error
+        )
+
+    assert await run(dry_run=False) == [
+        row(
+            Action.UPDATED,
+            "ag_newest",
+            "Kept a second agent named daimon: the Space 'Acme' uses it. Change the Space's "
+            "agent, then restart Daimon.",
+        )
+    ]
+    assert sent == []
+    gone = [row(Action.ARCHIVED, "ag_oldest"), row(Action.SKIPPED, "ag_newest")]
+    assert await run(dry_run=True) == gone
+    assert sent == []
+    assert await run(dry_run=False) == gone
+    assert sent == ["/v1/agents/ag_oldest/archive"]
+
+
 async def test_verification_reports_the_duplicate_an_apply_would_archive(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
@@ -1082,10 +1147,14 @@ async def test_reconcile_agent_asks_about_each_duplicate_right_before_its_archiv
             settings=None,
         )
 
-    asked = ["policy read", "record read", "list"]
-    assert steps[:8] == ["list", *asked, "archive ag_older", *asked]
-    assert steps.count("list") == 3
-    assert not [step for step in steps[8:] if step.startswith("archive")]
+    assert steps == [
+        "list",
+        *["policy read", "record read", "list"],  # before the update: `ag_older`
+        *["policy read", "record read", "list"],  # and `ag_oldest`
+        "tenant row lock",  # the kept agent's features
+        *["policy read", "record read", "list", "archive ag_older"],
+        *["policy read", "record read", "list"],  # `ag_oldest` stays
+    ]
     assert outcome.error == (
         "Kept a second agent named helper: the Space 'Acme' uses it. Change the Space's agent, "
         "then restart Daimon."
@@ -1355,6 +1424,7 @@ async def test_reconcile_agent_retries_once_on_version_conflict(
         if reserved_pair_disappears
         else [{"name": "concurrent-mcp", "type": "url", "url": "https://concurrent.example/mcp"}],
     }
+    second_agent["metadata"]["daimon_isolated"] = "true"  # also the concurrent writer's
 
     retrieve_count = 0
     update_count = 0
@@ -1426,6 +1496,9 @@ async def test_reconcile_agent_retries_once_on_version_conflict(
         "retried merge must be recomputed against the SECOND retrieve — a concurrent writer's "
         f"MCP server must not be dropped; got mcp_servers={sent_mcp!r}"
     )
+    assert updated_payload["metadata"]["daimon_isolated"] is None, (
+        "only the second retrieve holds the mark, so the patch is built from that one"
+    )
 
 
 async def test_reconcile_agent_isolated_spec_gets_no_mcp_wiring_or_guidance() -> None:
@@ -1493,6 +1566,171 @@ async def test_reconcile_agent_isolated_spec_stamps_daimon_isolated_metadata() -
     assert created_payload["metadata"]["daimon_isolated"] == "true", (
         "reconcile must pass spec.isolated through to build_metadata"
     )
+
+
+@pytest.mark.parametrize("already_written", [False, True], ids=["changed file", "left behind"])
+async def test_reconcile_agent_removes_the_isolated_mark_with_the_setting(
+    already_written: bool,
+) -> None:
+    """An update keeps a metadata key it leaves out, so the mark must be deleted by name. One
+    that an earlier update left behind goes too, though the file has not changed since."""
+    state = FakeMAState()
+    client = build_fake_anthropic_http(make_fake_ma_handler(state))
+    boxed = AgentSpec(name="reader", model="claude-sonnet-4-6", system="Read.", isolated=True)
+    open_ = boxed.model_copy(update={"isolated": False})
+    apply = partial(_reconcile_agent, client, public_url=_DEFAULT_MCP_URL)
+    await apply(open_ if already_written else boxed)
+    ((agent_id, agent),) = state.agents.items()
+    held = cast(dict[str, str], agent["metadata"])
+    if already_written:
+        held["daimon_isolated"] = "true"
+    else:
+        assert held["daimon_isolated"] == "true"
+    held["source_release"] = "v7"
+    hash_before = held["daimon_spec_hash"]
+
+    changed = await apply(open_)
+
+    metadata = dict(cast(dict[str, str], state.agents[agent_id]["metadata"]))
+    hash_after = metadata.pop("daimon_spec_hash")
+    assert changed.action is Action.UPDATED
+    assert metadata == {
+        "daimon_tenant": "00000000-0000-0000-0000-000000000001",
+        "daimon_name": "reader",
+        "daimon_managed": "true",
+        "source_release": "v7",
+    }
+    assert (hash_after == hash_before) is already_written, "only a changed file moves the hash"
+    assert (await apply(open_)).action is Action.SKIPPED, "nothing is left to write"
+
+
+async def test_reconcile_agent_follows_isolation_both_ways_under_one_hash() -> None:
+    """With no connection of Daimon's own and the guidance off, an agent reads the same
+    isolated or not, so its hash stays. The mark alone says that the file changed."""
+    state = FakeMAState()
+    client = build_fake_anthropic_http(make_fake_ma_handler(state))
+    boxed = AgentSpec(
+        name="analyst",
+        model="claude-sonnet-4-6",
+        system="Read.",
+        isolated=True,
+        features={"guidance": "off"},
+    )
+    open_ = boxed.model_copy(update={"isolated": False})
+    open_metadata = {
+        "daimon_tenant": "00000000-0000-0000-0000-000000000001",
+        "daimon_name": "analyst",
+        "daimon_managed": "true",
+    }
+    isolated_metadata = {**open_metadata, "daimon_isolated": "true"}
+
+    def held() -> tuple[dict[str, str], str]:
+        (agent,) = state.agents.values()
+        metadata = dict(cast(dict[str, str], agent["metadata"]))
+        return metadata, metadata.pop("daimon_spec_hash")
+
+    await _reconcile_agent(client, boxed)
+    created, created_hash = held()
+    lifted = await _reconcile_agent(client, open_)
+    opened, opened_hash = held()
+    assert (await _reconcile_agent(client, open_)).action is Action.SKIPPED
+    isolated_again = await _reconcile_agent(client, boxed)
+    boxed_again, boxed_again_hash = held()
+    assert (await _reconcile_agent(client, boxed)).action is Action.SKIPPED
+
+    assert created == isolated_metadata
+    assert lifted.action is Action.UPDATED
+    assert opened == open_metadata
+    assert isolated_again.action is Action.UPDATED
+    assert boxed_again == isolated_metadata
+    assert created_hash == opened_hash
+    assert opened_hash == boxed_again_hash
+
+
+@pytest.mark.parametrize(
+    ("stamped_reads", "dry_run", "sent"),
+    [
+        pytest.param("all", False, [], id="selected"),
+        pytest.param("all", True, [], id="selected, dry run"),
+        pytest.param("fresh", False, [], id="only the fresh read has the stamp"),
+        pytest.param("retry", False, ["/v1/agents/ag_reader"], id="stamped before the retry"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("managed", "message"),
+    [
+        pytest.param(
+            False,
+            "alpha-reader is a report reader that Daimon keeps itself. "
+            "It can't be updated from a file.",
+            id="agents update",
+        ),
+        pytest.param(
+            True,
+            "Kept alpha-reader: it is a report reader that Daimon keeps itself.",
+            id="defaults apply",
+        ),
+    ],
+)
+async def test_a_file_never_updates_a_report_reader(
+    managed: bool,
+    message: str,
+    stamped_reads: str,
+    dry_run: bool,
+    sent: list[str],
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The reader keeps its prompt and the older duplicate stays, also when the stamp appears
+    after the listing or only once a first update met a version conflict."""
+    unstamped = _tagged_agent(id_="ag_reader", name="alpha-reader", tenant_id=TENANT_ID)
+    stamp = {"daimon_reader_of": "src-hash-1", "daimon_isolated": "true"}
+    reader = {**unstamped, "metadata": {**unstamped["metadata"], **stamp}}
+    older = {**unstamped, "id": "ag_older", "created_at": "2026-04-20T00:00:00Z"}
+    listed = [reader if stamped_reads == "all" else unstamped, older]
+    fresh = [unstamped, reader] if stamped_reads == "retry" else [reader]
+    writes: list[str] = []
+
+    def on_write(req: httpx.Request, _m: object) -> httpx.Response:
+        writes.append(req.url.path)
+        error = {"type": "invalid_request_error", "message": "Concurrent modification detected."}
+        return httpx.Response(409, json={"type": "error", "error": error})
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response(listed))
+    router.add(
+        "GET", r"/v1/agents/ag_reader", lambda _r, _m: httpx.Response(200, json=fresh.pop(0))
+    )
+    router.add("POST", r"/v1/agents.*", on_write)
+    client = build_fake_anthropic_http(router.dispatch).with_options(max_retries=0)
+    spec = AgentSpec(name="alpha-reader", model="claude-sonnet-4-6", system="Mine.")
+
+    with pytest.raises(DaimonError) as refused:
+        await _reconcile_agent(
+            client, spec, managed=managed, dry_run=dry_run, held_reads=db_session_factory
+        )
+
+    assert str(refused.value) == message
+    assert writes == sent
+
+
+async def test_an_operators_update_leaves_a_seeded_agent_marked_as_daimons_own() -> None:
+    """`daimon agents update` leaves the mark out, and an update keeps a key it leaves out.
+    So `daimon`, which only a marked `default` answers, still reaches the agent."""
+    state = FakeMAState()
+    state.agents["ag_seeded"] = _tagged_agent(
+        id_="ag_seeded", name="default", tenant_id=TENANT_ID, managed=True
+    )
+    client = build_fake_anthropic_http(make_fake_ma_handler(state))
+    spec = AgentSpec(name="default", model="claude-sonnet-4-6", system="Mine.")
+
+    await _reconcile_agent(client, spec, managed=False)
+
+    updated = state.agents["ag_seeded"]
+    metadata = cast(dict[str, str], updated["metadata"])
+    assert "Mine." in cast(str, updated["system"]), "the operator's file was written"
+    assert metadata["daimon_managed"] == "true"
+    found = await find_agent_by_daimon_tag(client, tenant_id=TENANT_ID, name="daimon")
+    assert found is not None and found.id == "ag_seeded"
 
 
 async def test_reconcile_agent_non_isolated_spec_still_gets_full_mcp_wiring() -> None:

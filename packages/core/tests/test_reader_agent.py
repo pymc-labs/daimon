@@ -52,6 +52,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     json_body,
     list_response,
+    patch_agent_metadata,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -361,7 +362,10 @@ async def test_ensure_reader_variant_updates_when_source_spec_hash_changes(
         return httpx.Response(
             200,
             json=_reader_agent_dict_with(
-                metadata_extra=updated["metadata"], version=first.version + 1
+                metadata_extra=patch_agent_metadata(
+                    reader_variant["metadata"], updated.get("metadata", {})
+                ),
+                version=first.version + 1,
             ),
         )
 
@@ -402,7 +406,10 @@ async def test_ensure_reader_variant_reader_of_fallback_changes_with_source_vers
         return httpx.Response(
             200,
             json=_reader_agent_dict_with(
-                metadata_extra=updated["metadata"], version=first.version + 1
+                metadata_extra=patch_agent_metadata(
+                    reader_variant["metadata"], updated.get("metadata", {})
+                ),
+                version=first.version + 1,
             ),
         )
 
@@ -564,7 +571,8 @@ async def test_publishing_again_stamps_a_reader_made_before_the_source_stamp(
 
     def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         updated.update(json_body(req))
-        return httpx.Response(200, json=_reader_agent_dict_with(metadata_extra=updated["metadata"]))
+        metadata = patch_agent_metadata(old["metadata"], updated.get("metadata", {}))
+        return httpx.Response(200, json=_reader_agent_dict_with(metadata_extra=metadata))
 
     router.add("POST", r"/v1/agents/ag_reader", on_update)
 

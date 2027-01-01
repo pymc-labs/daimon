@@ -35,6 +35,7 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
     make_fake_memory_store_handler,
     not_found_response,
+    patch_agent_metadata,
     skill_response,
 )
 
@@ -72,8 +73,7 @@ class FakeAgentsWorkspace:
         body = json.loads(request.content)
         assert body.pop("version") == agent["version"], "updates carry the current version"
         before = json.dumps(agent, sort_keys=True)
-        metadata = {**agent["metadata"], **body.pop("metadata", {})}
-        agent["metadata"] = {key: value for key, value in metadata.items() if value is not None}
+        agent["metadata"] = patch_agent_metadata(agent["metadata"], body.pop("metadata", {}))
         agent.update(body)
         if json.dumps(agent, sort_keys=True) != before:
             agent["version"] += 1

@@ -175,9 +175,9 @@ async def test_tenant_reconcile_scopes_create_update_retry_and_duplicate_archive
     expected = [("GET", "/v1/agents")]
     if existing:
         expected += [
-            ("POST", "/v1/agents/duplicate/archive"),
             ("GET", "/v1/agents/canonical"),
             ("POST", "/v1/agents/canonical"),
+            ("POST", "/v1/agents/duplicate/archive"),
         ]
     else:
         expected += [("POST", "/v1/agents")]
