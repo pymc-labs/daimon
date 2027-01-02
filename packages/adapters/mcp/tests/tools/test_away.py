@@ -257,7 +257,8 @@ async def test_only_a_running_action_step_or_an_operator_token_reaches_the_tool(
                 agent_id=uuid.uuid4(),
                 label="k",
                 secret=SECRET.encode(),
-                now=NOW,
+                # Not NOW: the token lasts 15 minutes, and a long run loaded this file earlier.
+                now=dt.datetime.now(dt.UTC),
                 ttl_days=900 / 86400,  # pyright: ignore[reportArgumentType]
                 chat_execution=step,
                 surface="provider_turn" if step else None,

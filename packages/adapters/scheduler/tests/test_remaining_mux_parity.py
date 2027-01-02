@@ -110,7 +110,9 @@ def mcp(*, erased: bool = False) -> tokens.LiveMcpAppSession:
         repo_resource_ids={},
         expires_at=NOW,
         permissions_by_repo={},
-        last_started_at=NOW,
+        # Not NOW: 46 minutes after its start an idle session is skipped, and a long run
+        # loaded this file earlier.
+        last_started_at=datetime.now(UTC),
     )
 
 
