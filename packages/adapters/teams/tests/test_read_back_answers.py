@@ -12,23 +12,17 @@ from typing import Any, cast
 
 import pytest
 from daimon.adapters.teams.identity import Refusal, TeamsInbound
-from daimon.core._models import (
-    TeamsChannelSubscription,
-    TeamsMessageAdmission,
-    WorkflowRun,
-    WorkflowWait,
-)
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_waits import record_post
 from daimon.core.teams_graph import GraphMessage
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.waits import Answer, decide_wait
+from daimon.testing import workflow_replay
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.teams_claims import end_process
 from daimon.testing.workflows import make_settings, make_world
-from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from . import test_channel_subscriptions as subscribed
@@ -100,9 +94,7 @@ class Thread:
         wait_id = self._wait_id = await self._world.park(self._run, key, datetime.now(UTC))
         asked = datetime.now(UTC) - timedelta(minutes=minutes_ago)
         async with self._sessions.begin() as session:
-            await session.execute(
-                update(WorkflowWait).where(WorkflowWait.id == wait_id).values(opened_at=asked)
-            )
+            await workflow_replay.backdate_question(session, wait_id, opened_at=asked)
             await record_post(
                 session,
                 tenant_id=TENANT,
@@ -118,9 +110,7 @@ class Thread:
         """The last question was over by then, and not only now."""
         at = datetime.now(UTC) - timedelta(minutes=minutes_ago)
         async with self._sessions.begin() as session:
-            await session.execute(
-                update(WorkflowWait).where(WorkflowWait.id == self._wait_id).values(closed_at=at)
-            )
+            await workflow_replay.backdate_answer(session, self._wait_id, closed_at=at)
 
     async def someone_else_answers(self) -> None:
         await decide_wait(
@@ -135,9 +125,8 @@ class Thread:
 
     async def lose_receipts(self) -> None:
         """The process ended after an answer and before it recorded the message."""
-        mine = TeamsMessageAdmission.message_id.in_([ANSWER, LATER])
         async with self._sessions.begin() as session:
-            await session.execute(delete(TeamsMessageAdmission).where(mine))
+            await workflow_replay.lose_teams_receipts(session, ANSWER, LATER)
 
     def sent(self, message_id: str, *, minutes_ago: float) -> None:
         """Someone sent "@Daimon approve": Graph lists it."""
@@ -213,24 +202,17 @@ class Thread:
     async def _watermark(self) -> None:
         at = datetime.now(UTC) - timedelta(minutes=30)
         async with self._sessions.begin() as session:
-            await session.execute(
-                update(TeamsChannelSubscription).values(last_message_id="1", last_message_at=at)
-            )
+            await workflow_replay.rewind_teams_channel(session, self._channel, at=at)
 
     async def started(self) -> int:
-        """How many runs a mention started."""
-        runs = select(func.count()).where(WorkflowRun.trigger_kind == "mention")
         async with self._sessions() as session:
-            return (await session.execute(runs)).scalar_one()
+            return await workflow_replay.mention_runs(session)
 
     async def decided(self) -> list[str | None]:
         """Each question's decision, in order; None while it is open."""
-        asked = select(WorkflowWait.status, WorkflowWait.decision).order_by(WorkflowWait.opened_at)
         async with self._sessions() as session:
-            return [
-                None if status == "waiting" else decision
-                for status, decision in await session.execute(asked)
-            ]
+            waits = await workflow_replay.questions(session)
+            return [None if status == "waiting" else decision for status, decision in waits]
 
 
 @pytest.fixture(params=["standard", "private", "standard, recovery on", "private, recovery on"])

@@ -13,13 +13,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from daimon.core._models import WorkflowRun, WorkflowWait
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.discord_message_admissions import claim_message
+from daimon.testing import workflow_replay
 from daimon.testing.builders import provision_workspace
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import World, make_settings, make_world
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -121,9 +120,9 @@ async def _restart(sessions: Sessions, message: Any) -> Any:
 async def _outcome(sessions: Sessions) -> tuple[int, list[str]]:
     """How many runs a mention started, and each question's state in order."""
     async with sessions() as session:
-        started = select(func.count()).where(WorkflowRun.trigger_kind == "mention")
-        waits = select(WorkflowWait.status).order_by(WorkflowWait.opened_at)
-        return (await session.execute(started)).scalar_one(), list(await session.scalars(waits))
+        started = await workflow_replay.mention_runs(session)
+        waits = await workflow_replay.questions(session)
+        return started, [status for status, _ in waits]
 
 
 async def _recently_used(sessions: Sessions, world: World, message: Any) -> None:
