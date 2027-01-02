@@ -112,6 +112,16 @@ class Reply:
     reply_to: str | None = None
     #: Its attachments as Files API refs, fetched only once it answers; None: it has none.
     files: Ingest | None = None
+    #: When it was sent, for one read back later: an earlier ask may have refused it, and it
+    #: must not decide one that was opened after it. None: it is new.
+    sent_at: datetime | None = None
+    #: Its words were changed since: what it answered before says nothing about them.
+    edited: bool = False
+
+    @property
+    def key(self) -> str:
+        """What its answer is recorded under, once."""
+        return f"{self.platform}:{self.message_id}"
 
 
 @dataclass(frozen=True)
@@ -179,7 +189,8 @@ class Claimed:
     `update` is the question's own final words when it is over: the edit queued for the
     message pressed or replied to, which the surface may show at once."""
 
-    status: Literal["answered", "refused", "hint"]
+    #: `repeat`: it answered an ask before, and nothing is left to say or do.
+    status: Literal["answered", "refused", "hint", "repeat"]
     text: str | None = None
     update: DeliveryRow | None = None
 
@@ -413,21 +424,47 @@ def _in_thread(post: WaitPost) -> bool:
 
 
 async def awaits_reply(sm: Sessions, reply: Reply) -> bool:
-    """Whether an open ask waits where `reply` was written. Decides nothing."""
+    """Whether `claim_reply` would take it: an open ask waits where it was written, or it
+    answered one before. Decides nothing."""
     if not reply.tenant_ids or (reply.thread_id is None and reply.reply_to is None):
         return False
     async with sm() as session:
-        return bool(await _open_posts(session, reply))
+        return bool(await _open_posts(session, reply)) or await _answered_before(session, reply)
 
 
-async def _open_posts(session: AsyncSession, reply: Reply) -> list[tuple[WaitPost, Wait]]:
-    return await workflow_waits.list_open_posts_for(
+async def answered_before(sm: Sessions, reply: Reply) -> bool:
+    """Whether it answered an ask already. Offers it to none."""
+    if not reply.tenant_ids or (reply.thread_id is None and reply.reply_to is None):
+        return False
+    async with sm() as session:
+        return await _answered_before(session, reply)
+
+
+async def _answered_before(session: AsyncSession, reply: Reply) -> bool:
+    """The platform delivered it again, or it was read back: it was an ask's, whatever is open
+    now. Asked after `_open_posts`: an answer saved between the two is seen here, where the
+    other way round both would miss it."""
+    return not reply.edited and await workflow_waits.message_answered(
         session,
         tenant_ids=reply.tenant_ids,
         platform=reply.platform,
         thread_id=reply.thread_id,
         reply_to=reply.reply_to,
+        idempotency_key=reply.key,
     )
+
+
+async def _open_posts(session: AsyncSession, reply: Reply) -> list[tuple[WaitPost, Wait]]:
+    """What the reply may be for: none once all that were open when it was sent are over."""
+    found = await workflow_waits.list_open_posts_for(
+        session,
+        tenant_ids=reply.tenant_ids,
+        platform=reply.platform,
+        thread_id=reply.thread_id,
+        reply_to=reply.reply_to,
+        sent_at=reply.sent_at,
+    )
+    return found if any(wait.status == "waiting" for _, wait in found) else []
 
 
 async def claim_reply(
@@ -438,6 +475,8 @@ async def claim_reply(
         return None
     async with sm() as session:
         found = await _open_posts(session, reply)
+        if await _answered_before(session, reply):
+            return Claimed("repeat")
         if not found:
             return None
         if len(found) > 1:
@@ -463,7 +502,7 @@ async def claim_reply(
         platform=reply.platform,
         author=reply.author,
         answer=answer,
-        key=f"{reply.platform}:{reply.message_id}",
+        key=reply.key,
         now=now or datetime.now(UTC),
         files=reply.files,
     )

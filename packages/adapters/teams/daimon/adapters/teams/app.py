@@ -47,6 +47,7 @@ from daimon.adapters.teams.admissions import (
     RECLAIM_INTERVAL_S,
     TeamsAdmissions,
     body,
+    sent_by,
     too_old_to_replay,
 )
 from daimon.adapters.teams.attachments import (
@@ -2308,7 +2309,7 @@ class TeamsApp:
             if not isinstance(parsed, Refusal):
                 await self._hold_inbound(parsed)
         elif not isinstance(parsed, Refusal):
-            self._dispatch_inbound(parsed)
+            self._dispatch_inbound(parsed, read_back=mentions)
         else:
             await self._refuse_graph(parsed, message, source)
 
@@ -2342,7 +2343,12 @@ class TeamsApp:
                     if row and await self._has_row(parsed):
                         continue
                     if await workflow_asks.claim_inbound(
-                        self.runtime, parsed, self._tenant_id, self._sender, self._reader
+                        self.runtime,
+                        parsed,
+                        self._tenant_id,
+                        self._sender,
+                        self._reader,
+                        sent_at=sent_by(parsed),
                     ):
                         await self._handled(parsed)
                         continue  # a workflow ask's answer, not a turn
@@ -2439,16 +2445,23 @@ class TeamsApp:
                     reason=type(exc).__name__,
                 )
 
-    def _dispatch_inbound(self, parsed: TeamsInbound) -> None:
+    def _dispatch_inbound(self, parsed: TeamsInbound, *, read_back: bool = False) -> None:
         """Answer a workflow ask with a verified message, or admit it for the mention,
         typed-name or participation path."""
-        self.spawn(self._answer_or_admit(parsed), name="teams.turn")
+        self.spawn(self._answer_or_admit(parsed, read_back=read_back), name="teams.turn")
 
-    async def _answer_or_admit(self, parsed: TeamsInbound) -> None:
+    async def _answer_or_admit(self, parsed: TeamsInbound, *, read_back: bool = False) -> None:
+        """`read_back`: a boot found it in the channel, so an ask may have refused it before. It
+        is no answer to one that was opened after it was sent."""
         if self._writes and self._is_row(parsed) and await self._has_row(parsed):
             return  # routed before: whoever has it finishes it
         if await workflow_asks.claim_inbound(
-            self.runtime, parsed, self._tenant_id, self._sender, self._reader
+            self.runtime,
+            parsed,
+            self._tenant_id,
+            self._sender,
+            self._reader,
+            sent_at=sent_by(parsed) if read_back else None,
         ):
             await self._handled(parsed)
             return  # a workflow ask's answer, not a turn

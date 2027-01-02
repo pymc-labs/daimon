@@ -40,7 +40,15 @@ import discord
 if TYPE_CHECKING:
     from daimon.adapters.discord.runtime import DiscordRuntime
 
-__all__ = ["AskButton", "ask_view", "awaits", "claim_message", "post_words", "settled_words"]
+__all__ = [
+    "AskButton",
+    "answered_before",
+    "ask_view",
+    "awaits",
+    "claim_message",
+    "post_words",
+    "settled_words",
+]
 
 log = structlog.get_logger(__name__)
 LIMITS = PLATFORM_LIMITS["discord"]
@@ -335,11 +343,23 @@ def _reply(
         thread_id=str(message.channel.id) if in_thread else None,
         reply_to=None if reply_to is None else str(reply_to),
         files=files,
+        edited=message.edited_at is not None,
+    )
+
+
+async def answered_before(
+    runtime: DiscordRuntime, message: discord.Message, tenant_id: UUID
+) -> bool:
+    """Whether a server's `message` answered an ask already. Offers it to none."""
+    reference = message.reference
+    reply_to = None if reference is None else reference.message_id
+    return await answers.answered_before(
+        runtime.sessionmaker, _reply(message, (tenant_id,), reply_to, None)
     )
 
 
 async def awaits(runtime: DiscordRuntime, message: discord.Message, tenant_id: UUID) -> bool:
-    """Whether an open ask waits where a server's `message` was written. Decides nothing."""
+    """Whether `claim_message` would take a server's `message`. Decides nothing."""
     reference = message.reference
     reply_to = None if reference is None else reference.message_id
     return await answers.awaits_reply(

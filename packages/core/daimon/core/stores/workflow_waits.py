@@ -488,6 +488,32 @@ async def tenant_of_post(
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
+async def message_answered(
+    session: AsyncSession,
+    *,
+    tenant_ids: Sequence[uuid.UUID],
+    platform: str,
+    thread_id: str | None,
+    reply_to: str | None,
+    idempotency_key: str,
+) -> bool:
+    """Whether this message answered an ask already, open or over, posted where it was
+    written: message ids are unique only within a conversation."""
+    places = ((WorkflowWaitPost.message_id, reply_to), (WorkflowWaitPost.thread_id, thread_id))
+    found = await session.scalar(
+        select(WorkflowWaitAnswer.id)
+        .join(WorkflowWaitPost, WorkflowWaitPost.wait_id == WorkflowWaitAnswer.wait_id)
+        .where(
+            WorkflowWaitPost.tenant_id.in_(tenant_ids),
+            WorkflowWaitPost.platform == platform,
+            or_(*(column == value for column, value in places if value is not None)),
+            WorkflowWaitAnswer.idempotency_key == idempotency_key,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def list_open_posts_for(
     session: AsyncSession,
     *,
@@ -495,9 +521,17 @@ async def list_open_posts_for(
     platform: str,
     thread_id: str | None,
     reply_to: str | None,
+    sent_at: datetime | None = None,
 ) -> list[tuple[WaitPost, Wait]]:
     """The open asks a message may answer, one post each, newest first: the one it replies
-    to, else those posted into its thread."""
+    to, else those posted into its thread. Given `sent_at`, those open at that time, also when
+    they are over by now."""
+    open_then: list[ColumnElement[bool]] = [WorkflowWait.status == "waiting"]
+    if sent_at is not None:
+        open_then = [
+            WorkflowWait.opened_at <= sent_at,
+            or_(WorkflowWait.status == "waiting", WorkflowWait.closed_at > sent_at),
+        ]
     for column, value in (
         (WorkflowWaitPost.message_id, reply_to),
         (WorkflowWaitPost.thread_id, thread_id),
@@ -512,7 +546,7 @@ async def list_open_posts_for(
                     WorkflowWaitPost.tenant_id.in_(tenant_ids),
                     WorkflowWaitPost.platform == platform,
                     column == value,
-                    WorkflowWait.status == "waiting",
+                    *open_then,
                 )
                 .order_by(WorkflowWaitPost.created_at.desc())
             )
