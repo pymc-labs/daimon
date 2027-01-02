@@ -11,7 +11,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
-from daimon.adapters.slack.repeats import only_while
+from daimon.adapters.slack.repeats import CALL_ERRORS, only_while
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.continuity.continuation import (
     ContinuationContextUnavailable,
@@ -137,8 +137,8 @@ async def dispatch_pending_continuations(
                 await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                     channel=channel, thread_ts=real_thread_id(thread_id), **notice_fields(text)
                 )
-        except SlackApiError:
-            before_notice()  # Slack put it off, and then it was not ours any more.
+        except CALL_ERRORS:
+            before_notice()  # It was not repeated once it was not ours any more.
             raise
 
     await dispatch_core(

@@ -776,6 +776,8 @@ async def chat_message_taken(
         .join(WorkflowTrigger, WorkflowTrigger.id == WorkflowTriggerEvent.trigger_id)
         .where(
             WorkflowTrigger.tenant_id == tenant_id,
+            # A `message` trigger records the message too, and leaves it to the chat.
+            WorkflowTrigger.kind == "mention",
             WorkflowTriggerEvent.delivery_id == f"{platform}:{message_id}",
             WorkflowTriggerEvent.status.in_(("accepted", "started", "rejected")),
             # The payload goes with its retention; the message may be this one then.

@@ -222,14 +222,22 @@ async def test_an_insert_that_never_answered_is_not_this_deliverys_row(room: Roo
     assert await process.row(asked) == (True, "card", False, True)
 
 
-async def test_a_known_conflict_stays_one_when_its_transaction_fails(room: Room) -> None:
-    """The fallback found somebody else's row, and then its own way out broke."""
+@pytest.mark.parametrize("found_by", ["the claim", "the fallback"])
+@pytest.mark.parametrize("pressed", [False, True])
+async def test_a_known_conflict_stays_one_when_its_transaction_fails(
+    room: Room, pressed: bool, found_by: str
+) -> None:
+    """It found somebody else's row, and then its own way out broke. Who has the row
+    also answers a press, which is otherwise told at once."""
     process, asked = await room.process(), mention()
+    if pressed:
+        asked = press(asked["ts"])
     reached, go_on = room.slack.hold("auth.test")
     running = process.hears(asked)
     await reached.wait()
     await room.left_by("writer", asked, silent_for_s=0)
-    room.faults.fail_statement(CLAIM)
+    if found_by == "the fallback":
+        room.faults.fail_statement(CLAIM)
     room.faults.fail_commit(CLAIM)
     go_on.set()
     await running

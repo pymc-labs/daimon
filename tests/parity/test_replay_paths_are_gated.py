@@ -30,6 +30,13 @@ _GATED = {
     ("app", "on_request"),
 }
 
+# Functions of the same file stem and name in another adapter, and why they need no check.
+_SAME_NAME_ONLY = {
+    ("slack", "message_lifecycle", "may_scan"): "sends nothing; `in_scope` leaves out every "
+    "archived, retired or unknown workspace, and `_may_post` asks that again before each notice",
+    ("slack", "message_lifecycle", "replay"): "replays nothing: Slack keeps no text",
+}
+
 # What starts a replay: a call to one of these names, or `on_message(..., startup_replay=...)`.
 _TRIGGERS = {"reclaim", "_replay", "_start_replay"}
 
@@ -84,7 +91,8 @@ def test_every_gated_path_calls_the_check() -> None:
     for path in _adapter_files():
         for fn in _functions(path):
             key = (path.stem, fn.name)
-            if key in _GATED:
+            app = path.relative_to(REPO_ROOT / "packages" / "adapters").parts[0]
+            if key in _GATED and (app, *key) not in _SAME_NAME_ONLY:
                 found.add(key)
                 if not _called(fn) & _CHECKS:
                     missing.append(f"{path.name}:{fn.name}")

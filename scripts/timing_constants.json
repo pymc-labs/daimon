@@ -42,6 +42,7 @@
     "daimon.adapters.slack.app._ORPHAN_RECOVERY_RETRY_DELAY_S",
     "daimon.adapters.slack.boot_sweep._CARD_RECOVERY_RETRY_DELAY_SECONDS",
     "daimon.adapters.slack.context.CHANNEL_FETCH_TIMEOUT_S",
+    "daimon.adapters.slack.message_lifecycle.RULE_S",
     "daimon.adapters.slack.message_lifecycle.SAY_PRESS_S",
     "daimon.adapters.slack.message_lifecycle.SAY_S",
     "daimon.adapters.slack.message_lifecycle.STORE_S",

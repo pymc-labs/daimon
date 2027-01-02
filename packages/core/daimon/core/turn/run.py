@@ -3549,13 +3549,19 @@ async def run_prepared_turn_impl(
                 with persistence.activate():
                     yield posture
 
+    held_back: list[Exception] = []  # What `before_start` raised.
+
     def starting(check: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
         """`check`, then the caller's own last word."""
 
         async def run() -> None:
             await check()
             if before_start is not None:
-                before_start()
+                try:
+                    before_start()
+                except Exception as error:
+                    held_back.append(error)
+                    raise
 
         return run
 
@@ -4250,6 +4256,9 @@ async def run_prepared_turn_impl(
                     initial_send_prefix.reset(leaving_results)
                 await cancel_and_drain(mirror_task)
         except Exception as exc:
+            if exc in held_back:  # The caller ends this turn; the recovery did not fail.
+                first_attempt.discard_held_failure()
+                raise
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
                 first_attempt.discard_held_failure()
                 if (observation := current_outcome.get()) is not None:

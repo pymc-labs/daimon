@@ -198,6 +198,27 @@ async def test_a_process_that_may_start_nothing_gives_its_claim_back(
     assert len(seeds) == (1 if asked_before == 3 else 2), "another process may use them at once"
 
 
+@pytest.mark.parametrize("why", ["nothing to do", "its agent is gone"])
+async def test_a_decision_against_a_run_is_not_kept_once_nothing_may_start(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    why: str,
+) -> None:
+    """Neither settled nor told: whoever runs it decides again."""
+    gone = why == "its agent is gone"
+    key = await _queue(db_session_factory, caller, "report it" if gone else None)
+    answers = iter([True])  # At the claim, and not after the decision.
+    did = await _dispatch(
+        db_session_factory,
+        caller,
+        target_tenant=uuid.uuid4() if gone else None,
+        may_start=lambda: next(answers, False),
+    )
+    assert did == ([], [])
+    row = await _row(db_session_factory, key)
+    assert (row.status, row.attempts, row.lease_owner) == ("pending", 0, None)
+
+
 @pytest.mark.parametrize("found", ["by the decision", "by the turn"])
 async def test_work_whose_notice_may_not_go_out_any_more_goes_back(
     db_session_factory: async_sessionmaker[AsyncSession],

@@ -39,6 +39,8 @@ is told.
   the mention still tries to send its notice, because posting was allowed then.
   The check for messages that were left behind waits until the rules can be
   read. It skips workspaces that removed Daimon.
+- When Slack asks Daimon to send a notice again later, Daimon does not read the
+  channel's rules a second time. Both tries together take at most 30 seconds.
 - When two Slack processes run at once and one of them is stopping, a person
   can be asked to repeat a message that already started a workflow.
 - Mentions that arrive while Daimon finishes its running turns are stored, and

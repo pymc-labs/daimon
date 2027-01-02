@@ -279,10 +279,12 @@ async def test_a_process_that_records_nothing_takes_presses_until_its_socket_clo
     stopping = asyncio.create_task(stop_soon(process, Socket(socket)))
     await closing.wait()
     await asyncio.sleep(0)
-    if when == "while the pass closes":
-        await until(lambda: process.app._intake_closed)  # pyright: ignore[reportPrivateUsage]
-        _click(process)
-    go_on.set()
+    try:
+        if when == "while the pass closes":
+            await until(lambda: process.app._intake_closed)  # pyright: ignore[reportPrivateUsage]
+            _click(process)
+    finally:
+        go_on.set()
     await stopping
     shown = 1 if when == "before the socket closed" else 0
     assert len(room.slack.of("chat.postEphemeral")) == shown
@@ -386,6 +388,8 @@ async def test_the_closing_ends_with_the_time_of_the_stop(room: Room, how: str) 
         async with hang_limit("the closing"):
             await asyncio.wait({closing})
     assert closing.cancelled() is (how == "the closing is cancelled")
+    waited_out = [one for one in logs if one["event"] == "slack.message.notice_failed"]
+    assert waited_out == [], "the notice was cut, and did not come to its own limit"
     if how == "no time is left":
         (left,) = [one for one in logs if one["event"] == "slack.messages.close_abandoned"]
         assert left["rows"] + left["calls"] + left["unrecorded"] > 0
@@ -448,6 +452,35 @@ async def test_an_abandoned_drain_still_records_what_is_owed(room: Room, owed: s
     assert await process.row(asked) == (True, "failed", False, True)
     await _followed(room, process)
     assert room.slack.notices(thread=asked["ts"])[-1:] == [FAILED_NOTICE]
+
+
+async def test_an_abandoned_drain_leaves_a_card_that_the_next_process_finds(
+    room: Room, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card is up, and the drain is given up while its id is being stored."""
+    process, asked = await room.process(), mention()
+    room.slack.remembers = True
+    real, reached = app_module.record_turn_card_message, asyncio.Event()
+
+    async def saves(*given: Any, **named: Any) -> bool:
+        if not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+        return await real(*given, **named)
+
+    monkeypatch.setattr(app_module, "record_turn_card_message", saves)  # patch-ok: a slow save
+    handling = process.hears(asked)
+    await reached.wait()
+    process.app.begin_stop()
+    process.app.give_up()
+    async with hang_limit("the end of the messages"):
+        await process.app.messages_ended()
+    handling.cancel()
+    await asyncio.wait({handling})
+    assert room.slack.notices() == [] and room.agents.asked == []
+    assert await process.row(asked) == (True, "card", False, True)
+    monkeypatch.undo()
+    await _interrupted_once(room, process, asked)
 
 
 async def test_every_cancel_waits_for_the_pass_to_close(room: Room) -> None:
@@ -659,9 +692,11 @@ async def test_the_close_waits_for_the_end_of_the_pass_loop(room: Room) -> None:
 
 async def test_the_pass_ends_with_the_app(room: Room) -> None:
     process = await room.process()
+    await room.left_by("writer", mention())
     process.app.start_message_pass()
     loop = process.messages._loop
     assert loop is not None
+    await until(room.slack.notices)  # It had begun, and waits for its next round.
     await stop_soon(process)
     assert loop.done()
     process.app.start_message_pass()

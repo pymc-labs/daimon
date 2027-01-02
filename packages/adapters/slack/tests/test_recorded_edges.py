@@ -14,6 +14,7 @@ from daimon.core.config import load_settings
 from daimon.core.features.registry import FEATURES
 from daimon.core.turn.notices import FAILED_NOTICE, UNSURE_NOTICE
 from daimon.testing.hang_limit import hang_limit
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
@@ -75,21 +76,29 @@ async def test_a_rule_nobody_can_read_leaves_the_message_waiting(
     assert await process.row(asked) == (TOLD if then == "open" else (True, "refused", True, True))
 
 
-async def test_a_live_notice_goes_out_when_the_rule_cannot_be_read_any_more(room: Room) -> None:
+async def test_a_live_notice_goes_out_when_the_rule_cannot_be_read_any_more(
+    room: Room, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """It was open when the message was taken, and nothing says that this changed."""
     process, asked = await room.process(), mention()
-    messages = process.messages
+    reached, go_on = asyncio.Event(), asyncio.Event()
 
     async def closes(_: Call) -> dict[str, Any]:
-        async def unreadable(*_: Any, **__: Any) -> Any:
-            return "unknown"
-
-        messages.channel_rule = unreadable  # type: ignore[method-assign]
+        reached.set()
+        await go_on.wait()
         return refusal()
 
     room.slack.on("chat.postMessage", closes)
-    await process.hear(asked)
-    await process.idle()
+    running = process.hears(asked)
+    await reached.wait()
+    async with room.sessions() as other:
+        await other.execute(text("LOCK TABLE tenant_access_policies IN ACCESS EXCLUSIVE MODE"))
+        with monkeypatch.context() as limits:
+            limits.setattr(message_lifecycle, "RULE_S", 0.2)
+            go_on.set()
+            await running
+            await process.idle()
+        await other.rollback()
     assert len(room.slack.notices(thread=asked["ts"])) == 1
     assert await process.row(asked) == TOLD
 

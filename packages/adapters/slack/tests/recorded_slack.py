@@ -243,6 +243,8 @@ class Wire:
                 ts = call.args.get("ts") or (f"{time.time():.6f}" if self.remembers else new_ts())
                 if self.remembers and call.method != "chat.postEphemeral":
                     self._kept[ts] = {"ts": ts, "blocks": call.args.get("blocks") or []}
+                if call.method == "chat.postEphemeral":  # As the shared simulator answers it.
+                    return {"ok": True, "message_ts": ts}
                 return {"ok": True, "ts": ts, "channel": call.args["channel"]}
             case "users.info":
                 person = {"id": call.args["user"], "name": "tester", "team_id": TEAM}
@@ -274,6 +276,8 @@ class Agents:
         roster.add_environment_list(place)
         roster.add_agent(agent)
         roster.add_environment(place)
+        gone = ma_agent(id="ag_gone", name="helper", tenant_id=TENANT)
+        roster.add_agent(gone.model_copy(update={"archived_at": datetime.now(UTC)}))
         self._rest = combine_handlers(
             make_fake_sessions_handler(self._state),
             make_fake_memory_store_handler(),
@@ -607,6 +611,7 @@ class Room:
         what: str = "finish the report",
         *,
         reason: ContinuationReason = "timer",
+        agent: str = "ag_daimon",
     ) -> uuid.UUID:
         """One follow-up of Alice's that waits for its thread."""
         key = uuid.uuid4()
@@ -622,7 +627,7 @@ class Room:
                 thread_id=thread,
                 requester_account_id=person.account_id,
                 requester_external_user_id=ALICE,
-                target_ma_agent_id="ag_daimon",
+                target_ma_agent_id=agent,
                 target_name="daimon",
                 requested_work=what,
                 reason=reason,
@@ -666,12 +671,14 @@ class Room:
         return owner
 
     async def waits_for_a_lock(self) -> None:
-        """Until some statement of this database waits for a message's row."""
+        """Until some statement waits for a message's row of this test: others run beside it in
+        the same database, each in a schema of its own."""
 
         async def waiting() -> bool:
             found = await self.one(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
-                " AND query LIKE '%slack_event_dedup%'"
+                "SELECT count(*) FROM pg_stat_activity JOIN pg_locks USING (pid)"
+                " WHERE wait_event_type = 'Lock' AND query LIKE '%slack_event_dedup%'"
+                " AND relation = 'slack_event_dedup'::regclass"
             )
             return bool(found[0])
 

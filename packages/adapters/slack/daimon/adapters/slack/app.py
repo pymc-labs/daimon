@@ -192,7 +192,7 @@ from daimon.adapters.slack.privacy_panel.submit import (
 )
 from daimon.adapters.slack.provider_actions import ACTION_PREFIX as PROVIDER_ACTION_PREFIX
 from daimon.adapters.slack.provider_actions import SlackProviderActions, provider_action_options
-from daimon.adapters.slack.repeats import only_while
+from daimon.adapters.slack.repeats import CALL_ERRORS, only_while
 from daimon.adapters.slack.requester_org import decide_requester_org
 from daimon.adapters.slack.routine_delivery import make_slack_owner_dm, make_slack_poster
 from daimon.adapters.slack.routines_panel.actions import (
@@ -5014,8 +5014,8 @@ class SlackApp:
         try:
             with only_while(self._messages.still_ours):
                 await follow_lifecycle.post_initial(before_again=self._check_wake_ours)
-        except SlackApiError:
-            self._check_wake_ours()  # Slack put it off, and then it was not ours any more.
+        except CALL_ERRORS:
+            self._check_wake_ours()  # It was not repeated once it was not ours any more.
             raise
 
         def check_ours() -> None:

@@ -21,7 +21,7 @@ from daimon.adapters.slack.errors import TURN_ERRORS, bound_request_id, render_e
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.output_delivery import deliver_session_outputs
-from daimon.adapters.slack.repeats import only_while
+from daimon.adapters.slack.repeats import CALL_ERRORS, only_while
 from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_message
 from daimon.adapters.slack.user_groups import user_group_lookup
 from daimon.adapters.slack.vision import (
@@ -849,9 +849,9 @@ async def go_on_in_private(
                 await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                     channel=row.parent_channel_id, **notice_fields(text)
                 )
-        except SlackApiError:
+        except CALL_ERRORS:
             if before_notice is not None:
-                before_notice()  # Slack put it off, and then it was not ours any more.
+                before_notice()  # It was not repeated once it was not ours any more.
             raise
 
     await dispatch_private_continuations(

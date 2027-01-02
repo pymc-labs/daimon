@@ -50,12 +50,11 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager, context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-import aiohttp
 import structlog
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
-from daimon.adapters.slack.repeats import only_while
+from daimon.adapters.slack.repeats import CALL_ERRORS, only_while
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.message_endings import Key, MessageRows, Owed
 from daimon.core.stores.slack_bot_tokens import get_slack_bot_token
@@ -327,7 +326,7 @@ def asked_to_wait(error: BaseException) -> float | None:
 
 
 #: What a notice's lookups and its send can raise.
-SEND_ERRORS = (SlackApiError, aiohttp.ClientError, InvalidToken, SQLAlchemyError, OSError)
+SEND_ERRORS = (*CALL_ERRORS, InvalidToken, SQLAlchemyError)
 
 
 @dataclass(eq=False)

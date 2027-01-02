@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from typing import Any
 
+import aiohttp
 import pytest
 from aioresponses import CallbackResult
 from daimon.adapters.slack import app as app_module
@@ -21,7 +22,7 @@ from daimon.core.slack_customize_scope import (
 from daimon.core.turn.notices import FAILED_NOTICE
 from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
-from slack_sdk.http_retry import builtin_async_handlers
+from slack_sdk.http_retry import async_handler, builtin_async_handlers
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -177,13 +178,16 @@ during: Any = _Wait()
 @pytest.fixture
 def no_jitter(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The SDK waits no time, and a test says what happens meanwhile."""
+    # After a 429 the one waits, after a broken connection the other.
     monkeypatch.setattr(builtin_async_handlers, "asyncio", during)  # patch-ok: a wait of seconds
+    monkeypatch.setattr(async_handler, "asyncio", during)  # patch-ok: a wait of seconds
     yield
     during.__dict__.clear()
 
 
-def _put_off(process: Process, change: str) -> Answer:
-    """Slack asks the client to come back later, and meanwhile the messages are lost."""
+def _put_off(process: Process, change: str, *, by: str = "Slack") -> Answer:
+    """Slack asks the client to come back later, or the connection breaks before it answers.
+    Meanwhile the messages are lost."""
 
     async def later(_: Call) -> CallbackResult:
         if change == "lost":
@@ -192,6 +196,8 @@ def _put_off(process: Process, change: str) -> Answer:
                 process.heartbeat.lost.set()
 
             during.sleep = waits
+        if by == "a broken connection":
+            raise aiohttp.ServerDisconnectedError
         body = {"ok": False, "error": "ratelimited"}
         return CallbackResult(status=429, payload=body, headers={"Retry-After": "0"}, reason="No")
 
@@ -302,6 +308,31 @@ async def test_a_continuation_goes_back_when_the_messages_are_lost(
     room.agents.on_open = None
     await following.runs_work(thread)
     assert len(room.agents.asked) == 1
+
+
+@pytest.mark.parametrize("by", ["Slack", "a broken connection"])
+@pytest.mark.parametrize("sends", ["the card", "the notice"])
+async def test_a_continuation_goes_back_whatever_ended_its_first_send(
+    room: Room, no_jitter: None, sends: str, by: str
+) -> None:
+    """Slack's client does not repeat the send after the loss, and the next process does."""
+    process, thread = await room.process(), mention()["ts"]
+    # Work that was queued for an agent that is archived by now ends in a notice.
+    key = await (
+        room.work_waits(thread)
+        if sends == "the card"
+        else room.work_waits(thread, reason="github_access_ready", agent="ag_gone")
+    )
+    room.slack.on("chat.postMessage", _put_off(process, "lost", by=by))
+    await process.runs_work(thread)
+    await process.idle()
+    assert len(room.slack.of("chat.postMessage")) == 1
+    assert tuple(await room.one(STATE + "idempotency_key = :k", k=key)) == ("pending", 0, True)
+    await room.sql("UPDATE task_continuations SET available_at = now()")
+    await (await room.process()).runs_work(thread)
+    assert len(room.agents.asked) == (1 if sends == "the card" else 0)
+    told = [post for post in room.slack.posts()[1:] if "is no longer the agent" in post]
+    assert len(told) == (0 if sends == "the card" else 1)
 
 
 async def _waits_for(room: Room, table: str) -> None:

@@ -80,7 +80,7 @@ from daimon.testing.sim.slack import SlackAPI
 from mux.errors import ProviderError, ScopeViolation
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import HttpUrl, SecretStr
-from slack_sdk.http_retry import builtin_async_handlers
+from slack_sdk.http_retry import async_handler, builtin_async_handlers
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
 
@@ -1008,7 +1008,9 @@ async def test_a_process_that_lost_its_messages_leaves_the_work_of_a_direct_mess
     assert ANSWER in "\n".join(await chat.poll()) and await waiting(chat) == 0
 
 
-@pytest.mark.parametrize("when", ["the chat is read", "Slack puts the notice off"])
+@pytest.mark.parametrize(
+    "when", ["the chat is read", "Slack puts the notice off", "the connection breaks"]
+)
 async def test_a_notice_in_a_direct_message_is_left_to_another_process_after_a_loss(
     scene: Scene, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
@@ -1028,6 +1030,8 @@ async def test_a_notice_in_a_direct_message_is_left_to_another_process_after_a_l
         lost.set()
 
     async def later(_url: object, **_: object) -> CallbackResult:
+        if when == "the connection breaks":
+            raise aiohttp.ServerDisconnectedError
         body = {"ok": False, "error": "ratelimited"}
         return CallbackResult(status=429, payload=body, headers={"Retry-After": "0"}, reason="No")
 
@@ -1039,7 +1043,8 @@ async def test_a_notice_in_a_direct_message_is_left_to_another_process_after_a_l
         else:
             scene.slack.answer_with("chat.postMessage", later)
             # patch-ok: the seconds that Slack's client waits
-            broken.setattr(builtin_async_handlers, "asyncio", SimpleNamespace(sleep=waits))
+            for module in (builtin_async_handlers, async_handler):
+                broken.setattr(module, "asyncio", SimpleNamespace(sleep=waits))
         sent = await chat.poll()
     assert lost.is_set() and len(sent) == (0 if when == "the chat is read" else 1)
     assert await ended(chat) == [("pending", None)]

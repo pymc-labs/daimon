@@ -15,9 +15,9 @@ from typing import Any
 import pytest
 from daimon.adapters.slack import app as app_module
 from daimon.adapters.slack import message_lifecycle
-from daimon.adapters.slack.message_lifecycle import HandOver
 from daimon.core.turn.notices import FAILED_NOTICE, REFUSED_NOTICE, UNSURE_NOTICE
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from .recorded_slack import (
     ALICE,
@@ -41,6 +41,9 @@ TRY_AGAIN = "Something went wrong handling that."
 async def room(db_committing_engine: AsyncEngine, db_clean: None) -> AsyncIterator[Room]:
     async with open_room(db_committing_engine) as opened:
         yield opened
+
+
+ENDINGS = "SELECT ending FROM slack_event_dedup"
 
 
 async def _intents(room: Room) -> int:
@@ -178,20 +181,48 @@ async def test_a_hand_over_that_takes_too_long_never_commits(
     assert len(room.slack.notices()) == 1
 
 
+async def test_a_decision_that_outlives_its_time_never_commits(
+    room: Room, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its cancel does not stop it: it goes on as soon as nobody waits for it any more."""
+    process, asked = await room.process(), mention()
+    real, outlived = app_module.decide_at_card, asyncio.Event()
+
+    async def decide(*given: Any, **named: Any) -> Any:
+        lost = await real(*given, **named)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            outlived.set()
+        return lost
+
+    monkeypatch.setattr(app_module, "decide_at_card", decide)
+    with monkeypatch.context() as limits:
+        limits.setattr(app_module, "STORE_S", 1.0)
+        await process.hear(asked)
+    await process.idle()
+    assert outlived.is_set()
+    assert await _intents(room) == 0
+    assert await process.row(asked) == (True, "failed", True, True)
+    assert len(room.slack.notices()) == 1
+
+
 @pytest.mark.parametrize("side", ["before the write", "after the write"])
-async def test_a_stop_during_the_hand_over_takes_it_back(room: Room, side: str) -> None:
+async def test_a_stop_during_the_hand_over_takes_it_back(
+    room: Room, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
     """Intent and message go back together, and the message is not read as somebody else's."""
     process, asked = await room.process(), mention()
-    real, seen = process.app._check_may_start, 0  # pyright: ignore[reportPrivateUsage]
+    real, written = app_module.decide_at_card, list[Any]()
 
-    def check(hand: HandOver | None) -> None:
-        nonlocal seen
-        seen += 1
-        if seen == 3 and side == "after the write":
+    async def decide(session: AsyncSession, *given: Any, **named: Any) -> Any:
+        lost = await real(session, *given, **named)
+        written.append((lost, (await session.execute(text(ENDINGS))).scalars().all()))
+        if side == "after the write":  # Nothing is committed yet.
             process.app.begin_stop()
-        real(hand)
+        return lost
 
-    process.app._check_may_start = check  # type: ignore[method-assign]
+    monkeypatch.setattr(app_module, "decide_at_card", decide)
     reached, go_on = room.slack.hold("users.info")
     running = process.hears(asked)
     await reached.wait()
@@ -204,7 +235,10 @@ async def test_a_stop_during_the_hand_over_takes_it_back(room: Room, side: str) 
         go_on.set()
     await running
     await process.idle()
-    assert seen >= 2
+    if side == "after the write":
+        assert written == [(set(), ["card"])], "the write had matched the message"
+    else:
+        assert [endings for _, endings in written] == [[None]], "nothing was written"
     assert await _intents(room) == 0
     assert await process.row(asked) == (True, "failed", True, True)
     assert room.slack.notices(thread=asked["ts"]) == [FAILED_NOTICE]
@@ -334,14 +368,16 @@ async def test_a_turn_that_waited_for_a_slot_starts_nothing_after_a_stop(room: R
 # --- A press of the Hand over button ---
 
 
-@pytest.mark.parametrize("fault", ["refused", "edit refused"])
+@pytest.mark.parametrize("fault", ["refused", "edit refused", "notice refused"])
 async def test_a_press_keeps_its_live_error_after_slack_refused(room: Room, fault: str) -> None:
     """Nobody saw a press as a message, so no later process can tell about it."""
     process = await room.process()
     pressed = press(mention()["ts"])
-    if fault == "refused":
+    if fault != "edit refused":
         room.slack.refuse("chat.postMessage")
-    else:
+    if fault == "notice refused":
+        room.slack.refuse("chat.postMessage")
+    if fault == "edit refused":
 
         async def breaks(_: Call) -> None:
             room.faults.fail_statement("UPDATE turn_card_intents")
@@ -350,10 +386,11 @@ async def test_a_press_keeps_its_live_error_after_slack_refused(room: Room, faul
         room.slack.refuse("chat.update", always=True)
     await process.hear(pressed)
     await process.idle()
-    assert len(room.slack.notices(thread=pressed["thread_ts"])) == 1
+    tries = 2 if fault == "notice refused" else 1  # The refused one counts here as well.
+    assert len(room.slack.notices(thread=pressed["thread_ts"])) == tries
     assert await process.row(pressed) == (True, "failed", True, True)
     await process.round()
-    assert len(room.slack.notices()) == 1
+    assert len(room.slack.notices()) == tries
 
 
 async def test_the_two_notices_of_a_press_share_one_limit(room: Room) -> None:

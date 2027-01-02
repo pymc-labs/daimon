@@ -11,6 +11,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+import aiohttp
+from slack_sdk.errors import SlackApiError
 from slack_sdk.http_retry.async_handler import AsyncRetryHandler
 from slack_sdk.http_retry.builtin_async_handlers import (
     AsyncConnectionErrorRetryHandler,
@@ -19,6 +21,10 @@ from slack_sdk.http_retry.builtin_async_handlers import (
 from slack_sdk.http_retry.request import HttpRequest
 from slack_sdk.http_retry.response import HttpResponse
 from slack_sdk.http_retry.state import RetryState
+
+#: How a call ends without an answer that says yes: Slack refused it or put it off, the
+#: connection broke, or the time ran out, which is an OSError too.
+CALL_ERRORS = (SlackApiError, aiohttp.ClientError, OSError)
 
 _asks: ContextVar[Callable[[], bool] | None] = ContextVar("slack_send_wanted", default=None)
 
@@ -32,7 +38,8 @@ def still_wanted() -> bool:
 @contextmanager
 def only_while(wanted: Callable[[], bool]) -> Iterator[None]:
     """Repeat no call made in this block once `wanted` says no. It then ends as its last try
-    did. The first try is the caller's to ask about."""
+    did, in one of `CALL_ERRORS`. The first try is the caller's to ask about, and so is whether
+    the messages are still its own after such an end."""
     before = _asks.set(wanted)
     try:
         yield
