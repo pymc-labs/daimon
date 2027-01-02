@@ -49,6 +49,7 @@ from .test_session_preparation import (
 )
 from .test_workspace_transfer import (
     TARBALL,
+    _no_sleep,  # pyright: ignore[reportPrivateUsage]
     _script_checkpoint_reply,  # pyright: ignore[reportPrivateUsage]
     _seed_conversation,  # pyright: ignore[reportPrivateUsage]
 )
@@ -56,7 +57,7 @@ from .turn_io_support import HeadlessIdentity, TurnIOSpy
 
 
 class _TransferSpy:
-    """Record what `transfer_workspace` was called with, then run it unchanged.
+    """Record the transfer and run it without waiting between file checks.
 
     The handoff bundle's filename carries the transfer id, which the
     preparation row generates, so the fake's output file is written when the
@@ -78,7 +79,7 @@ class _TransferSpy:
                 handoff_filename(kwargs["transfer_id"]),
                 TARBALL,
             )
-            outcome = await real(*args, **kwargs)
+            outcome = await real(*args, sleep=_no_sleep, **kwargs)
             self.outcomes.append(outcome)
             return outcome
 
