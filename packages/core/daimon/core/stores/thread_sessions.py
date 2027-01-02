@@ -45,7 +45,7 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
-from daimon.core.who_answers import Origin
+from daimon.core.who_answers import Origin, hold_record
 from mux.state.lease import Lease
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import and_, func, or_, select, text, update
@@ -72,8 +72,13 @@ async def claude_session_origin(
     if row is None or row.ma_agent_id is None:
         return None
     snapshot = row.effective_config or {}
-    space = snapshot.get("space_binding")
-    return Origin(agent=row.ma_agent_id, space=space if isinstance(space, str) else None)
+    space, key = snapshot.get("space_binding"), snapshot.get("mcp_hold")
+    return Origin(
+        agent=row.ma_agent_id,
+        space=space if isinstance(space, str) else None,
+        # A snapshot names its hold, None for none; a row with no snapshot recorded neither.
+        hold=hold_record(key) if snapshot and (key is None or isinstance(key, str)) else None,
+    )
 
 
 async def live_effective_config_for_ma_session(

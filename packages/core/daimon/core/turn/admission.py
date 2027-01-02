@@ -3101,6 +3101,22 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     return (await _decide_again(deps, admission))[0]
 
 
+def require_same_hold(made_with: Admission, current: Admission) -> Admission:
+    """`current`, refused when its hold is not the one the turn is being made with.
+
+    What a turn may carry, the hold its conversation records and the credential it is given
+    all come from `made_with`. A hold that changed since is never taken over part-way: the
+    turn waits (`SessionBusyError`, "credential_hold") and the next one is prepared under it.
+    Nothing has been sent where this is asked.
+    """
+    if current.hold != made_with.hold:
+        raise SessionBusyError(
+            pending_reasons=("credential_hold",),
+            retry_after=datetime.now(UTC) + timedelta(seconds=1),
+        )
+    return current
+
+
 async def reauthorize_in_room(
     deps: TurnDeps,
     admission: Admission,

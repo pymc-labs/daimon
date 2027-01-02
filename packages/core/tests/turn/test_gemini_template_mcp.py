@@ -51,6 +51,7 @@ from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
 from .conftest import statement_counts
+from .hold_race_support import refuses_a_hold_that_changes_once_the_runtime_is_built
 from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_codec import interaction
@@ -3593,3 +3594,21 @@ async def test_an_ordinary_gemini_preparation_reads_and_writes_what_it_did(templ
     request, *_ = template
     counts = await statement_counts(request, lambda: _bound(request, request.admission))
     assert counts == {"fresh": (86, 18), "reused": (49, 3), "released": (78, 9)}
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_gemini_conversation_records_the_hold_its_credential_is_made_with(
+    template, monkeypatch
+):
+    from daimon.core.turn import gemini_prepare
+
+    request, *_, posts = template
+    # A guest's turn asks before it publishes, which these providers do through a card.
+    settings = (request.deps.settings or bare_settings()).model_copy(
+        update={"features": {"host_call_gate": "on"}}
+    )
+    request = replace(request, deps=replace(request.deps, settings=settings))
+    await refuses_a_hold_that_changes_once_the_runtime_is_built(
+        request, gemini_prepare, monkeypatch
+    )
+    assert posts == [], "nothing is sent while preparing"

@@ -54,7 +54,7 @@ from daimon.core.stores.thread_sessions import (
     update_mutable_fingerprint,
     update_watermark,
 )
-from daimon.core.who_answers import Origin
+from daimon.core.who_answers import NO_HOLD, HoldRecord, Origin
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from sqlalchemy import func, select, update
@@ -113,7 +113,7 @@ async def test_claude_origin_uses_its_session_row_in_any_status(
     )
     assert await claude_session_origin(
         db_session, tenant_id=tenant_id, ma_session_id="origin-session"
-    ) == Origin(agent="agent-a", space="north")
+    ) == Origin(agent="agent-a", space="north", hold=NO_HOLD)
     assert (
         await claude_session_origin(
             db_session, tenant_id=uuid.uuid4(), ma_session_id="origin-session"
@@ -127,6 +127,39 @@ async def test_claude_origin_uses_its_session_row_in_any_status(
         await claude_session_origin(db_session, tenant_id=tenant_id, ma_session_id="origin-session")
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("config", "hold"),
+    [
+        ({"mcp_hold": "discord:room:member"}, HoldRecord("discord:room:member")),
+        ({"mcp_hold": None}, NO_HOLD),
+        # Written before holds existed: its credential was the ordinary one.
+        ({"space_binding": "north"}, NO_HOLD),
+        ({"mcp_hold": 7}, None),
+        (None, None),
+    ],
+)
+async def test_claude_origin_tells_no_hold_from_a_hold_not_recorded(
+    db_session: AsyncSession,
+    tenant_id: uuid.UUID,
+    config: dict[str, object] | None,
+    hold: str | None,
+) -> None:
+    row = await new_thread_session(
+        db_session,
+        tenant_id=tenant_id,
+        thread_id="origin",
+        ma_session_id="origin-session",
+        ma_agent_id="agent-a",
+    )
+    await db_session.execute(
+        update(ThreadSession).where(ThreadSession.id == row.id).values(effective_config=config)
+    )
+    origin = await claude_session_origin(
+        db_session, tenant_id=tenant_id, ma_session_id="origin-session"
+    )
+    assert origin is not None and origin.hold == hold
 
 
 @pytest.mark.parametrize("during_lock", [False, True])

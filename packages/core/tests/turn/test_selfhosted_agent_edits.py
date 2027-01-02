@@ -24,6 +24,7 @@ from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import UPDATE_LEASE_TTL, prepare_selfhosted
+from daimon.core.turn_hold import TurnHold
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, ThreadRef
@@ -394,6 +395,46 @@ async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_change
     else:
         assert archives[after] == notes_archive()
         assert "question 1" in framing(second)
+
+
+async def test_a_hold_change_replaces_the_selfhosted_conversation_and_carries_nothing(thread):
+    """The same hold keeps the conversation through an edit; another, or one its binding never
+    recorded, starts over with neither the words nor the working files."""
+    archives = workspace_route(thread)
+    asked = thread.request
+
+    def under(client: bool) -> None:
+        hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=client)
+        thread.request = replace(thread.request, admission=replace(asked.admission, hold=hold))
+
+    under(False)
+    await thread.run(await thread.prepare())
+    before = (await thread.binding()).native_refs
+    archives[before["session"]] = notes_archive()
+    thread.edit_agent(system="edited instructions")
+    assert (await thread.prepare()).continuity.state == "continued"
+    edited = (await thread.binding()).native_refs
+    assert edited["session"] == before["session"]
+
+    under(True)
+    crossed = await thread.prepare()
+    after = await thread.binding()
+    assert crossed.continuity.applied == ("credential_hold",)
+    assert after.native_refs["session"] != before["session"]
+    assert crossed.continuity.clean_start and framing(crossed) == ""
+    assert after.native_refs["session"] not in archives, "the files stay with the old hold"
+    assert edited["credential_hold"] == before["credential_hold"] == "slack:C-SYN-1:member"
+    assert after.native_refs["credential_hold"] == "slack:C-SYN-1:client"
+
+    refs = {k: v for k, v in after.native_refs.items() if k != "credential_hold"}
+    await thread.store.put_binding(
+        after.model_copy(update={"native_refs": refs, "generation": after.generation + 1}),
+        expected_generation=after.generation,
+    )
+    once = await thread.prepare()
+    assert once.continuity.clean_start and once.continuity.applied == ("credential_hold",)
+    await thread.run(once)
+    assert (await thread.prepare()).continuity.state == "continued", "the new one records its hold"
 
 
 async def test_a_model_change_in_a_room_that_changed_space_leaves_the_conversation_behind(thread):

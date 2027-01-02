@@ -24,7 +24,7 @@ from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.turn.admission import reauthorize, require_prepared_settings
 from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
-from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.binding_origin import HOLD_REF, binding_origin
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -35,6 +35,7 @@ from daimon.core.turn.gemini import (
     gemini_turn_scope,
 )
 from daimon.core.turn.gemini_state import HoldSettlement, interaction_of
+from daimon.core.turn.origin_now import credential_hold_record, origin_now
 from daimon.core.turn.prepare import (
     CONTINUED,
     ContinuityOutcome,
@@ -64,7 +65,6 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -402,6 +402,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **session.binding.native_refs,
                     "answers": admission.agent.id,
                     **({CONTAINED_REF: "1"} if check is not None else {}),
+                    HOLD_REF: credential_hold_record(admission),
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
@@ -428,7 +429,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
-            now_origin=Origin(agent=admission.agent.id, space=request.space_binding),
+            now_origin=origin_now(admission, request.space_binding),
             continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,
@@ -443,7 +444,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         return replacement.binding, replacement.continuity
 
-    now_origin = Origin(agent=admission.agent.id, space=request.space_binding)
+    now_origin = origin_now(admission, request.space_binding)
     answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None

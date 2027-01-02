@@ -29,7 +29,8 @@ from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn.replace_binding import HeldFiles, OldSession, replace_binding
 from daimon.core.turn.runtimes import hosted_backend
-from daimon.core.who_answers import Origin
+from daimon.core.turn_hold import TurnHold
+from daimon.core.who_answers import NO_HOLD, Origin
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ResourceRef
@@ -103,6 +104,7 @@ async def _request(
     space_binding: str | None = None,
     answering_agent: str = "agent-a",
     answer_source: str = "space",
+    hold: TurnHold | None = None,
 ) -> ProviderPreparationRequest:
     """A preparation into `target`; `rows` are the thread's session rows, newest last."""
     backend = backend if backend is not None else _Backend()
@@ -141,7 +143,10 @@ async def _request(
                     update(ThreadSession)
                     .where(ThreadSession.id == mapped.id)
                     .values(
-                        effective_config={"space_binding": source.effective_config.space_binding}
+                        effective_config={
+                            "space_binding": source.effective_config.space_binding,
+                            "mcp_hold": None,
+                        }
                     )
                 )
 
@@ -165,6 +170,8 @@ async def _request(
         ),
         admission=SimpleNamespace(
             agent=SimpleNamespace(id=answering_agent),
+            shared_owner=None,
+            hold=hold,
             backend_revision=None
             if target == MA
             else await store.put_config_revision(_revision(target, 2)),
@@ -206,6 +213,7 @@ async def _move(
     predecessor_space: str | None = None,
     answering_agent: str = "agent-a",
     answer_source: str = "space",
+    hold: TurnHold | None = None,
 ) -> CarriedOver | None:
     rows = [_row(ma_row_at, space_binding=predecessor_space)] if ma_row_at is not None else []
     request = await _request(
@@ -218,6 +226,7 @@ async def _move(
         space_binding=space_binding,
         answering_agent=answering_agent,
         answer_source=answer_source,
+        hold=hold,
     )
     return await carry_on_adoption(
         request,
@@ -235,6 +244,7 @@ async def _released(
     space_binding: str | None = None,
     legacy_answer: bool = False,
     answering_agent: str = "agent-a",
+    hold: str | None = NO_HOLD,
 ) -> None:
     revision = await store.put_config_revision(_revision(profile, 1))
     old = _old_binding(
@@ -243,6 +253,7 @@ async def _released(
         {
             "session": "old-session",
             "account_scope": "scope-1",
+            **({"credential_hold": hold} if hold is not None else {}),
             **({} if legacy_answer else {"answers": answering_agent}),
             **({"space_binding": space_binding} if space_binding is not None else {}),
         },
@@ -347,7 +358,7 @@ async def test_live_shared_claude_binding_carries_to_each_host_for_its_recorded_
         now=RELEASED_AT,
         model_id="model-1",
         agent_name="Daimon",
-        now_origin=Origin(agent="agent-a", space=None),
+        now_origin=Origin(agent="agent-a", space=None, hold=NO_HOLD),
         continuity_decision=ContinuityDecision("space", True),
         sessions=db_session_factory,
         tenant_id=request.tenant_id,
@@ -446,6 +457,28 @@ async def test_provider_move_respects_the_recorded_room_space(
         assert carried.continuity.clean_start
         assert carried.continuity.session_state().lost
         assert not carried.continuity.user_prefix and not carried.mounts
+
+
+@pytest.mark.parametrize(
+    ("recorded", "carries"),
+    [("slack:c:member", True), ("slack:c:client", False), (NO_HOLD, False), (None, False)],
+)
+@pytest.mark.parametrize("source", sorted(HOSTS))
+async def test_provider_move_keeps_the_recorded_hold_and_carries_only_under_it(
+    monkeypatch: pytest.MonkeyPatch, source: str, recorded: str | None, carries: bool
+) -> None:
+    """The hold survives the release and the predecessor read, so the next provider sees it."""
+    store = MemoryStateStore()
+    await _released(store, source, hold=recorded)
+    member = TurnHold("slack", "c", False)
+    request = await _request(monkeypatch, store, target=MA, rows=[], hold=member)
+    predecessor = await carry_over.thread_predecessor(request, store, SLOT)
+    assert predecessor is not None
+    assert predecessor.native_refs.get("credential_hold") == recorded
+    carried = await _move(monkeypatch, store, source=source, target=MA, ma_row_at=None, hold=member)
+    assert carried is not None
+    assert ("What is the answer?" in carried.continuity.user_prefix) is carries
+    assert carried.continuity.clean_start is not carries
 
 
 @pytest.mark.parametrize("target", [p for p in PROFILES if p != "openai.persistent_workspace"])
@@ -771,7 +804,11 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
 ) -> None:
     """An old session of another provider or account is read by its own reader, so its
     conversation carries and it can be archived; a readable one is used as is."""
-    old = _old_binding("gemini.inline_reuse", 1, {"session": "old-session", "answers": "agt"})
+    old = _old_binding(
+        "gemini.inline_reuse",
+        1,
+        {"session": "old-session", "answers": "agt", "credential_hold": NO_HOLD},
+    )
     read = OldSession(binding=old, ref=_ref(old), backend=_Backend())  # pyright: ignore[reportArgumentType]
     calls: list[str] = []
 
@@ -785,7 +822,9 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
         SimpleNamespace(
             tenant_id=uuid.UUID(int=1),
             deps=SimpleNamespace(sessionmaker=None),
-            admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
+            admission=SimpleNamespace(
+                agent=SimpleNamespace(id="agt"), shared_owner=None, hold=None
+            ),
             space_binding=None,
             continuity=ContinuityDecision("space", True),
         ),

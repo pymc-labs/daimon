@@ -39,6 +39,7 @@ from mux.contracts.config import ConfigRevision
 from ..test_agent_backend import owned as owned
 from ..test_signed_evidence import certified_room as certified_room
 from .conftest import statement_counts
+from .hold_race_support import refuses_a_hold_that_changes_once_the_runtime_is_built
 from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params, isolated_tools_of
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_full_source import CUSTOM, UNSEEDED_BUILT_INS, default_skill_bundles
@@ -1885,3 +1886,26 @@ async def test_a_contained_run_is_refused_before_its_copy_is_made(template: Any)
     assert (wire.requests, asked) == ([], [])
     assert await pinned(request) is not None
     assert [call for call in wire.requests if call.method == "POST"], "an ordinary turn's"
+
+
+@pytest.mark.parametrize("switched_request", [{**PARAMS, "platform": "discord"}], indirect=True)
+@pytest.mark.parametrize("template", ["gpt-6-luna"], indirect=True)
+async def test_an_openai_conversation_records_the_hold_its_credential_was_minted_with(
+    template, monkeypatch
+):
+    from daimon.core.mcp_hold import HOLD_CLAIM
+    from daimon.core.turn import openai_host
+
+    request, _, wire, _ = template
+    # A guest's turn asks before it publishes, which these providers do through a card.
+    settings = (request.deps.settings or bare_settings()).model_copy(
+        update={"features": {"host_call_gate": "on"}}
+    )
+    request = replace(request, deps=replace(request.deps, settings=settings))
+    prepared = await refuses_a_hold_that_changes_once_the_runtime_is_built(
+        request, openai_host, monkeypatch
+    )
+    assert len(wire.posts) == 1, "only the second preparation made a conversation"
+    claims = jwt.decode(bearer(wire.vault_credential["auth"]), options={"verify_signature": False})
+    assert claims[HOLD_CLAIM]["client"] is True, claims[HOLD_CLAIM]
+    assert prepared.admission.hold is not None and prepared.admission.hold.client

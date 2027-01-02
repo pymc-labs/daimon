@@ -29,7 +29,8 @@ from daimon.core.media.files import MAX_FILES
 from daimon.core.mux_backend import TurnRuntime, managed_agents, resource_ref
 from daimon.core.stores.thread_sessions import claude_session_origin, get_thread_session_at
 from daimon.core.turn.admission import Admission
-from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.binding_origin import HOLD_REF, binding_origin
+from daimon.core.turn.origin_now import origin_now
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn.replace_binding import (
@@ -43,7 +44,6 @@ from daimon.core.turn.replace_binding import (
     read_turns,
 )
 from daimon.core.turn.runtimes import ScopedTurnRuntimes, hosted_backend
-from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, PageRequest, Scope
 from mux.contracts.resources import ProviderBinding, ResourceBinding
@@ -150,7 +150,7 @@ async def thread_predecessor(
                         ),
                     }
                     if refs.get("profile") == MANAGED_AGENTS.profile_id
-                    else {k: refs[k] for k in ("space_binding", "answers") if k in refs}
+                    else {k: refs[k] for k in ("space_binding", "answers", HOLD_REF) if k in refs}
                 ),
             }
         )
@@ -271,7 +271,7 @@ async def replaced_session(
         binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
     )
     if not request.continuity.permits(
-        binding, source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+        binding, source, origin_now(request.admission, request.space_binding)
     ):
         return OldSession(binding=binding, ref=None, backend=None)
     return own if own is not None else await _old_session(request, store, binding)
@@ -353,7 +353,7 @@ async def carry_over(
         predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
     )
     if not request.continuity.permits(
-        predecessor, source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+        predecessor, source, origin_now(request.admission, request.space_binding)
     ):
         return CarriedOver(
             continuity=ContinuityOutcome(
@@ -363,7 +363,7 @@ async def carry_over(
             ),
             space_binding=request.space_binding,
             answer_changed=request.continuity.changed_agent(
-                source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+                source, origin_now(request.admission, request.space_binding)
             ),
         )
     old = await _old_session(request, store, predecessor)
@@ -433,7 +433,7 @@ async def carry_on_adoption(
     source = await binding_origin(
         predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
     )
-    now = Origin(agent=request.admission.agent.id, space=request.space_binding)
+    now = origin_now(request.admission, request.space_binding)
     answer_changed = request.continuity.changed_agent(source, now)
     if not request.continuity.permits(predecessor, source, now):
         return CarriedOver(

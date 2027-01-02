@@ -1422,3 +1422,58 @@ async def test_dm_source_sealed_during_replacement_is_not_a_preparation_failure(
     with pytest.raises(DmSourceSealedError):
         await bind(from_dm(moved), seal_source_during_transfer)
     assert transport.creates == before
+
+
+@pytest.mark.parametrize(
+    ("lands", "reason"),
+    [("while the work is fetched", "credential_hold"), ("right before the create", "seal")],
+)
+async def test_a_hold_changed_after_the_carry_was_decided_refuses_the_successor(
+    db_session, db_committing_engine, monkeypatch, lands, reason
+):
+    """The requester is marked foreign once the member's work was let into the successor. No
+    session gets that work under the guest's hold; the next turn starts clean under it."""
+    from daimon.core.turn import prepare
+
+    tenant, _, factory, transport, _, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    await bind(admitted())
+    moved = _agent(model_id="claude-opus-4-6")
+    _register(transport.state, moved)
+    changed = []
+
+    async def change():
+        if not changed:
+            changed.append(lands)
+            await _mark_foreign(factory, tenant)
+
+    async def transfer(**kwargs):
+        if lands == "while the work is fetched":
+            await change()
+        return PreparedReplacement(
+            extra_resources=(),
+            transfer_file_id=None,
+            transfer_kind="transcript",
+            user_prefix="previous work",
+        )
+
+    original = prepare.agent_key_file
+
+    async def key_file(*args, **kwargs):
+        found = await original(*args, **kwargs)
+        if lands == "right before the create":
+            await change()
+        return found
+
+    monkeypatch.setattr(prepare, "agent_key_file", key_file)
+    before = transport.creates
+    with pytest.raises(SessionBusyError) as busy:
+        await bind(admitted(moved), transfer)
+    assert busy.value.pending_reasons == (reason,)
+    assert transport.creates == before
+
+    again = await bind(admitted(moved), transfer)
+    assert transport.creates == before + 1
+    assert again.snapshot.mcp_hold == "discord:vault:client"
+    assert again.continuity.clean_start and "previous work" not in again.continuity.user_prefix

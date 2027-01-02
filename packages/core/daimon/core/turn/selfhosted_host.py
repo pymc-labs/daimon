@@ -42,7 +42,7 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.thread_release import settle_release
 from daimon.core.turn.admission import reauthorize, require_prepared_settings
-from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.binding_origin import HOLD_REF, binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
@@ -55,6 +55,7 @@ from daimon.core.turn.hosted_io import SelfHostedTurnIO
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnCodecRequest, TurnIO
 from daimon.core.turn.isolated_chat import isolated_chat
+from daimon.core.turn.origin_now import credential_hold_record, origin_now
 from daimon.core.turn.persistence import current_persistence
 from daimon.core.turn.prepare import (
     CONTINUED,
@@ -85,7 +86,6 @@ from daimon.core.turn.selfhosted_state import (
 )
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -565,6 +565,7 @@ async def _advance_binding(
                     "model": runtime.model,
                     "plan_digest": digest,
                     ANSWERS_REF: request.admission.agent.id,
+                    HOLD_REF: credential_hold_record(request.admission),
                 },
             }
         )
@@ -789,6 +790,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "model": runtime.model,
                 "plan_digest": digest,
                 ANSWERS_REF: current.agent.id,
+                HOLD_REF: credential_hold_record(current),
                 **(
                     {"space_binding": request.space_binding}
                     if request.space_binding is not None
@@ -875,7 +877,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            now_origin=Origin(agent=current.agent.id, space=request.space_binding),
+            now_origin=origin_now(current, request.space_binding),
             continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,
@@ -895,7 +897,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             ),
         )
 
-    now_origin = Origin(agent=current.agent.id, space=request.space_binding)
+    now_origin = origin_now(current, request.space_binding)
     answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None

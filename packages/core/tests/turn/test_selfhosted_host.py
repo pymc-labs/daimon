@@ -49,7 +49,8 @@ from mux.state.store import StateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 from ._room_grant import with_room_grant
-from .conformance_support import ACCOUNT, TENANT, admission
+from .conformance_support import ACCOUNT, TENANT, admission, patch_hosted
+from .hold_race_support import refuses_a_hold_that_changes_once_the_runtime_is_built
 from .test_provider_dispatch import SCOPE
 
 
@@ -105,7 +106,9 @@ class Wire:
             after = int(
                 request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
             )
-            events = [e for e in self.events if e["seq"] > after]
+            # As the harness does: each session has its own log, numbered from 1.
+            session_id = request.url.path.split("/")[3]
+            events = [e for e in self._log(session_id) if e["seq"] > after]
             self.served.extend(e["seq"] for e in events)
             return httpx.Response(200, json={"events": events, "complete": True})
         body = json.loads(request.content)
@@ -152,7 +155,7 @@ class Wire:
             for kind, data in events:
                 self.events.append(
                     dict(
-                        seq=len(self.events) + 1,
+                        seq=len(self._log(body["session_id"])) + 1,
                         session_id=body["session_id"],
                         turn_id=body["turn_id"],
                         at=datetime.now(UTC).isoformat(),
@@ -161,6 +164,9 @@ class Wire:
                     )
                 )
         return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
+
+    def _log(self, session_id):
+        return [e for e in self.events if e["session_id"] == session_id]
 
 
 def append_message_deltas(wire, count):
@@ -3864,3 +3870,54 @@ async def test_an_ordinary_selfhosted_preparation_reads_and_writes_what_it_did(c
     request, *_ = composed
     counts = await statement_counts(request, lambda: prepare_selfhosted(request))
     assert counts == {"fresh": (8, 4), "reused": (6, 1), "released": (23, 7)}
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_selfhosted_conversation_records_the_hold_its_credential_is_made_with(
+    composed, monkeypatch
+):
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.testing.factories import make_account
+    from mux.contracts.extensions import ExtensionConfig
+
+    request, wire, _, _ = composed
+    runtime = request.deps.turn_runtimes[PROFILE]
+    deps = replace(request.deps, turn_runtimes={}, turn_runtime_factory=lambda _: runtime)
+    async with request.deps.sessionmaker.begin() as db:
+        tenant = await get_tenant(db, TENANT)
+        await make_account(db, tenant=tenant, id=ACCOUNT)
+    environment = await SelfHostedEnvironments(request.deps.sessionmaker).create(
+        SCOPE,
+        EnvironmentSpec(
+            name="test",
+            execution="self_hosted",
+            native_config=ExtensionConfig(
+                namespace="selfhosted.environment",
+                version=1,
+                value={
+                    "harness_url": "https://harness",
+                    "auth_mode": "bearer_env",
+                    "auth_ref": "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+                },
+            ),
+        ),
+        key="hold-race",
+    )
+    setup = SelfHostedSetupRow(
+        tenant_id=TENANT,
+        environment_id=environment.ref.id,
+        agent_id="native-agent",
+        harness_origin="https://harness",
+        auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+        default_model="gpt-6-luna",
+    )
+    async with request.deps.sessionmaker.begin() as db:
+        await selfhosted_catalog.upsert_setup(db, setup)
+    patch_hosted(monkeypatch, PROFILE, prepare_runtime=None)  # the composed one needs no setup
+    await refuses_a_hold_that_changes_once_the_runtime_is_built(
+        replace(request, deps=deps), selfhosted_host, monkeypatch
+    )
+    assert wire.posts == 0, "nothing is sent while preparing"

@@ -148,6 +148,7 @@ from daimon.core.turn.errors import (
     SessionAgentMismatch,
     SessionBusyError,
 )
+from daimon.core.turn.origin_now import credential_hold, origin_now
 from daimon.core.turn.posture import UsageRecorder
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
@@ -168,9 +169,10 @@ SeedCarryOver = Callable[[str], Awaitable[ContinuityOutcome]]
 """Carries a thread's earlier provider into the session just created, by its id."""
 FoundCarryOver = tuple[SeedCarryOver, str | None]
 """The seed and the predecessor's recorded Space, carried together."""
-FindCarryOver = Callable[[str | None], Awaitable[FoundCarryOver | None]]
+FindCarryOver = Callable[[str | None, Admission], Awaitable[FoundCarryOver | None]]
 """What a new session should carry over, found before it is created: once its row
-commits it is the thread's newest, and the earlier session is no longer found."""
+commits it is the thread's newest, and the earlier session is no longer found. Given the
+Space and the admission the session is created with, decided under the preparation lock."""
 
 
 def _leaves_memory_store(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
@@ -467,7 +469,7 @@ async def _run_replacement(
             transfer is not None
             and recorded is not None
             and not fresh_start
-            and may_carry(source, Origin(agent=admission.agent.id, space=desired.space_binding))
+            and may_carry(source, origin_now(admission, desired.space_binding))
         ):
             stage = "checkpoint"
             await _advance(deps, preparation.id, "checkpointed", now)
@@ -577,7 +579,7 @@ async def _run_replacement(
             replacement,
             row.ma_session_id,
             source=source,
-            now=Origin(agent=admission.agent.id, space=desired.space_binding),
+            now=origin_now(admission, desired.space_binding),
         ),
     )
 
@@ -926,7 +928,7 @@ async def _prepare_session_for_turn_locked(
 
         if row is None:
             found = (
-                await find_carry_over(space_binding)
+                await find_carry_over(space_binding, admission)
                 if find_carry_over is not None and not admission.relay_scoped
                 else None
             )
@@ -1081,7 +1083,7 @@ async def _prepare_session_for_turn_locked(
             system_override=built_with.system(admission.agent.system, platform),
             identity=built_with,
             # A shared thread's session mounts no caller credential, so no hold.
-            mcp_hold=hold_key(admission.hold) if admission.shared_owner is None else None,
+            mcp_hold=hold_key(credential_hold(admission)),
             # A held place's memory is its channel's, shared thread or not.
             memory_hold=admission.hold,
             model_effort=admission.model_effort,
@@ -1091,7 +1093,7 @@ async def _prepare_session_for_turn_locked(
             recorded.space_binding if recorded is not None else None, space_binding
         ).value
         found = (
-            await find_carry_over(observed_space)
+            await find_carry_over(observed_space, admission)
             if fresh_start
             and not changed_agent
             and not admission.relay_scoped
@@ -1359,7 +1361,7 @@ async def _prepare_session_for_turn_locked(
                     get_repo_memory_settings(deps).legacy_servers
                 ),
                 session_kind=session_kind(deps, admission, tenant_id=tenant_id, platform=platform),
-                hold=admission.hold if admission.shared_owner is None else None,
+                hold=credential_hold(admission),
                 slack_turn_context_id=admission.slack_turn_context_id,
             )
 

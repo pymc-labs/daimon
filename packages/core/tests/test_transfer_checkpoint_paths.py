@@ -30,6 +30,7 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.binding import prepared_persistence
 from daimon.core.turn.persistence import TurnPersistence, current_persistence
 from daimon.core.turn.prepare import PreparedTurn, bind_session_impl
+from daimon.core.turn_hold import TurnHold
 from daimon.core.workspace_transfer import FullHandoff
 from daimon.testing.factories import make_account, make_tenant
 from mux.state.memory import MemoryStateStore
@@ -91,10 +92,11 @@ async def _bind(
     tenant_id: uuid.UUID,
     account: Any,
     thread_id: str,
+    hold: TurnHold | None = None,
 ) -> PreparedTurn:
     return await bind_session_impl(
         deps,
-        _admission(account=account, agent=agent),
+        replace(_admission(account=account, agent=agent), hold=hold),
         tenant_id=tenant_id,
         platform="discord",
         external_user_id="user-1",
@@ -121,10 +123,18 @@ async def _open_unrelated_turn(deps: Any, *, tenant_id: uuid.UUID, account: Any)
 
 
 async def _worth_checkpointing_thread(
-    transport: _Transport, deps: Any, *, tenant_id: uuid.UUID, account: Any, thread_id: str
+    transport: _Transport,
+    deps: Any,
+    *,
+    tenant_id: uuid.UUID,
+    account: Any,
+    thread_id: str,
+    hold: TurnHold | None = None,
 ) -> PreparedTurn:
     """Bind a thread's first session and give it a conversation worth handing over."""
-    first = await _bind(deps, _agent(), tenant_id=tenant_id, account=account, thread_id=thread_id)
+    first = await _bind(
+        deps, _agent(), tenant_id=tenant_id, account=account, thread_id=thread_id, hold=hold
+    )
     _seed_conversation(transport.state, first.ma_session_id, with_reply=True)
     _script_checkpoint_reply(
         transport.state, first.ma_session_id, "-rw-r--r-- 1 root root 42 h.tgz"
@@ -169,6 +179,70 @@ async def test_chat_preparation_runs_the_checkpoint_turn_on_the_selected_path(
     assert sent_to_old == [first.ma_session_id], "the checkpoint executed the OLD session"
     turn_io_used.assert_ran()
     assert len(turn_io_used.classes) == 1
+
+
+_MEMBER = TurnHold("discord", "room", client=False)
+_CLIENT = TurnHold("discord", "room", client=True)
+_RELAY = TurnHold("discord", "room", client=False, relay=True)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(_MEMBER, _MEMBER, id="same-hold"),
+        pytest.param(None, None, id="no-hold"),
+        pytest.param(_MEMBER, _CLIENT, id="member-then-client"),
+        pytest.param(_CLIENT, _MEMBER, id="client-then-member"),
+        pytest.param(None, _MEMBER, id="none-then-member"),
+        pytest.param(_MEMBER, None, id="member-then-none"),
+        pytest.param(_RELAY, _MEMBER, id="relay-then-plain"),
+    ],
+)
+async def test_a_conversation_is_handed_over_only_under_the_hold_it_was_made_under(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+    monkeypatch: pytest.MonkeyPatch,
+    before: TurnHold | None,
+    after: TurnHold | None,
+) -> None:
+    """The model changes too, so every row replaces the session: only the hold decides whether
+    the old one runs a checkpoint and its work reaches the successor."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    spy = _TransferSpy(transport)
+    spy.install(monkeypatch)
+    first = await _worth_checkpointing_thread(
+        transport, deps, tenant_id=tenant.id, account=account, thread_id="thread-1", hold=before
+    )
+    moved = _agent(model_id="claude-opus-5")
+    _register(transport.state, moved)
+    second = await _bind(
+        deps, moved, tenant_id=tenant.id, account=account, thread_id="thread-1", hold=after
+    )
+
+    assert second.ma_session_id != first.ma_session_id
+    mounted = [
+        resource
+        for resource in transport.state.resources.get(second.ma_session_id, [])
+        if resource.type == "file"
+    ]
+    sent_to_old = [sid for sid, _ in transport.state.sent_batches]
+    continuity = second.continuity
+    if before == after:
+        assert sent_to_old == [first.ma_session_id] and len(mounted) == 1
+        assert continuity.transfer_kind == "full" and not continuity.clean_start
+        return
+    assert "credential_hold" in continuity.applied
+    assert spy.calls == [] and turn_io_used.classes == []
+    assert sent_to_old == [], "no checkpoint turn is sent to the old session"
+    assert mounted == [], "no file of the old session is mounted"
+    assert continuity.clean_start and continuity.transfer_kind is None
+    assert continuity.user_prefix == "" and continuity.system_blocks == ()
+    assert not continuity.has_previous_session
 
 
 async def test_a_checkpoint_started_inside_another_turn_does_not_inherit_its_persistence(

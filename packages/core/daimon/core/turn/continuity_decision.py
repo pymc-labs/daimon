@@ -11,7 +11,7 @@ from daimon.core.session_compat import (
     ReuseAsIs,
     space_binding_changed,
 )
-from daimon.core.who_answers import Origin, may_carry
+from daimon.core.who_answers import Origin, may_carry, same_hold
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import CONVERSATION_ONLY, INLINE_REUSE, PERSISTENT_WORKSPACE
 
@@ -28,6 +28,8 @@ class ContinuityDecision:
     room_answer: bool
 
     def permits(self, binding: ProviderBinding, source: Origin | None, now: Origin) -> bool:
+        if not same_hold(source, now):
+            return False
         if not self.room_answer:
             return not space_binding_changed(source.space if source else None, now.space)
         if binding.profile in _UNSTAMPED_HOSTS and (source is None or source.agent is None):
@@ -52,9 +54,12 @@ class ContinuityDecision:
         now: Origin,
     ) -> CompatibilityDecision:
         """Keep the host's compatibility reasons when continuity requires a fresh session."""
-        if not self.room_answer or self.permits(binding, source, now):
+        held_alike = same_hold(source, now)
+        if held_alike and (not self.room_answer or self.permits(binding, source, now)):
             return base
         reasons = () if isinstance(base, ReuseAsIs) else base.reasons
         if self.changed_agent(source, now) and "agent_identity" not in reasons:
             reasons = (*reasons, "agent_identity")
+        if not held_alike and "credential_hold" not in reasons:
+            reasons = (*reasons, "credential_hold")
         return ReplaceSession(reasons=reasons)

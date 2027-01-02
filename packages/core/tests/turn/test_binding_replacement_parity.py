@@ -30,7 +30,7 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
 )
-from daimon.core.who_answers import Origin
+from daimon.core.who_answers import NO_HOLD, HoldRecord, Origin
 from daimon.testing.factories import make_tenant
 from mux.contracts.events import (
     AgentMessagePayload,
@@ -47,6 +47,8 @@ from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
 from mux.state.store import ERA_REF
+
+from tests.test_session_compat import make_snapshot  # pyright: ignore[reportMissingTypeStubs]
 
 SCOPE = Scope(tenant_id="t", account_id="a", principal_id="daimon", authorization_id="turn")
 THREAD = ThreadRef(
@@ -80,20 +82,51 @@ def test_one_continuity_decision_covers_recorded_and_unstamped_hosted_work(
         generation=1,
         config_revision=1,
     )
-    now = Origin("agent-a", None)
+    now = Origin("agent-a", None, NO_HOLD)
     room_space = ContinuityDecision("space", True)
     room_place = ContinuityDecision("place", True)
     supplied = ContinuityDecision("explicit", False)
     private = ContinuityDecision("place", False)
-    assert room_space.permits(binding, Origin("agent-a", None), now)
-    assert not room_space.permits(binding, Origin("agent-b", None), now)
-    assert not room_space.permits(binding, Origin(None, None), now)
-    assert room_place.permits(binding, Origin(None, None), now) is (
+    assert room_space.permits(binding, Origin("agent-a", None, NO_HOLD), now)
+    assert not room_space.permits(binding, Origin("agent-b", None, NO_HOLD), now)
+    assert not room_space.permits(binding, Origin(None, None, NO_HOLD), now)
+    assert room_place.permits(binding, Origin(None, None, NO_HOLD), now) is (
         profile
         in {"openai.persistent_workspace", "openai.conversation_only", "gemini.inline_reuse"}
     )
-    assert supplied.permits(binding, Origin(None, None), now)
-    assert private.permits(binding, Origin(None, None), now)
+    assert supplied.permits(binding, Origin(None, None, NO_HOLD), now)
+    assert private.permits(binding, Origin(None, None, NO_HOLD), now)
+
+
+@pytest.mark.parametrize("decision", ["place", "space", "explicit", "private"])
+@pytest.mark.parametrize("profile", sorted({"openai.conversation_only", "gemini.inline_reuse"}))
+@pytest.mark.parametrize("source", ["discord:room:member", None])
+def test_a_hold_change_replaces_a_hosted_conversation_on_every_path(
+    decision: str, profile: str, source: str | None
+) -> None:
+    """The hold is asked before the two answers that never compare the responder: a private
+    chat's, and an unstamped binding's."""
+    chosen = {
+        "place": ContinuityDecision("place", True),
+        "space": ContinuityDecision("space", True),
+        "explicit": ContinuityDecision("explicit", False),
+        "private": ContinuityDecision("place", False),
+    }[decision]
+    binding = _binding(_facts(profile))
+    now = Origin("agent-1", None, HoldRecord("discord:room:client"))
+    for agent in ("agent-1", None):
+        recorded = Origin(agent, None, None if source is None else HoldRecord(source))
+        assert not chosen.permits(binding, recorded, now)
+        for base, reasons in (
+            (ReuseAsIs(), ("credential_hold",)),
+            (UpdateInPlace(ops=(), reasons=("tools",)), ("tools", "credential_hold")),
+        ):
+            assert chosen.select_replacement(base, binding, recorded, now) == ReplaceSession(
+                reasons=reasons  # pyright: ignore[reportArgumentType]
+            )
+    alike = Origin("agent-1", None, now.hold)
+    assert chosen.permits(binding, alike, now)
+    assert chosen.select_replacement(ReuseAsIs(), binding, alike, now) == ReuseAsIs()
 
 
 def test_fresh_room_replacement_keeps_all_main_reasons() -> None:
@@ -110,7 +143,7 @@ def test_fresh_room_replacement_keeps_all_main_reasons() -> None:
     decision = ContinuityDecision("place", True)
     assert (
         decision.select_replacement(
-            base, binding, Origin(None, "north"), Origin("agent-a", "south")
+            base, binding, Origin(None, "north", NO_HOLD), Origin("agent-a", "south", NO_HOLD)
         )
         == base
     )
@@ -130,6 +163,7 @@ async def test_live_first_provider_binding_uses_its_session_row_before_any_file_
             account_id=UUID(int=1),
             ma_session_id="old-session",
             ma_agent_id=responder,
+            effective_config=make_snapshot(),
         )
     binding = ProviderBinding(
         id="live-shared",
@@ -158,7 +192,9 @@ async def test_live_first_provider_binding_uses_its_session_row_before_any_file_
     request = SimpleNamespace(
         tenant_id=tenant.id,
         deps=SimpleNamespace(sessionmaker=db_session_factory),
-        admission=SimpleNamespace(agent=SimpleNamespace(id="agent-1")),
+        admission=SimpleNamespace(
+            agent=SimpleNamespace(id="agent-1"), shared_owner=None, hold=None
+        ),
         space_binding=None,
         continuity=ContinuityDecision("space", True),
     )
@@ -318,6 +354,7 @@ def _binding(facts: BindingFacts) -> ProviderBinding:
             "session": "old-session",
             "agent": facts.agent,
             "answers": "agent-1",
+            "credential_hold": NO_HOLD,
             "account_scope": facts.account_scope,
             "model": facts.model,
             "plan_digest": facts.plan_digest,
@@ -332,7 +369,7 @@ def _binding(facts: BindingFacts) -> ProviderBinding:
 def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) -> None:
     recorded = _facts(profile)
     binding = _binding(recorded)
-    origin = Origin(agent="agent-1", space=None)
+    origin = Origin(agent="agent-1", space=None, hold=NO_HOLD)
     assert recorded_facts(binding, source=origin).space_binding is None
     assert (
         binding_decision(
@@ -343,7 +380,7 @@ def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) ->
     north = binding.model_copy(
         update={"native_refs": {**binding.native_refs, "space_binding": "north"}}
     )
-    north_origin = Origin(agent="agent-1", space="north")
+    north_origin = Origin(agent="agent-1", space="north", hold=NO_HOLD)
     assert recorded_facts(north, source=north_origin).space_binding == "north"
     assert isinstance(
         binding_decision(
@@ -366,7 +403,7 @@ async def test_every_binding_field_change_continues_without_raising(
 ) -> None:
     recorded = _facts(profile)
     old = _binding(recorded)
-    assert recorded_facts(old, source=Origin(agent="agent-1", space=None)) == recorded
+    assert recorded_facts(old, source=Origin(agent="agent-1", space=None, hold=NO_HOLD)) == recorded
     decision = binding_decision(recorded, _changed(recorded, name), updatable=_updatable(profile))
     if name in _updatable(profile):
         assert isinstance(decision, UpdateInPlace)
@@ -403,7 +440,7 @@ async def test_every_binding_field_change_continues_without_raising(
         now=datetime.now(UTC),
         model_id="gpt-5",
         agent_name="Daimon",
-        now_origin=Origin(agent="agent-1", space=recorded.space_binding),
+        now_origin=Origin(agent="agent-1", space=recorded.space_binding, hold=NO_HOLD),
         continuity_decision=ContinuityDecision("space", True),
     )
     assert created == [f":g{stored.generation}"]
@@ -464,7 +501,7 @@ async def test_an_unstamped_space_replacement_lists_no_old_conversation_or_files
         now=datetime.now(UTC),
         model_id="model",
         agent_name="Daimon",
-        now_origin=Origin("agent-1", None),
+        now_origin=Origin("agent-1", None, NO_HOLD),
         continuity_decision=ContinuityDecision("space", True),
         target_artifacts=uploads,  # pyright: ignore[reportArgumentType]
     )
@@ -498,7 +535,7 @@ async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
         store=store, slot=SLOT, scope=SCOPE,
         old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
         reasons=("space_binding",), create=create, now=datetime.now(UTC),
-        model_id="gpt-5", agent_name="Daimon", now_origin=Origin(agent="agent-1", space="south"), continuity_decision=ContinuityDecision("space", True), target_artifacts=uploads,
+        model_id="gpt-5", agent_name="Daimon", now_origin=Origin(agent="agent-1", space="south", hold=NO_HOLD), continuity_decision=ContinuityDecision("space", True), target_artifacts=uploads,
     )  # fmt: skip
     assert backend.reads == 0
     assert file_reads == 0
@@ -573,7 +610,7 @@ async def test_an_old_session_that_may_hold_work_says_its_files_did_not_come_acr
         now=datetime.now(UTC),
         model_id="gemini-3.8-flash",
         agent_name="Daimon",
-        now_origin=Origin(agent="agent-1", space=None),
+        now_origin=Origin(agent="agent-1", space=None, hold=NO_HOLD),
         continuity_decision=ContinuityDecision("space", True),
     )
     continuity = replaced.continuity
@@ -603,7 +640,7 @@ async def test_unreadable_old_session_gets_the_lost_workspace_framing() -> None:
         now=datetime.now(UTC),
         model_id="gpt-5",
         agent_name="Daimon",
-        now_origin=Origin(agent="agent-1", space=None),
+        now_origin=Origin(agent="agent-1", space=None, hold=NO_HOLD),
         continuity_decision=ContinuityDecision("space", True),
     )
     assert replaced.continuity.state == "replaced_after_loss"
@@ -647,7 +684,7 @@ async def test_replacement_when_binding_lost_during_create_then_ends_the_new_ses
             now=datetime.now(UTC),
             model_id="gpt-5",
             agent_name="Daimon",
-            now_origin=Origin(agent="agent-1", space=None),
+            now_origin=Origin(agent="agent-1", space=None, hold=NO_HOLD),
             continuity_decision=ContinuityDecision("space", True),
             clock=clock,
             abandon=abandon,

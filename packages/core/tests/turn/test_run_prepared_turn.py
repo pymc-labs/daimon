@@ -747,6 +747,21 @@ async def test_a_turn_is_registered_as_running_for_exactly_the_call(
     assert deps.running_turns.count() == 0, "and unregistered once it returns"
 
 
+async def _record_no_hold(session: AsyncSession, row: ThreadSessionRow) -> None:
+    """The row's session was made under no credential hold, and says so."""
+    from daimon.core.stores.thread_sessions import record_snapshot
+
+    from tests.test_session_compat import make_snapshot
+
+    await record_snapshot(
+        session,
+        id=row.id,
+        snapshot=make_snapshot(),
+        identity_fingerprint="old",
+        mutable_fingerprint="old",
+    )
+
+
 async def test_a_dead_session_replacement_is_sealed_when_its_seal_cannot_be_read(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -763,6 +778,7 @@ async def test_a_dead_session_replacement_is_sealed_when_its_seal_cannot_be_read
         thread_id="thread-2",
         ma_session_id="sess_old",
     )
+    await _record_no_hold(db_session, row)
     await db_session.commit()
     session_bodies: list[dict[str, object]] = []
     router = _router(session_bodies=session_bodies, dead_session_ids={"sess_old"})
@@ -2582,6 +2598,7 @@ async def test_recovery_reports_a_replacement_after_loss_and_keeps_the_framing_p
         thread_id="thread-loss",
         ma_session_id="sess_old",
     )
+    await _record_no_hold(db_session, row)
     await db_session.commit()
 
     sent: list[tuple[str, list[dict[str, object]]]] = []
@@ -2682,6 +2699,7 @@ async def _recover_from_archived_session(
         thread_id=thread_id,
         ma_session_id="sess_archived",
     )
+    await _record_no_hold(db_session, row)
     await db_session.commit()
 
     sent: list[tuple[str, list[dict[str, object]]]] = []
