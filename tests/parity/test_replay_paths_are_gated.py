@@ -9,6 +9,7 @@ that replays or reclaims must call the check, or be listed here with the reason 
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
 
 from daimon.testing.source_scan import REPO_ROOT
@@ -16,25 +17,21 @@ from daimon.testing.source_scan import REPO_ROOT
 _ADAPTERS = ("discord", "slack", "teams")
 _CHECKS = {"serves_now", "_refused_now", "refused_now", "_workspace_refused"}
 
-# Functions that must call a check, by file stem and name.
-_GATED = {
-    ("bot", "_replay_missed_messages"),
-    ("bot", "_remember_served_channels"),
-    ("bot", "_list_served_guilds"),
-    ("bot", "_may_send"),
-    ("app", "catch_up_graph_messages"),
-    ("app", "handle_graph_message"),
-    ("app", "_reclaim"),
-    ("app", "_retry_unfenced"),
-    ("message_lifecycle", "may_scan"),
-    ("message_lifecycle", "replay"),
-    ("app", "on_request"),
-}
+type _PathKey = tuple[str, str, str]
 
-# Functions of the same file stem and name in another adapter, and why they need no check.
-_SAME_NAME_ONLY = {
-    ("discord", "message_lifecycle", "may_scan"): "sends nothing; each notice asks `_may_send`",
-    ("discord", "message_lifecycle", "replay"): "replays nothing; `_replay_missed_messages` does",
+# Functions that must call a check, by adapter, file stem and name.
+_GATED = {
+    ("discord", "bot", "_replay_missed_messages"),
+    ("discord", "bot", "_remember_served_channels"),
+    ("discord", "bot", "_list_served_guilds"),
+    ("discord", "bot", "_may_send"),
+    ("teams", "app", "catch_up_graph_messages"),
+    ("teams", "app", "handle_graph_message"),
+    ("teams", "app", "_reclaim"),
+    ("teams", "app", "_retry_unfenced"),
+    ("teams", "message_lifecycle", "may_scan"),
+    ("teams", "message_lifecycle", "replay"),
+    ("slack", "app", "on_request"),
 }
 
 # What starts a replay: a call to one of these names, or `on_message(..., startup_replay=...)`.
@@ -42,13 +39,15 @@ _TRIGGERS = {"reclaim", "_replay", "_start_replay"}
 
 # A function that triggers a replay and need not check, with why.
 _NEED_NOT_CHECK = {
-    ("bot", "_archive_when_idle"): "hands back a mention that already passed the way-in gate",
-    ("bot", "_resumer"): "the same, where messages are recorded",
-    ("bot", "resume"): "the same, where messages are recorded",
-    ("bot", "admit_again"): "the same, where messages are recorded",
-    ("bot", "dispatch"): "the way-in gate itself",
-    ("app", "_reclaim_rows"): "called by `_reclaim`, after its check",
-    ("app", "_recover"): "its replay entry points (_reclaim, catch-up) check",
+    ("discord", "bot", "_archive_when_idle"): (
+        "hands back a mention that already passed the way-in gate"
+    ),
+    ("discord", "bot", "_resumer"): "the same, where messages are recorded",
+    ("discord", "bot", "resume"): "the same, where messages are recorded",
+    ("discord", "bot", "admit_again"): "the same, where messages are recorded",
+    ("discord", "bot", "dispatch"): "the way-in gate itself",
+    ("teams", "app", "_reclaim_rows"): "called by `_reclaim`, after its check",
+    ("teams", "app", "_recover"): "its replay entry points (_reclaim, catch-up) check",
 }
 
 
@@ -80,36 +79,31 @@ def _starts_replay(fn: ast.AST) -> bool:
     )
 
 
-def _adapter_files() -> list[Path]:
-    return [
-        p
-        for name in _ADAPTERS
-        for p in (REPO_ROOT / "packages" / "adapters" / name / "daimon").rglob("*.py")
-    ]
+def _adapter_functions() -> Iterator[tuple[_PathKey, ast.AsyncFunctionDef | ast.FunctionDef]]:
+    for adapter in _ADAPTERS:
+        source = REPO_ROOT / "packages" / "adapters" / adapter / "daimon"
+        for path in source.rglob("*.py"):
+            for fn in _functions(path):
+                yield (adapter, path.stem, fn.name), fn
 
 
 def test_every_gated_path_calls_the_check() -> None:
-    found: set[tuple[str, str]] = set()
-    missing: list[str] = []
-    for path in _adapter_files():
-        for fn in _functions(path):
-            key = (path.stem, fn.name)
-            app = path.relative_to(REPO_ROOT / "packages" / "adapters").parts[0]
-            if key in _GATED and (app, *key) not in _SAME_NAME_ONLY:
-                found.add(key)
-                if not _called(fn) & _CHECKS:
-                    missing.append(f"{path.name}:{fn.name}")
+    found: set[_PathKey] = set()
+    missing: list[_PathKey] = []
+    for key, fn in _adapter_functions():
+        if key in _GATED:
+            found.add(key)
+            if not _called(fn) & _CHECKS:
+                missing.append(key)
     assert found == _GATED, f"a listed path moved or was renamed: {sorted(_GATED - found)}"
     assert missing == [], f"these paths no longer ask the gate: {missing}"
 
 
 def test_a_new_replay_path_cannot_skip_the_gate() -> None:
-    ungated: list[str] = []
-    for path in _adapter_files():
-        for fn in _functions(path):
-            key = (path.stem, fn.name)
-            if _starts_replay(fn) and key not in _GATED and key not in _NEED_NOT_CHECK:
-                ungated.append(f"{path.name}:{fn.name}")
+    ungated: list[_PathKey] = []
+    for key, fn in _adapter_functions():
+        if _starts_replay(fn) and key not in _GATED and key not in _NEED_NOT_CHECK:
+            ungated.append(key)
     assert ungated == [], (
         "these start a replay or reclaim without the way-in check; call `serves_now` "
         f"(Discord), `_refused_now` (Teams) or `_workspace_refused` (Slack): {ungated}"
