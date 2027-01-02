@@ -38,13 +38,28 @@ has a usable address and may still post, it tries this:
   unless the sender was told already.
 - It posts a notice about one that a running reply may or may not have read.
 
+Daimon tries not to answer a message meant for a [workflow](workflows.md) as
+chat after a restart. If it arrived during the stop, or Daimon cannot tell
+whether a workflow wants it, its sender is asked to send it again. That works if
+the workflow still listens and the person may start it. A plain answer to a
+workflow's question, without a mention, gets no such notice: the question stays
+open.
+
+Daimon cannot always know. A message whose workflow had started is answered as
+chat, or starts another workflow, if the record of it was lost and that workflow
+was switched off since. Someone can be asked to send a message again although its
+workflow started, if Daimon was cut off before it recorded that.
+
 Forms submitted in a channel or group chat are kept the same way. A notice that
 cannot be posted runs out about 10 minutes after Daimon first looked at the
-message this way, however long ago it arrived. One can appear twice: when Teams
-delivered it but did not confirm that in time, when Teams accepted it and the
-database then failed to record that, or when a process that was counted as
-stopped was still sending it. A notice about a message that only Daimon could
-see is never posted for everyone.
+message this way, however long ago it arrived.
+
+A notice can appear twice: when Teams delivered it but did not confirm that in
+time, when Teams accepted it and the database failed to record that, or when a
+process that was counted as stopped was still sending it. It can also
+come beside a card marked as interrupted, when a stop cut the reply while Teams
+was still taking its card. A notice about a message that only Daimon could see
+is never posted for everyone.
 
 A command such as `/new` that was already recorded as decided when a stop or
 crash came is neither run again nor reported. If Daimon crashes in the moment between

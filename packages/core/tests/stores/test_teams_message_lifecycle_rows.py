@@ -471,16 +471,37 @@ async def test_a_notice_for_one_person_covers_only_that_persons_messages(
 ) -> None:
     await _me(db_session)
     alone: dict[str, Any] = {"sender_only": True}
+    openly: dict[str, Any] = {}
     if written_by == "an earlier one":
         alone = {"sender_only": None, "message": WORDS | {"is_targeted": True}}
+        openly = {"sender_only": None, "message": WORDS | {"is_targeted": False}}
     if written_by == "nobody can tell":
         alone = {"sender_only": None, "message": {"kind": "channel"}}
     await _put(db_session, tenant, "1", ME, **alone)
     await _put(db_session, tenant, "2", ME)
-    await _put(db_session, tenant, "3", ME, user_id="u-2")
+    await _put(db_session, tenant, "3", ME, user_id="u-2", **openly)
     await _put(db_session, tenant, "4", ME, user_id="u-3")
     held = [await _hold(db_session, tenant, message_id) for message_id in "1234"]
     assert held == ["1", None, "3", None], "the third is open, and told everyone"
+
+
+@pytest.mark.parametrize("left", [None, "waiting", "card"])
+async def test_a_message_stored_as_ended_owes_its_notice_or_changes_nothing(
+    db_session: AsyncSession, tenant: uuid.UUID, left: str | None
+) -> None:
+    await _me(db_session)
+    if left is not None:
+        ended = {"handled": True, "ending": "card"} if left == "card" else {}
+        await _put(db_session, tenant, "1", GONE_WRITER, **ended)
+    before = (await _rows(db_session)).get("1")
+    claimed = await _claim(db_session, tenant, ended=True)
+    stored = (await _rows(db_session))["1"]
+    if left is not None:
+        assert claimed is Claim.NO and stored == before
+        return
+    assert claimed is Claim.ROW
+    assert (stored["handled"], stored["ending"], stored["shown_at"]) == (True, "failed", None)
+    assert stored["decided_at"] is not None and stored["message"] == WORDS
 
 
 async def test_a_hold_that_was_not_sent_is_owed_by_the_next_message(

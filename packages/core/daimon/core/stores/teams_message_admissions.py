@@ -234,6 +234,7 @@ async def claim_teams_message(
     mode: Mode = "reader",
     stopping: Callable[[], bool] = _never,
     unanswerable: Callable[[], bool] = _never,
+    ended: bool = False,
 ) -> Claim:
     """Admit a message once, or reclaim it from a process that exited unhandled.
 
@@ -254,6 +255,9 @@ async def claim_teams_message(
     answered beside the refusal it stands for. What a dead writer left in a channel is the
     pass's. And a writer takes no channel row here at all: its reclaim runs the message with
     the words, the age and the audience it was stored with.
+
+    `ended`: nothing may run this `message`. It is stored as failed and not told, for the pass
+    to ask its sender to send it again. One insert, so that no crash leaves it waiting.
     """
     if await session.scalar(select(Tenant.id).where(Tenant.id == tenant_id)) is None:
         return Claim.ROWLESS
@@ -267,7 +271,9 @@ async def claim_teams_message(
             conversation_id=conversation_id,
             user_id=user_id,
             owner_key=owner_key,
-            handled=message is None,
+            handled=ended or message is None,
+            ending="failed" if ended else None,
+            decided_at=func.clock_timestamp() if ended else None,
             message=message,  # None is a JSON null here and below, as in earlier releases
             sent_at=sent_at,
             kind=kind,
