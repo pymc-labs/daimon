@@ -8,17 +8,22 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.core.config import AllowedWorkspacesSettings
+from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.builders import provision_workspace
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -293,6 +298,173 @@ def _count_reads(bot: DaimonBot, monkeypatch: pytest.MonkeyPatch) -> list[float]
     # patch-ok: the real read still runs; the wrapper only counts it.
     monkeypatch.setattr(bot_module, "get_tenant_liveness", counted)
     return reads
+
+
+_ROLE, _PERSON = 940000021, 940000022
+
+
+def _user() -> dict[str, Any]:
+    return {"id": str(_PERSON), "username": "p", "discriminator": "0", "avatar": None}
+
+
+_NO_RIGHTS: dict[str, Any] = {
+    "permissions": "0",
+    "position": 0,
+    "color": 0,
+    "hoist": False,
+    "mentionable": False,
+}
+
+
+def _guild_data() -> dict[str, Any]:
+    roles = [{"id": str(each), "name": "r", **_NO_RIGHTS} for each in (_LIVE, _ROLE)]
+    return {"id": str(_LIVE), "name": "Server", "owner_id": "1", "roles": roles}
+
+
+def _guild(bot: DaimonBot) -> None:
+    """A server whose members discord.py has not loaded, as after a start."""
+    state = bot._connection  # pyright: ignore[reportPrivateUsage]
+    guild = discord.Guild(state=state, data=cast(Any, _guild_data()))
+    state._guilds[_LIVE] = guild  # pyright: ignore[reportPrivateUsage]
+
+
+def _receive(bot: DaimonBot, event: str, **data: Any) -> None:
+    """One gateway event, in the step in which the socket is read."""
+    payload = {"guild_id": str(_LIVE), **data}
+    bot._connection.parsers[event](payload)  # pyright: ignore[reportPrivateUsage]
+
+
+def _says_hello(bot: DaimonBot) -> None:
+    _receive(
+        bot,
+        "MESSAGE_CREATE",
+        id=str(discord.utils.time_snowflake(discord.utils.utcnow())),
+        channel_id="5",
+        type=0,
+        content="hello",
+        attachments=[],
+        embeds=[],
+        mentions=[],
+        mention_roles=[],
+        mention_everyone=False,
+        pinned=False,
+        tts=False,
+        timestamp="2026-11-19T12:00:00+00:00",
+        edited_timestamp=None,
+        author=_user(),
+        member={
+            "roles": [str(_ROLE)],
+            "joined_at": "2026-11-01T00:00:00+00:00",
+            "deaf": False,
+            "mute": False,
+            "flags": 0,
+        },
+    )
+
+
+async def _handled(bot: DaimonBot) -> None:
+    async with hang_limit("the gate and the handlers"):
+        await _settle(bot)
+        handlers = [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.py: on_")]
+        await asyncio.gather(*handlers)
+
+
+@pytest.mark.parametrize("then", ["nothing", "loses a role", "leaves"])
+@pytest.mark.parametrize("gated", [True, False])
+async def test_what_discord_sent_after_a_message_is_not_undone_by_it(
+    db_session_factory: async_sessionmaker[AsyncSession], gated: bool, then: str
+) -> None:
+    """Both events are read from the socket before anything the first one starts can run. With
+    a list that does not name the server, the message also waits for the server's row."""
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, (str(_LISTED),) if gated else None)
+    await _load_cogs(bot)
+    _guild(bot)
+    now = Membership(is_member=then != "leaves")
+    asked = AsyncMock(return_value=now)
+    bot.membership_resolver = resolver = CachedMembershipResolver(asked)
+    _says_hello(bot)
+    if then == "loses a role":
+        _receive(
+            bot,
+            "GUILD_MEMBER_UPDATE",
+            user=_user(),
+            roles=[],
+            joined_at="2026-11-01T00:00:00+00:00",
+            flags=0,
+        )
+    elif then == "leaves":
+        _receive(bot, "GUILD_MEMBER_REMOVE", user=_user())
+    await _handled(bot)
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(_LIVE))
+    found = await resolver.resolve(tenant_id, str(_LIVE), str(_PERSON))
+    if then == "nothing":
+        assert str(_ROLE) in found.role_ids and not asked.await_count, "the message said it"
+    else:
+        assert found == now and asked.await_count == 1, "the older message is not believed"
+
+
+@pytest.mark.parametrize(
+    "then", ["leaves", "a role changes", "a role goes", "a new owner", "an outage", "the bot goes"]
+)
+async def test_what_ends_a_membership_counts_before_the_gate_answers(
+    db_session_factory: async_sessionmaker[AsyncSession], then: str
+) -> None:
+    """The gate then cannot read the server's row, so no handler ever hears of either event."""
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, (str(_LISTED),))
+    await _load_cogs(bot)
+    _guild(bot)
+    now = Membership(is_member=then != "leaves")
+    asked = AsyncMock(return_value=now)
+    bot.membership_resolver = resolver = CachedMembershipResolver(asked)
+    bot._audience_sync = MagicMock(spec=AudienceSync)  # pyright: ignore[reportPrivateUsage]
+    sessions = MagicMock(side_effect=ConnectionError("the database is away"))
+    bot.runtime = replace(bot.runtime, sessionmaker=sessions)
+    _says_hello(bot)
+    if then == "leaves":
+        _receive(bot, "GUILD_MEMBER_REMOVE", user=_user())
+    elif then == "a role changes":
+        _receive(bot, "GUILD_ROLE_UPDATE", role={"id": str(_ROLE), "name": "r", **_NO_RIGHTS})
+    elif then == "a role goes":
+        _receive(bot, "GUILD_ROLE_DELETE", role_id=str(_ROLE))
+    elif then == "a new owner":
+        _receive(bot, "GUILD_UPDATE", **{**_guild_data(), "owner_id": "940000023"})
+    else:
+        _receive(bot, "GUILD_DELETE", id=str(_LIVE), unavailable=then == "an outage")
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(_LIVE))
+    found = await resolver.resolve(tenant_id, str(_LIVE), str(_PERSON))
+    await _handled(bot)
+    assert found == now and asked.await_count == 1, "Discord is asked again"
+
+
+async def test_a_message_goes_on_when_its_author_cannot_be_recorded(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = _bot(db_session_factory, None)
+    await _load_cogs(bot)
+    _guild(bot)
+    heard = _spy_on_every_listener(bot, monkeypatch)
+    bot.membership_resolver = resolver = MagicMock()
+    resolver.observe.side_effect = RuntimeError("broken")
+    _says_hello(bot)
+    await _handled(bot)
+    resolver.observe.assert_called_once()
+    assert "DaimonBot.on_message" in heard
+
+
+async def test_a_message_from_outside_the_bots_lane_records_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    bot = _bot(db_session_factory, None)
+    bot.runtime.settings.environment.name = "staging"
+    bot.runtime.settings.discord.command_guild_ids = (1,)  # type: ignore[union-attr]
+    await _load_cogs(bot)
+    _guild(bot)
+    bot.membership_resolver = resolver = MagicMock()
+    _says_hello(bot)
+    await _handled(bot)
+    resolver.observe.assert_not_called()
 
 
 async def test_an_event_nobody_listens_to_costs_no_read_and_no_queue_entry(

@@ -3079,6 +3079,7 @@ class DaimonBot(commands.Bot):
             guild_event = event in {"message", "interaction"} or guild_id is not None
             if guild_event and not self._allows_guild(guild_id):
                 return
+            self._take_membership(event, *args)
             if (
                 guild_event
                 and event not in _SETTING_UP_EVENTS
@@ -3090,6 +3091,53 @@ class DaimonBot(commands.Bot):
                 self._after_gate(guild_id, lambda: self._dispatch_served(event, *args, **kwargs))
                 return
         self._dispatch_served(event, *args, **kwargs)
+
+    def _take_membership(self, event: str, *args: Any) -> None:  # noqa: ANN401
+        """Keep what an event says of who is a member, in the step in which it arrives.
+
+        The gate can hold the event back or drop it, and its handler runs in a task of its own.
+        By then a later event may have said otherwise, or this one is never heard at all: an
+        older message must not bring back a role, and a member who left must not stay. Whoever's
+        message is replayed, resumed, edited or stands for a button is looked up instead. Never
+        raises: the event goes on.
+        """
+        try:
+            match event:
+                case "message":
+                    message: discord.Message = args[0]
+                    author = message.author
+                    if (
+                        message.guild is not None
+                        and isinstance(author, discord.Member)
+                        and not author.bot
+                    ):
+                        self._observe_member(message.guild, author)
+                case "member_update":
+                    member: discord.Member = args[1]
+                    self._observe_member(member.guild, member)
+                case "raw_member_remove":
+                    # Comes for everyone who leaves, also for members discord.py has not cached.
+                    left: discord.RawMemberRemoveEvent = args[0]
+                    guild_id = str(left.guild_id)
+                    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=guild_id)
+                    self.membership_resolver.invalidate(tenant_id, guild_id, str(left.user.id))
+                case "guild_role_update" | "guild_role_delete":
+                    role: discord.Role = args[0]
+                    self.membership_resolver.invalidate_guild(str(role.guild.id))
+                case "guild_remove" | "guild_unavailable":
+                    guild: discord.Guild = args[0]
+                    self.membership_resolver.invalidate_guild(str(guild.id))
+                case "guild_update" if args[0].owner_id != args[1].owner_id:
+                    self.membership_resolver.invalidate_guild(str(args[1].id))
+                case _:
+                    pass
+        except Exception:
+            log.warning("discord.membership_event_failed", gateway_event=event, exc_info=True)
+
+    def _observe_member(self, guild: discord.Guild, member: discord.Member) -> None:
+        guild_id = str(guild.id)
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=guild_id)
+        self.membership_resolver.observe(tenant_id, guild_id, str(member.id), member_facts(member))
 
     def _dispatch_served(self, event: str, /, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         # On resume, missed events arrive before RESUMED. discord.py dispatches
@@ -3564,7 +3612,6 @@ class DaimonBot(commands.Bot):
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """Soft-archive: stamp archived_at=now(). NO row delete."""
-        self.membership_resolver.invalidate_guild(str(guild.id))
         if not self._allows_guild(guild.id):
             return
         self._admission_events.forget(guild.id)
@@ -4222,26 +4269,6 @@ class DaimonBot(commands.Bot):
 
         if only_drops():
             return
-        if (
-            not startup_replay
-            and not resume_admitted
-            and not storing
-            and not isinstance(message, ButtonMessage)
-            and message.guild is not None
-            and isinstance(message.author, discord.Member)
-            and not message.author.bot
-        ):
-            # Timestamp actual ingress, before the first wait of any kind. A queued
-            # message's old Member snapshot must never restore a revoked role.
-            # A button's snapshot predates its seed/switch reads; admission uses
-            # current membership evidence instead of re-observing that snapshot.
-            guild_id = str(message.guild.id)
-            self.membership_resolver.observe(
-                derive_tenant_uuid(platform="discord", workspace_id=guild_id),
-                guild_id,
-                str(message.author.id),
-                member_facts(message.author),
-            )
 
         def too_old() -> bool:
             """Asked after every wait before the claim: the row that would prove an answer is
@@ -7395,7 +7422,6 @@ class DaimonBot(commands.Bot):
             await self._archive_after_outputs(outcome, thread)
 
     async def on_guild_role_update(self, before: discord.Role, after: discord.Role) -> None:
-        self.membership_resolver.invalidate_guild(str(after.guild.id))
         if not self._allows_guild(after.guild.id):
             return
         if before.permissions != after.permissions:
@@ -7489,19 +7515,11 @@ class DaimonBot(commands.Bot):
             await self._member_sync.joined(member)
 
     async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
-        guild_id = str(payload.guild_id)
-        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=guild_id)
-        self.membership_resolver.invalidate(tenant_id, guild_id, str(payload.user.id))
         # Raw, so a member missing from the cache still leaves the list.
         if self._allows_guild(payload.guild_id):
             await self._member_sync.left(payload.guild_id, payload.user.id)
 
-    async def on_member_remove(self, member: discord.Member) -> None:
-        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(member.guild.id))
-        self.membership_resolver.invalidate(tenant_id, str(member.guild.id), str(member.id))
-
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
-        self.membership_resolver.invalidate_guild(str(guild.id))
         if self._allows_guild(guild.id):
             # Its cache is stale until the server's members load again.
             self._admission_events.forget(guild.id)
@@ -7511,10 +7529,6 @@ class DaimonBot(commands.Bot):
             )
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
-        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(after.guild.id))
-        self.membership_resolver.observe(
-            tenant_id, str(after.guild.id), str(after.id), member_facts(after)
-        )
         if not self._allows_guild(after.guild.id):
             return
         if self.user is not None and after.id == self.user.id and before.roles != after.roles:

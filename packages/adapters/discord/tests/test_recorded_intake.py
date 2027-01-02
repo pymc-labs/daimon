@@ -355,10 +355,13 @@ def _leaves_at(room: Room, statement: str, message: Any) -> list[asyncio.Task[No
     """The author leaves the server each time `statement` runs. Discord, asked, says so."""
     left = list[asyncio.Task[None]]()
     event: Any = SimpleNamespace(guild_id=GUILD, user=SimpleNamespace(id=message.author.id))
-    room.faults.at_statement(
-        statement,
-        lambda: left.append(asyncio.create_task(room.bot.on_raw_member_remove(event))),
-    )
+
+    def leaves() -> None:
+        before = asyncio.all_tasks()
+        room.bot.dispatch("raw_member_remove", event)
+        left.extend(asyncio.all_tasks() - before)
+
+    room.faults.at_statement(statement, leaves)
     return left
 
 
@@ -377,7 +380,7 @@ async def test_a_member_removed_while_the_look_waits_gets_no_turn(
         room.script = own_admission
         message = room.message(where=room.thread())
         left = _leaves_at(room, LOOK, message)
-        await room.bot.on_message(message)
+        await room.arrives(message)
         await asyncio.gather(*left)
         await room.settle()
         assert len(left) == 1 and len(room.turns) == 1
@@ -422,7 +425,7 @@ async def test_an_answer_to_a_workflow_records_its_author_as_a_member_on_arrival
         message = room.message("well", mentions=False)
         message.reference = SimpleNamespace(message_id=await _asks(room))
         left = _leaves_at(room, "workflow_wait_posts", message) if leaves else []
-        await room.bot.on_message(message)
+        await room.arrives(message)
         await asyncio.gather(*left)
         message.reply.assert_awaited_once()
         assert room.turns == [] and bool(left) == leaves

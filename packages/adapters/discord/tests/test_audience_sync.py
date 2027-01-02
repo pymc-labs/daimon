@@ -2387,7 +2387,6 @@ async def test_a_returning_server_reloads_and_an_unavailable_one_becomes_unknown
 
     await DaimonBot.on_guild_unavailable(bot, bot.guild)
     assert bot._audience_sync.calls == [("mark_unknown", (bot.guild,))]
-    bot.membership_resolver.invalidate_guild.assert_called_once_with("1")
 
 
 async def test_handlers_leave_withdrawal_to_the_raw_events_and_threads_only_refresh() -> None:

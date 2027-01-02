@@ -45,7 +45,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from .harness import make_bot
+from .harness import arrives, make_bot
 from .shared_fakes import make_turn_deps
 
 GUILD = 123456
@@ -266,6 +266,9 @@ class Room:
         message.mentions = [SimpleNamespace(id=999)] if mentions else []
         message.raw_mentions = [m.id for m in message.mentions]
         return message
+
+    async def arrives(self, message: Any) -> None:
+        await arrives(self.bot, message)
 
     def history_is(self, *messages: Any) -> None:
         """What Discord returns for each channel's history, oldest first."""

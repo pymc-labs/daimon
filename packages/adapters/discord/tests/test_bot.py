@@ -35,7 +35,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from .harness import make_bot
+from .harness import arrives, make_bot
 from .shared_fakes import AsyncIter as _AsyncIter
 
 _resolved_config = partial(
@@ -606,7 +606,7 @@ class TestIsAdminDerivation:
         mock_thread.send = AsyncMock()
         message.create_thread.return_value = mock_thread  # pyright: ignore[reportAttributeAccessIssue]
 
-        await bot.on_message(message)
+        await arrives(bot, message)
 
         # is_admin drives a live DB role write, not vault-credential baking.
         mock_create_session.assert_called_once()
@@ -1947,7 +1947,7 @@ class TestPerTurnRoleUpsert:
         mock_thread.send = AsyncMock()
         message.create_thread.return_value = mock_thread  # pyright: ignore[reportAttributeAccessIssue]
 
-        await bot.on_message(message)
+        await arrives(bot, message)
 
         # Verify the account role was written to the DB.
         async with db_session_factory() as s:
