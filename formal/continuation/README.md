@@ -9,7 +9,7 @@ TLC_META_DIR="${TMPDIR:-/tmp}/daimon-continuation-tlc"
 mkdir -p "$TLC_META_DIR/safety" "$TLC_META_DIR/crash-progress" "$TLC_META_DIR/crash-free-progress" "$TLC_META_DIR/recovery"
 java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/safety" -config formal/continuation/ContinuationDispatch.cfg formal/continuation/ContinuationDispatch.tla
 # This expected counterexample shows a claim stranded by process death (TLC exit 13).
-java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/crash-progress" -config formal/continuation/ContinuationCrashProgress.cfg formal/continuation/ContinuationDispatch.tla || test "$?" -eq 13
+java -jar "$TLA2TOOLS_JAR" -workers 1 -lncheck final -metadir "$TLC_META_DIR/crash-progress" -config formal/continuation/ContinuationCrashProgress.cfg formal/continuation/ContinuationDispatch.tla || test "$?" -eq 13
 java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/crash-free-progress" -config formal/continuation/ContinuationProgress.cfg formal/continuation/ContinuationDispatch.tla
 # This expected invariant violation shows why blindly retrying old claims can duplicate a turn (TLC exit 12).
 java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/recovery" -config formal/continuation/ContinuationRecovery.cfg formal/continuation/ContinuationDispatch.tla || test "$?" -eq 12
