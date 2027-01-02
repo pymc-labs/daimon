@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import discord
 import pytest
@@ -780,13 +780,8 @@ async def test_a_fetched_message_that_fails_leaves_the_next_one_its_turn(
         one, two = (room.message(words, where=thread) for words in ("one", "two"))
         await room.left_by("writer", room.message(where=thread, minutes_ago=5), **DEAD)
         room.history_is(one, two)
-        look = room.bot._routed_as_chat  # pyright: ignore[reportPrivateUsage]
-
-        async def fails_for_one(message: Any, guild_id: int, **given: Any) -> bool:
-            assert message is not one, "its delivery breaks"
-            return await look(message, guild_id, **given)
-
-        room.bot._routed_as_chat = fails_for_one  # type: ignore[method-assign]
+        # Where nothing of its delivery catches it: only the loop over the messages does.
+        type(one).mentions = PropertyMock(side_effect=RuntimeError("its delivery breaks"))
         await _scan(room)
         assert [turn.text for turn in room.turns] == ["two"]
         assert await room.row(one) is None and await room.row(two) == CARD

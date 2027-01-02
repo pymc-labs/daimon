@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import discord
 import pytest
+from daimon.adapters.discord import bot as discord_bot
+from daimon.adapters.discord import message_lifecycle
 from daimon.adapters.discord.bot import GLOBAL_CAP_NOTICE, TENANT_CAP_NOTICE, DaimonBot
 from daimon.core.config import AllowedWorkspacesSettings
 from daimon.core.membership import Membership
@@ -169,6 +174,37 @@ async def test_when_the_database_is_away_only_a_first_delivery_says_so(
         assert room.turns == []
 
 
+class _Pool:
+    """The bot's database pool, with a step of the test's own before each connection."""
+
+    def __init__(self, real: Any, before: Callable[[], Awaitable[None]]) -> None:
+        self._real, self._before = real, before
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    @contextlib.asynccontextmanager
+    async def __call__(self) -> AsyncIterator[Any]:
+        await self._before()
+        async with self._real() as session:
+            yield session
+
+
+def _after_both_claims_fail(room: Room, then: Callable[[], Awaitable[None]]) -> None:
+    """Run `then` once, before the first connection the bot asks for after its failed claims."""
+    claims, steps = list[None](), [then]
+
+    async def before() -> None:
+        if len(claims) == 2 and steps:
+            await steps.pop()()
+
+    room.faults.at_statement(CLAIM, lambda: claims.append(None))
+    room.faults.fail_commit(CLAIM, times=2)
+    room.bot.runtime = replace(
+        room.bot.runtime, sessionmaker=cast(Any, _Pool(room.bot.runtime.sessionmaker, before))
+    )
+
+
 @pytest.mark.parametrize(
     ("meanwhile", "told"),
     [("its rule cannot be read", 1), ("the database is away", 1), ("the server is retired", 0)],
@@ -181,22 +217,94 @@ async def test_a_notice_without_a_row_goes_where_the_server_was_not_read_as_reti
         message, settings = room.message(), cast(Any, room.bot.runtime.settings)
         settings.allowed_workspaces = AllowedWorkspacesSettings(discord=("1",))
 
-        def then() -> None:
+        async def then() -> None:
             if meanwhile == "its rule cannot be read":
                 room.faults.fail_statement("FROM tenant_access_policies")
             elif meanwhile == "the database is away":
                 room.faults.away = True
+            else:
+                await room.sql("UPDATE tenants SET retired_at = now() WHERE id = :id", id=TENANT)
 
-        if meanwhile == "the server is retired":
-            await room.sql("UPDATE tenants SET retired_at = now() WHERE id = :id", id=TENANT)
-        room.faults.at_statement(CLAIM, then)
-        room.faults.fail_commit(CLAIM, times=2)
+        _after_both_claims_fail(room, then)
         await room.bot.on_message(message)
         room.faults.away = False
         assert len(room.told()) == told
         assert room.turns == [] and await room.row(message) is None
-        if meanwhile != "the database is away":
-            assert room.faults.broken == (3 if told else 2), "both claims, and the rule"
+        rule = meanwhile == "its rule cannot be read"
+        assert room.faults.broken == 2 + rule, "both claims, and the rule"
+
+
+async def test_a_channel_that_was_read_as_protected_gets_no_notice_without_a_row(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    """It was open when the message arrived, and the rule cannot be read a second time."""
+    async with open_room(db_committing_engine) as room:
+        message = room.message()
+
+        async def protect() -> None:
+            await room.protect(CHANNEL)
+            room.faults.fail_statement("FROM tenant_access_policies", after=1)
+
+        _after_both_claims_fail(room, protect)
+        await room.bot.on_message(message)
+        assert room.told() == [] and room.turns == [] and await room.row(message) is None
+        assert room.faults.broken == 2, "both claims; the rule was not read again"
+
+
+@pytest.mark.parametrize(
+    ("listed", "protected", "told"), [(True, False, 1), (False, False, 1), (False, True, 0)]
+)
+async def test_a_rule_that_cannot_be_read_in_time_leaves_time_for_the_rest(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    listed: bool,
+    protected: bool,
+    told: int,
+) -> None:
+    """Only the first read hangs: of the channel in a listed server, of the server otherwise."""
+    async with open_room(db_committing_engine) as room:
+        message, settings = room.message(), cast(Any, room.bot.runtime.settings)
+        if not listed:
+            settings.allowed_workspaces = AllowedWorkspacesSettings(discord=("1",))
+
+        free = asyncio.Event()
+
+        async def no_connection_is_free() -> None:
+            if protected:
+                await room.protect(CHANNEL)
+            await free.wait()
+
+        _after_both_claims_fail(room, no_connection_is_free)
+        with monkeypatch.context() as patch:
+            patch.setattr(discord_bot, "_MAY_SEND_ONCE_S", 0.5)
+            patch.setattr(message_lifecycle, "SAY_S", 3.0)
+            async with hang_limit("the notice"):
+                await room.bot.on_message(message)
+        free.set()
+        assert len(room.told()) == told and room.turns == []
+
+
+async def test_a_server_that_was_read_as_retired_hears_nothing_when_later_reads_fail(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    async with open_room(db_committing_engine) as room:
+        message, settings = room.message(), cast(Any, room.bot.runtime.settings)
+        settings.allowed_workspaces = AllowedWorkspacesSettings(discord=("1",))
+        await room.sql(
+            "UPDATE tenants SET archived_at = now(), retired_at = now() WHERE id = :id", id=TENANT
+        )
+        reads = list[None]()
+
+        def the_database_goes_away() -> None:
+            reads.append(None)
+            room.faults.away = len(reads) == 2  # the workflows look first
+
+        room.faults.at_statement(SERVER, the_database_goes_away)
+        await room.bot.on_message(message)
+        assert room.faults.away, "the server's row was read, and nothing after it"
+        room.faults.away = False
+        assert room.told() == [] and room.turns == [] and await room.row(message) is None
 
 
 async def test_a_duplicate_that_fails_leaves_the_running_answer_alone(
@@ -308,13 +416,21 @@ async def test_a_live_mention_goes_on_although_the_look_for_an_earlier_delivery_
 
 @pytest.mark.parametrize("how", ["edit", "scan"])
 @pytest.mark.parametrize("before", ["a workflow took it", "answered", "nobody had it"])
-async def test_a_message_that_comes_again_ends_where_its_look_fails(
+async def test_a_message_that_comes_again_starts_nothing_where_its_look_fails(
     db_committing_engine: AsyncEngine, db_clean: None, how: str, before: str
 ) -> None:
-    """It can have run before. What a workflow took has no row that would say so."""
+    """It can have run before. What a workflow took has no row that would say so. An edit comes
+    only once, so its sender is told; a scan comes again with the next start, and is silent."""
     async with open_room(db_committing_engine) as room:
-        again = {"startup_replay": how == "scan", "edited": how == "edit"}
         message = room.message()
+
+        async def comes_again() -> None:
+            if how == "edit":
+                await room.bot.on_raw_message_edit(room.edit_of(message))
+            else:
+                await room.bot.on_message(message, startup_replay=True)
+            await room.settle()
+
         if before == "answered":
             await room.left_by("writer", message, silent_for_s=0.0, handled=True, ending="card")
         if before != "nobody had it":
@@ -324,15 +440,14 @@ async def test_a_message_that_comes_again_ends_where_its_look_fails(
         started, row = await room.workflow_starts(), await room.row(message)
         assert started == int(before == "a workflow took it") and (row is None or row[0])
         room.faults.fail_statement(LOOK)
-        await room.bot.on_message(message, **again)
-        await room.settle()
+        await comes_again()
         assert room.faults.broken == 1
         assert await room.workflow_starts() == started and await room.row(message) == row
-        assert room.turns == [] and room.told() == []
-        await room.bot.on_message(message, **again)
-        await room.settle()
-        assert await room.workflow_starts() == started
-        assert len(room.turns) == int(before == "nobody had it"), "the next look answers it"
+        assert room.turns == [] and len(room.told()) == int(how == "edit")
+        if how == "scan":
+            await comes_again()
+            assert await room.workflow_starts() == started
+            assert len(room.turns) == int(before == "nobody had it"), "the next look answers it"
 
 
 async def test_a_live_mention_whose_look_and_claim_both_fail_gets_an_error(
