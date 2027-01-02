@@ -103,6 +103,7 @@ async def test_member_update_remove_and_guild_unavailability_revoke_cached_grant
         user=None,
         _member_sync=SimpleNamespace(joined=AsyncMock(), left=AsyncMock()),
         _audience_sync=SimpleNamespace(schedule=MagicMock(), mark_unknown=AsyncMock()),
+        _catching_up=False,
         get_guild=lambda _: None,
     )
     host._observe_member = partial(DaimonBot._observe_member, host)  # pyright: ignore[reportPrivateUsage]

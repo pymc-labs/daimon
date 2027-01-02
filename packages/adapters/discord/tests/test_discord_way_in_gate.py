@@ -301,6 +301,7 @@ def _count_reads(bot: DaimonBot, monkeypatch: pytest.MonkeyPatch) -> list[float]
 
 
 _ROLE, _PERSON = 940000021, 940000022
+_HAD_ROLE = Membership(is_member=True, role_ids=(str(_ROLE),))
 
 
 def _user() -> dict[str, Any]:
@@ -436,6 +437,63 @@ async def test_what_ends_a_membership_counts_before_the_gate_answers(
     found = await resolver.resolve(tenant_id, str(_LIVE), str(_PERSON))
     await _handled(bot)
     assert found == now and asked.await_count == 1, "Discord is asked again"
+
+
+@pytest.mark.parametrize("event", ["disconnect", "connect"])
+async def test_nobody_is_believed_from_before_a_gap_in_what_discord_sent(
+    db_session_factory: async_sessionmaker[AsyncSession], event: str
+) -> None:
+    """While the connection is down, or after it began afresh, a lost role is never heard of. A
+    lookup that was under way began before the gap, too."""
+    bot = _bot(db_session_factory, None)
+    await _load_cogs(bot)
+    asking, answer = asyncio.Event(), asyncio.Event()
+
+    async def ask(*_: object) -> Membership:
+        asking.set()
+        await answer.wait()
+        return _HAD_ROLE
+
+    bot.membership_resolver = resolver = CachedMembershipResolver(ask)
+    who = derive_tenant_uuid(platform="discord", workspace_id=str(_LIVE)), str(_LIVE)
+    resolver.observe(*who, str(_PERSON), _HAD_ROLE)
+    under_way = asyncio.ensure_future(resolver.resolve(*who, "7"))
+    async with hang_limit("the lookup"):
+        await asking.wait()
+    bot.dispatch(event)
+    answer.set()
+    assert await under_way == Membership(), "it may be older than what was missed"
+
+    now = Membership(is_member=True)
+    resolver._fetch = asked = AsyncMock(return_value=now)  # pyright: ignore[reportPrivateUsage]
+    assert await resolver.resolve(*who, str(_PERSON)) == now and asked.await_count == 1
+    await _handled(bot)
+
+
+@pytest.mark.parametrize("then", ["resumed", "connect"])
+async def test_what_discord_sends_late_is_not_taken_for_now(
+    db_session_factory: async_sessionmaker[AsyncSession], then: str
+) -> None:
+    """After a broken connection Discord first sends what was missed. The role was lost since:
+    a lookup made before those events come knows it, and they do not undo that."""
+    await _world(db_session_factory)
+    bot = _bot(db_session_factory, None)
+    await _load_cogs(bot)
+    _guild(bot)
+    bot._audience_sync = MagicMock(spec=AudienceSync)  # pyright: ignore[reportPrivateUsage]
+    now = Membership(is_member=True)
+    asked = AsyncMock(return_value=now)
+    bot.membership_resolver = resolver = CachedMembershipResolver(asked)
+    who = derive_tenant_uuid(platform="discord", workspace_id=str(_LIVE)), str(_LIVE), str(_PERSON)
+    bot.dispatch("disconnect")
+    assert await resolver.resolve(*who) == now
+    _says_hello(bot)
+    assert await resolver.resolve(*who) == now and asked.await_count == 1
+
+    bot.dispatch(then)
+    _says_hello(bot)
+    assert str(_ROLE) in (await resolver.resolve(*who)).role_ids, "what is sent now counts again"
+    await _handled(bot)
 
 
 async def test_a_message_goes_on_when_its_author_cannot_be_recorded(

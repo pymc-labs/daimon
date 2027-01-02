@@ -1004,6 +1004,8 @@ class DaimonBot(commands.Bot):
             end_pauses_on_time(self.http)
         self._ingress_clock = clock
         self._gateway_live = False
+        # From a disconnect until Discord has sent what was missed, or starts afresh.
+        self._catching_up = False
         self._admission_events = AdmissionEvents()
         self._write_cards_closed = False
         self._room_write_cards = RoomWriteApprovals(may_edit=self._may_edit_write_cards)
@@ -3098,11 +3100,14 @@ class DaimonBot(commands.Bot):
         The gate can hold the event back or drop it, and its handler runs in a task of its own.
         By then a later event may have said otherwise, or this one is never heard at all: an
         older message must not bring back a role, and a member who left must not stay. Whoever's
-        message is replayed, resumed, edited or stands for a button is looked up instead. Never
-        raises: the event goes on.
+        message is replayed, resumed, edited or stands for a button is looked up instead. So is
+        whoever an event tells of that Discord sends late, after a broken connection: a lookup
+        made meanwhile is newer. Never raises: the event goes on.
         """
         try:
             match event:
+                case "message" | "member_update" if self._catching_up:
+                    pass
                 case "message":
                     message: discord.Message = args[0]
                     author = message.author
@@ -3145,10 +3150,15 @@ class DaimonBot(commands.Bot):
         if event == "disconnect":
             self._unedited.clear()
             self._gateway_live = False
+            self._catching_up = True
+            self.membership_resolver.clear()  # who left or lost a role is not heard meanwhile
         elif event == "raw_message_edit" and args:
             self._forget_if_edited(args[0])
         elif event in {"connect", "resumed"}:
             self._gateway_live = True
+            self._catching_up = False
+            if event == "connect":
+                self.membership_resolver.clear()  # a new session: nothing missed is sent later
         if event == "message" and args and isinstance(args[0], discord.Message):
             message = args[0]
             if self._gateway_live and message.edited_at is None:
