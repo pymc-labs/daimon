@@ -289,9 +289,7 @@ async def test_a_failed_claim_does_not_end_the_message_of_another_delivery(
     assert await process.row(asked) == (True, "card", False, True)
 
 
-async def test_a_claim_given_up_before_its_commit_is_not_this_deliverys_row(
-    room: Room, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_claim_given_up_before_its_commit_is_not_this_deliverys_row(room: Room) -> None:
     """It was told "new", but the commit was never sent. Another delivery to this process,
     which waited for the key, has the row then."""
     process, asked = await room.process(), mention()
@@ -308,23 +306,24 @@ async def test_a_claim_given_up_before_its_commit_is_not_this_deliverys_row(
             assert answer == "new"
 
     async def write(work: Any, **named: Any) -> Any:
-        if next(writes) != 2:  # The look for the row, the claim, and then its receipt.
+        call = next(writes)  # The look for the row, the claim, and then its receipt.
+        if call == 3:  # Free again, the key goes to either of them: here to the other one.
+            await others[0]
+        if call != 2:
             return await real(work, **named)
 
-        async def stuck(session: Any) -> None:
+        async def given_up(session: Any) -> None:
             await work(session)  # The claim has its answer from here on.
             others.append(asyncio.create_task(again()))
             await room.waits_for_a_lock()
-            await asyncio.Event().wait()
+            raise TimeoutError
 
-        return await real(stuck, **named)
+        return await real(given_up, **named)
 
-    with monkeypatch.context() as limits:
-        limits.setattr(messages, "write", write)  # patch-ok: a limit that runs out
-        limits.setattr(message_lifecycle, "STORE_S", 0.5)
-        await process.hear(asked)
-    (other,) = others
-    await other
+    messages.write = write
+    await process.hear(asked)
+    await others[0]
+    assert next(writes) == 4, "its receipt was tried"
     assert await process.row(asked) == (False, None, False, True)
     assert room.slack.notices() == []
 
