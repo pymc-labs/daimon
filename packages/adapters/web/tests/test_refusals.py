@@ -20,9 +20,17 @@ def test_a_model_that_left_the_list_card_says_to_pick_another() -> None:
     assert "Pick another model" in card.help, "the card tells the person what to do"
 
 
-def test_unavailable_membership_card_asks_the_person_to_retry() -> None:
-    card = refusal_for(AdmissionDenied(reason="membership_unavailable"))
-    assert card.help == "Try again in a minute."
+@pytest.mark.parametrize(
+    ("reason", "help"),
+    [
+        ("membership_unavailable", "Try again in a minute."),
+        ("private_job_unconfirmed", "Run it again."),
+    ],
+)
+def test_a_check_that_could_not_be_made_asks_the_person_to_retry(
+    reason: AdmissionDenialReason, help: str
+) -> None:
+    assert refusal_for(AdmissionDenied(reason=reason)).help == help
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,7 @@ from daimon.core.channel_backend import (
     BackendActor,
     make_backend_service,
 )
+from daimon.core.stores.access_policy import PolicyMovedOn
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
@@ -116,6 +117,8 @@ async def _request_selfhosted_models_impl(
             preview_digest=digest,
             summary=summary,
         )
+    except PolicyMovedOn as exc:
+        raise ToolError(str(exc)) from exc
     except AgentBackendRefused as exc:
         raise ToolError(configuration_refusal(exc.reason) + " Nothing changed.") from exc
 

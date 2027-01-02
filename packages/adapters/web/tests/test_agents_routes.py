@@ -9,6 +9,7 @@ import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_changes, agent_editing, agent_skill_files
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
@@ -20,9 +21,10 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_usage_event
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.mcp_sign_ins import SignInVaults
+from daimon.testing.policy_races import ASSISTANT, change_during_rename, stored_policy
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .agent_support import NOW, provider_choice
 from .agent_support import OWN as _OWN
@@ -207,6 +209,38 @@ async def test_an_admin_applies_places_without_a_new_agent_version(
     assert scope is not None and scope.agent_name == "helper", "c1 answers with the agent"
     assert [(p["id"], p.get("default")) for p in after["places"]] == [("c1", True), ("web", None)]
     assert roster[0]["runs_in"] == ["discord", "web"], "the roster shows where it runs"
+
+
+async def test_places_applied_during_a_rename_are_refused_and_keep_it(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    agents, owner, _other = await _people(db_session)
+    await _admin(sessions, owner)
+    token = await _token(sessions, owner)
+    async with _client(agents, owner.tenant_id, sessions, token) as client:
+
+        async def apply() -> httpx.Response:
+            config = (await client.get("/api/agents/ag_w")).json()
+            config["places"] = [{**_CHANNEL, "default": True}, _WEB]
+            await client.patch(
+                "/api/agents/ag_w/draft", json={"base_version": 3, "config": config}, headers=_OWN
+            )
+            return await client.post("/api/agents/ag_w/apply", json={}, headers=_OWN)
+
+        got = await change_during_rename(sessions, owner.tenant_id, apply)
+
+    assert isinstance(got, httpx.Response), got
+    kept = TenantAccessPolicy(agent_rules=ASSISTANT)
+    assert await stored_policy(sessions, owner.tenant_id) == (kept, 2), got.text
+    assert (got.status_code, got.json()["detail"]) == (
+        409,
+        "Where the agent answers wasn't saved. Other changes may already be saved. Reopen the "
+        "agent, check what changed and make any remaining edits in a new draft.",
+    )
+    async with sessions() as db:
+        place = ChannelScopeRef(tenant_id=owner.tenant_id, channel_id="c1")
+        assert await get_scope(db, scope=place) is None, "c1 has no new default either"
 
 
 async def test_an_owner_who_is_not_an_admin_cannot_apply_places(

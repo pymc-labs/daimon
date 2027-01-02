@@ -14,7 +14,7 @@ from daimon.core.authz import Action, Subject, authorize
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.permissions import SEALED_REFUSAL, sealed_outside
 from daimon.core.stores.access_policy import (
-    load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     policy_write_transaction,
     set_access_policy,
@@ -106,7 +106,7 @@ async def set_approval_gate(
         raise DaimonError("Approval changes require an identified administrator.")
     async with policy_write_transaction(factory, tenant_id=tenant_id) as session:
         await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
+        policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
         if sealed_outside(policy, subject.inside, channel_ids=(target,), operator=subject.operator):
             raise DaimonError(SEALED_REFUSAL)
         if agent_id:
@@ -139,7 +139,7 @@ async def set_approval_gate(
             changed = policy.model_copy(update={"channel_rules": rules})
         if expected is not None and expected != before:
             raise StaleChannelValue("approvals", before)
-        await set_access_policy(session, tenant_id=tenant_id, policy=changed)
+        await set_access_policy(session, tenant_id=tenant_id, policy=changed, base=base)
         await append_event(
             session,
             tenant_id=tenant_id,

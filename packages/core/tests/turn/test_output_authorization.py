@@ -253,7 +253,7 @@ def test_every_reason_says_what_it_is_about() -> None:
             "provider_daily_ceiling_reached",
             "provider_price_unavailable",
         },
-        "setup": {"backend_unsupported", "provider_setup_pending"},
+        "setup": {"backend_unsupported", "provider_setup_pending", "private_job_unconfirmed"},
     }, "every other reason is about who may have the answer"
 
 

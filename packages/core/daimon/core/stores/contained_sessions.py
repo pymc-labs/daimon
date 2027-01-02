@@ -129,8 +129,9 @@ async def is_current(
 ) -> bool:
     """Whether the run goes on in `session_id`, and does until the caller commits: a session
     of its own, and the one its conversation is bound to. A session that was replaced is not,
-    and one made to replace it is not until it is bound. The slot is held, and is the last thing
-    a caller waits for, so ask this after `hold`."""
+    and one made to replace it is not until it is bound. The slot is held, and is the last of
+    these locks, so ask this after `hold`; a caller that writes a proof of the run waits for its
+    record next (`ContainedDispatch._deciding`)."""
     if (slot.thread.channel.tenant_id, slot.account_id) != (
         str(run.tenant_id),
         str(run.account_id),

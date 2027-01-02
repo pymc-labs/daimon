@@ -36,7 +36,7 @@ async def platform_authority_from_test_accounts(
     async with sessions() as session:
         tenant = await get_tenant(session, tenant_id)
         if tenant is None or tenant.archived_at is not None:
-            return AdminAuthority()
+            return AdminAuthority(absence="unknown")
         principal = await find_platform_principal(
             session, tenant_id=tenant_id, platform=tenant.platform, external_id=platform_user_id
         )

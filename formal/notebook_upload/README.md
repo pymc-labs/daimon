@@ -12,7 +12,7 @@ temporal-property violation):
 
 ```sh
 cd formal/notebook_upload
-java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 1 -config CrashLoss.cfg NotebookUpload.tla
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 1 -lncheck final -config CrashLoss.cfg NotebookUpload.tla
 ```
 
 The model represents two concurrent request attempts and a possible post-restart

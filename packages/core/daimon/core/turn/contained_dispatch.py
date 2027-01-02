@@ -21,6 +21,7 @@ from daimon.core.contained_run import (
     authority,
     contained_tool_policy,
     kind_rules,
+    prove_checked,
 )
 from daimon.core.stores import contained_sessions
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -157,7 +158,7 @@ class ContainedDispatch:
                 not self._rules.continued or previous != facts.previous_interaction_id
             ):
                 raise self._refused(facts.session_id, "continuation")
-            async with self._deciding(facts, sending=True) as db:
+            async with self._deciding(facts, sending=True, proves=held.grant) as db:
                 if not await contained_sessions.note_request(
                     db,
                     self._run,
@@ -213,16 +214,17 @@ class ContainedDispatch:
 
     @asynccontextmanager
     async def _deciding(
-        self, facts: DispatchFacts, *, sending: bool
+        self, facts: DispatchFacts, *, sending: bool, proves: ContainedGrant | None = None
     ) -> AsyncIterator[AsyncSession]:
         """Every question whose answer can change while a request waits, and the only place for
         one. The body runs in the transaction that holds the locks; a refusal undoes it.
 
-        Every lock comes first, in the order of `contained_sessions`, and every decision after
+        Every lock comes first, in the order of `contained_sessions`, then that of the record
+        in which a request with exactly the grant `proves` its run, and every decision after
         the last of them: nothing waits between an answer and the commit. No lock holds a role
-        rule, a routine or an execution, so what decides is the last reading of each: of the
-        rule at the end of the owner's gate, then of the authority. A change committed after
-        its reading counts as made after the request.
+        rule, a routine or the execution of a run that proves nothing, so what decides is the
+        last reading of each: of the rule at the end of the owner's gate, then of the
+        authority. A change committed after its reading counts as made after the request.
 
         A gate may ask the platform about the owner and remembers the answer, so the gates are
         asked once before any lock: that answer is then at hand under them. Where it runs out
@@ -239,6 +241,8 @@ class ContainedDispatch:
             current = not sending or await contained_sessions.is_current(
                 db, self._run, self._slot, session_id=facts.session_id
             )
+            # Written before the answers, since it may wait for the record, and undone by a refusal.
+            proven = proves is None or await prove_checked(db, self._settings, self._run, proves)
             # Every lock is held. Nothing from here to the commit waits for another transaction.
             if await contained_sessions.get(db, self._run, session_id=facts.session_id) is None:
                 raise self._refused(facts.session_id, "not a session of the run")
@@ -249,6 +253,8 @@ class ContainedDispatch:
             session_id = facts.session_id if sending else None
             if not await authority(db, self._settings, self._run, session_id=session_id):
                 raise self._refused(facts.session_id, "the run's authority ended")
+            if not proven:
+                raise self._refused(facts.session_id, "the run could not be proven")
             yield db
 
     async def _gates(self, db: AsyncSession, facts: DispatchFacts, *, sending: bool) -> None:

@@ -5448,6 +5448,140 @@ async def test_only_the_owner_person_passes_the_owner_gate(
     assert "system" not in captured
 
 
+@pytest.mark.parametrize(
+    ("who", "made"),
+    [
+        ("staff", ["scout", "scout-2"]),
+        ("admin", ["scout", "scout-2"]),
+        ("agent-key", ["scout", "scout-2"]),
+        ("guest-in-a-room", []),
+        ("staff-in-a-shared-channel", []),
+        ("another-organisations", []),
+    ],
+)
+async def test_who_may_create_an_agent_from_chat(
+    db_session_factory: async_sessionmaker[AsyncSession], who: str, made: list[str]
+) -> None:
+    from daimon.core.turn_hold import TurnHold
+    from daimon.testing.factories import make_account
+    from mux.testing.drivers.anthropic.ma import FakeMAState, make_fake_ma_handler
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        creator = await make_account(session, tenant=tenant)
+    who_they_are: dict[str, Any] = {
+        "staff": {},
+        "admin": {"role": Role.ADMIN},
+        "agent-key": {"agent_id": uuid.uuid4(), "token_kind": "agent"},
+        "guest-in-a-room": {"hold": TurnHold("discord", "C1", client=True)},
+        "staff-in-a-shared-channel": {"hold": TurnHold("discord", "C1", client=False)},
+        "another-organisations": {"foreign_home_id": "other-org"},
+    }
+    fields = {"role": Role.USER, "platform": "discord", "platform_user_id": "creator-user"}
+    auth = auth_identity(creator.id, tenant.id, **(fields | who_they_are[who]))
+    state = FakeMAState()
+    runtime = _runtime(
+        build_fake_anthropic(make_fake_ma_handler(state)), session_factory=db_session_factory
+    )
+
+    refused: list[str] = []
+    for name in ("scout", "scout-2"):  # whoever made the first owns an agent by the second
+        try:
+            await _create_agent_impl(runtime, auth, AgentSpec(name=name, model="claude-opus-4-5"))
+        except ToolError as error:
+            refused.append(str(error))
+
+    assert sorted(str(agent["name"]) for agent in state.agents.values()) == made
+    held = (
+        "this conversation is held to the channel it runs in, so nothing is read, posted or "
+        "sent outside it. Tell the caller. Do not retry."
+    )
+    assert refused == ([] if made else [held, held])
+
+
+@pytest.mark.parametrize(
+    ("platform", "absence", "told"),
+    [
+        (
+            "discord",
+            "not_a_member",
+            "Only the team here can create an agent. Ask someone on the team.",
+        ),
+        (
+            "slack",
+            "not_a_member",
+            "Only the team here can create an agent. Ask someone on the team.",
+        ),
+        ("discord", "unknown", "I couldn't check your access just now.\n\nTry again in a minute."),
+        ("slack", "unknown", "I couldn't check your access just now.\n\nTry again in a minute."),
+        ("teams", "unknown", None),  # Teams was asked for its admins, not for this person
+    ],
+)
+async def test_what_the_platform_says_now_decides_who_makes_an_agent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    platform: str,
+    absence: Any,
+    told: str | None,
+) -> None:
+    from mux.testing.drivers.anthropic.ma import FakeMAState, make_fake_ma_handler
+
+    _, auth = await _member(db_session_factory, platform=platform, absence=absence)
+    state = FakeMAState()
+    runtime = _runtime(
+        build_fake_anthropic(make_fake_ma_handler(state)), session_factory=db_session_factory
+    )
+    refused: list[str] = []
+    try:
+        await _create_agent_impl(runtime, auth, AgentSpec(name="scout", model="claude-sonnet-5-6"))
+    except ToolError as error:
+        refused.append(str(error))
+    assert refused == ([] if told is None else [told])
+    assert [a["name"] for a in state.agents.values()] == (["scout"] if told is None else [])
+
+
+async def test_a_standing_the_database_will_not_give_makes_no_agent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.security_audit import capture_decision
+    from mux.testing.drivers.anthropic.ma import FakeMAState, make_fake_ma_handler
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    tenant_id, auth = await _member(db_session_factory)
+    state = FakeMAState()
+    source = ma_agent(id="ag_src", name="src", tenant_id=tenant_id)
+    state.agents["ag_src"] = source.model_dump(mode="json")
+    runtime = _runtime(
+        build_fake_anthropic(make_fake_ma_handler(state)), session_factory=db_session_factory
+    )
+
+    def fail(*call: Any) -> None:
+        if "SELECT workspace_members.role_ids" in call[2]:
+            raise OperationalError(call[2], None, Exception("connection lost"))
+
+    connection = db_session_factory.kw["bind"].sync_connection
+    event.listen(connection, "before_cursor_execute", fail)
+    try:
+        with capture_decision() as create, pytest.raises(ToolError) as created:
+            await _create_agent_impl(
+                runtime, auth, AgentSpec(name="scout", model="claude-sonnet-5-6")
+            )
+        with capture_decision() as copy, pytest.raises(ToolError) as copied:
+            await _fork_agent_impl(runtime, auth, source_name="src", new_name="mycopy")
+    finally:
+        event.remove(connection, "before_cursor_execute", fail)
+
+    not_known = "I couldn't check your access just now.\n\nTry again in a minute."
+    assert [str(created.value), str(copied.value)] == [not_known, not_known]
+    assert list(state.agents) == ["ag_src"]
+    for audited in (create, copy):  # a denial, which the audit would else keep as an error
+        assert (audited.operation, audited.denied, audited.reason) == (
+            "create_agent",
+            True,
+            "authz:client_requester",
+        )
+
+
 async def test_create_agent_records_the_person_who_created_it_as_owner(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

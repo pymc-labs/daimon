@@ -11,7 +11,7 @@ type Save = (patch: SettingsPatch) => void
 const EVERYONE = "everyone"
 
 /** Who may start turns. */
-export function Access({ access, save }: { access: AccessState; save: Save }) {
+export function Access({ access, save, disabled }: { access: AccessState; save: Save; disabled?: boolean }) {
   const listed = access.people
   const ids = (listed ?? []).map((p) => p.id)
   const [text, setText] = useState("")
@@ -25,7 +25,7 @@ export function Access({ access, save }: { access: AccessState; save: Save }) {
     control: (
       <>
         <MultiPicker
-          items={items} value={listed ? ids : [EVERYONE]} onSearch={setText} locked={listed ? (lastOne ? ids : []) : [EVERYONE]} placeholder="Find a person" unknown="Unknown person"
+          items={items} value={listed ? ids : [EVERYONE]} onSearch={setText} locked={listed ? (lastOne ? ids : []) : [EVERYONE]} placeholder="Find a person" unknown="Unknown person" disabled={disabled}
           onAdd={(id) => save({ invokers: id === EVERYONE ? { everyone: true, people: [] } : { everyone: false, people: [...ids, id] } })}
           onRemove={(id) => save({ invokers: { everyone: false, people: ids.filter((i) => i !== id) } })}
         />
@@ -38,21 +38,21 @@ export function Access({ access, save }: { access: AccessState; save: Save }) {
 
 /** Which of the harness's models the workspace offers: all of them, or a searchable pick.
  * The list is the admin's own: a `*` pattern set elsewhere stays one entry. */
-export function SelfHostedModels({ models, save }: { models: ModelsState; save: Save }) {
+export function SelfHostedModels({ models, save, disabled }: { models: ModelsState; save: Save; disabled?: boolean }) {
   const { allowed } = models
   const ids = allowed ?? []
   const listed = new Set(models.models.map((m) => m.id))
   const patterns = ids.filter((id) => !listed.has(id)).map((id) => ({ id, label: id }))
   const rows: SettingsRow[] = [{
     key: "all", label: "All models",
-    control: <Switch aria-label="All models" checked={allowed === null} onCheckedChange={(v) => save({ selfhosted_models: v ? "all" : models.models.map((m) => m.id) })} />,
+    control: <Switch aria-label="All models" disabled={disabled} checked={allowed === null} onCheckedChange={(v) => save({ selfhosted_models: v ? "all" : models.models.map((m) => m.id) })} />,
   }]
   if (allowed) rows.push({
     key: "picked", label: "Models to offer",
     control: (
       <MultiPicker
         items={[...models.models.map((m) => ({ id: m.id, label: m.label, icon: <span className="text-xs text-faint">{m.group}</span> })), ...patterns]}
-        value={ids} locked={ids.length === 1 ? ids : []} placeholder="Search models" unknown="Unknown model" addLabel="Add model"
+        value={ids} locked={ids.length === 1 ? ids : []} placeholder="Search models" unknown="Unknown model" addLabel="Add model" disabled={disabled}
         onAdd={(id) => save({ selfhosted_models: [...ids, id] })}
         onRemove={(id) => save({ selfhosted_models: ids.filter((i) => i !== id) })}
       />

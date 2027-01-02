@@ -70,6 +70,7 @@ async def test_creation_logs_the_final_agent_name(event: str) -> None:
         async with agent_lifecycle.agent_creation(
             build_fake_anthropic(MARouter().dispatch),
             None,
+            subject=Subject(),
             tenant_id=tenant_id,
             name="copy",
             scope=resource_scope(tenant_id=str(tenant_id)),
@@ -181,6 +182,7 @@ async def test_failed_creation_discards_the_provider_record(
                 await agent_lifecycle.create_user_agent(
                     deps.client,
                     deps.session_factory,
+                    subject=Subject(),
                     tenant_id=actor.tenant_id,
                     spec=spec,
                     account_id=actor.account_id,
@@ -326,6 +328,7 @@ async def test_keyless_create_archives_the_record_after_lost_commit_reply(
         if surface == "setup":
             await agent_lifecycle.create_blank_agent(
                 deps.client,
+                subject=Subject(),
                 tenant_id=tenant.id,
                 name=spec.name,
                 system=None,

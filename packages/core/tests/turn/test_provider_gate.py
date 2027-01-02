@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -61,7 +61,7 @@ class Request:
     admission: SimpleNamespace
     tenant_id: uuid.UUID = TENANT
     gate: object = None
-    deadline: datetime = datetime.now(UTC) + timedelta(minutes=45)
+    deadline: datetime = field(default_factory=lambda: datetime.now(UTC) + timedelta(minutes=45))
 
     def now(self) -> datetime:
         return datetime.now(UTC)

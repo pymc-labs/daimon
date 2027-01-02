@@ -1,6 +1,7 @@
 import { setupServer } from "msw/node"
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest"
 
+import type { WorkspaceSettings } from "@/modules/admin/types"
 import type { Routine } from "@/modules/routines/types"
 import { adminHandlers } from "./admin"
 import { roster } from "./agents"
@@ -35,11 +36,18 @@ const workspaceAgent = async (agent: string) => {
   const now = await (await fetch(new URL("/api/channel-defaults", location.href))).json() as { agent: { value: string | null; source: string } }
   await choose("/api/channel-defaults/agent", { agent, expected: now.agent.source === "workspace" ? now.agent.value : null }, "PUT")
 }
+/** As the owner, then back to the member: a member may not read the settings, so has no revision to save on. */
+const webAgent = async (agent: string) => {
+  as("owner")
+  const { revision } = await (await fetch(new URL("/api/admin/settings", location.href))).json() as WorkspaceSettings
+  await choose("/api/admin/settings", { default_agent: agent, revision })
+  as("member")
+}
 /** Who answers where is kept outside the browser's storage, so each test hands back what the mock starts with. */
 async function startingDefaults() {
   as("owner")
   await workspaceAgent("default")
-  await choose("/api/admin/settings", { default_agent: "ag_default" })
+  await webAgent("ag_default")
   await choose("/api/admin/dm", { default_agent: "Daimon" })
 }
 const PICK_CHANNEL = { status: 422, body: { detail: "Pick a channel from the list." } }
@@ -66,7 +74,7 @@ it("gives a member's routine the agent of the place it posts to", async () => {
   expect([await agentAt({ destination: "d_eng" }), await agentAt({ dm: true }), await agentAt({})]).toEqual(["ag_default", "ag_default", "ag_default"])
 
   await choose("/api/admin/dm", { default_agent: "MMM Analyst" })
-  await choose("/api/admin/settings", { default_agent: "ag_pricing" })
+  await webAgent("ag_pricing")
   expect([await agentAt({ dm: true }), await agentAt({})]).toEqual(["ag_mmm", "ag_pricing"])
 
   as("owner")
@@ -77,7 +85,7 @@ it("gives a member's routine the agent of the place it posts to", async () => {
 
   const unavailable = { status: 422, body: { detail: "Daimon picks the agent for a routine from where it posts, and that agent isn't available to you here. Ask an admin." } }
   for (const kept of ["ag_review", "ag_sales", "ag_gone"]) {
-    await choose("/api/admin/settings", { default_agent: kept })
+    await webAgent(kept)
     expect(await send("POST", "", NEW)).toEqual(unavailable)
   }
 })

@@ -34,7 +34,12 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import web_agent_grants as grants_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
-from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
+from daimon.core.stores.access_policy import (
+    PolicyBase,
+    PolicyBusyError,
+    PolicyMovedOn,
+    load_access_policy,
+)
 from daimon.core.stores.domain import (
     ChangeSurface,
     WebAgentWho,
@@ -631,6 +636,7 @@ async def change_settings(
     now: datetime,
     *,
     agents: Mapping[str, str],
+    base: PolicyBase,
     modules: Mapping[ModuleName, bool] | None = None,
     default_agent: str | None = None,
     everyone_invokes: bool | None = None,
@@ -641,7 +647,10 @@ async def change_settings(
     surface: ChangeSurface = "web",
 ) -> list[tuple[str, str]]:
     """Change the workspace's web modules, web chat agent and who may start turns, and the
-    direct-message and mention rules. Returns what changed, as (setting, new value)."""
+    direct-message and mention rules. Returns what changed, as (setting, new value).
+
+    `base` is the access policy the person's choice was made from: who may start turns is a
+    whole list, so it is refused when the policy changed since."""
     tenant_id = admin.tenant_id
     subject = Subject(is_admin=is_admin(admin.role), platform_user_id=str(admin.account_id))
     changes: list[tuple[str, str]] = []
@@ -661,18 +670,13 @@ async def change_settings(
                         surface=surface,
                     )
                     changes.append(("Modules", f"{module.title()} {'on' if on else 'off'}"))
-            default = chosen.default_agent
-            if default_agent is not None and default_agent != default:
+            if default_agent is not None and default_agent != chosen.default_agent:
                 if default_agent not in agents:
                     raise WebAdminError("Pick an agent from this workspace.", status=422)
-                default = default_agent
+                await workspace_settings.save_settings(
+                    db, tenant_id=tenant_id, default_agent=default_agent, now=now
+                )
                 changes.append(("Web chat agent", agents[default_agent]))
-            await workspace_settings.save_settings(
-                db,
-                tenant_id=tenant_id,
-                default_agent=default,
-                now=now,
-            )
             tenant = await tenants.get_tenant(db, tenant_id)
             platform = tenant.platform if tenant else ""
             if everyone_invokes is not None:
@@ -681,6 +685,7 @@ async def change_settings(
                     tenant_id=tenant_id,
                     subject=subject,
                     person_ids=None if everyone_invokes else list(invoker_people),
+                    base=base,
                 )
                 changes.append(
                     (
@@ -732,6 +737,6 @@ async def change_settings(
                 )
     except access_settings.SettingRefused as exc:
         raise WebAdminError(str(exc), status=422) from exc
-    except PolicyBusyError as exc:
+    except (PolicyBusyError, PolicyMovedOn) as exc:
         raise WebAdminError(_BUSY, status=409) from exc
     return changes

@@ -42,8 +42,10 @@ from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     clear_access_policy,
     load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     lock_policy_writes_exclusive,
+    policy_base,
     policy_write_transaction,
     selfhosted_allowlist,
     set_access_policy,
@@ -1373,6 +1375,7 @@ async def tenants_access_policy_set(
         await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         if clear:
+            base = await policy_base(session, tenant_id=tenant_id)
             try:
                 current = await load_access_policy(session, tenant_id=tenant_id)
                 if (
@@ -1414,18 +1417,18 @@ async def tenants_access_policy_set(
                     f"({', '.join(allowlist) or 'no models'}) and allow every model. Pass "
                     "--drop-selfhosted-models to clear it too. Nothing was changed."
                 )
-            await clear_access_policy(session, tenant_id=tenant_id)
+            await clear_access_policy(session, tenant_id=tenant_id, base=base)
             policy = OPEN_ACCESS_POLICY
         else:
             # An unreadable stored row raises here rather than being overwritten
             # blind; --clear is the way out of that state.
-            current = await load_access_policy(session, tenant_id=tenant_id)
+            current, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
             try:
                 policy = TenantAccessPolicy.model_validate(current.model_dump() | changes)
             except ValidationError as exc:
                 message = "; ".join(str(error["msg"]) for error in exc.errors())
                 raise typer.BadParameter(f"{message}. Nothing was changed.") from None
-            await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+            await set_access_policy(session, tenant_id=tenant_id, policy=policy, base=base)
     _print_policy(console, label=label, policy=policy, as_json=as_json)
     if not as_json:
         for name in dropped:

@@ -63,6 +63,7 @@ from daimon.core.stores import mux_state
 from daimon.core.stores import thread_agent_bindings as bindings
 from daimon.core.stores.access_policy import (
     load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     set_access_policy,
 )
@@ -702,11 +703,12 @@ async def clear_thread_override(
             )
         elif kind == "thread_rule":
             await lock_access_policy(session, tenant_id=actor.tenant_id)
-            policy = await load_access_policy(session, tenant_id=actor.tenant_id)
+            policy, base = await load_access_policy_to_change(session, tenant_id=actor.tenant_id)
             await set_access_policy(
                 session,
                 tenant_id=actor.tenant_id,
                 policy=with_channel_rule(policy, thread_id, OPEN_RULE),
+                base=base,
             )
         else:
             await bindings.update_lifecycle(

@@ -117,6 +117,7 @@ from daimon.testing.builders import (
     admit_chat,
     new_routine_execution,
     set_routine_enabled,
+    set_routine_execution_tools_digest,
     set_routine_private,
     set_turn_attendance,
     update_routine_execution,
@@ -3275,7 +3276,14 @@ async def _private_job_reads(world):
     credential = await _verified_dm_credential(world)
     fire = (credential.tenant_id, *credential.routine_execution)
     async with world.sessions.begin() as db:
-        assert await record_tools_digest(db, *fire, "another list")
+        assert not await record_tools_digest(db, *fire, "another list")
+    names, _ = await listed()
+    assert names == {"read", *PERSONAL}, "the refused list changed what the run may read"
+    async with world.sessions.begin() as db:
+        # No fire's proof is rewritten: this stands for a server that knows another list.
+        await set_routine_execution_tools_digest(
+            db, tenant_id=fire[0], execution_id=fire[2], tools_digest="another list"
+        )
     names, said = await listed()
     assert names == {"read"}, said
     for tool in PERSONAL:

@@ -621,6 +621,7 @@ async def _create_from_a_panel(name: str, _sessions: async_sessionmaker[AsyncSes
     await create_user_agent(
         build_fake_anthropic(_listing().dispatch),
         None,
+        subject=Subject(),
         tenant_id=TENANT_ID,
         spec=_agent_spec(name=name),
         account_id=ACCOUNT_ID,

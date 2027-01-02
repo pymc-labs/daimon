@@ -68,7 +68,11 @@ from .harness import seed_server_admin, seed_tenant_and_account
 from .test_owner_coding_key import coding_key_surface
 
 SECRET = b"a" * 32
-LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+
+
+def legacy_cutoff() -> dt.datetime:
+    """An hour from now, read when the test runs: a long run is older than an hour."""
+    return dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
 
 
 def test_server_routes_classify_contained_bearers(
@@ -312,7 +316,7 @@ async def test_verifier_accepts_known_account(
     async with sessionmaker() as s, s.begin():
         _tenant_id, account_id = await seed_tenant_and_account(s)
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -331,7 +335,7 @@ async def test_verifier_stashes_tenant_id_in_claims(
     async with sessionmaker() as s, s.begin():
         tenant_id, account_id = await seed_tenant_and_account(s)
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -350,7 +354,7 @@ async def test_verifier_rejects_bad_signature(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -363,7 +367,7 @@ async def test_verifier_rejects_missing_sub(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -376,7 +380,7 @@ async def test_verifier_rejects_malformed_uuid_sub(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -389,7 +393,7 @@ async def test_verifier_rejects_unknown_account(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -432,7 +436,7 @@ async def test_verifier_rejects_revoked_jti_with_none(
         await revoke_mcp_token(s, jti=jti, now=now)
 
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -464,7 +468,7 @@ async def test_verifier_accepts_unrevoked_agent_token(
         )
 
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -510,7 +514,7 @@ async def test_verifier_admits_a_token_signed_for_the_agents_pre_conversion_id(
         return stored
 
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -555,7 +559,7 @@ async def test_verifier_accepts_no_jti_token_at_explicit_legacy_cutoff(
     token = pyjwt.encode({"sub": str(account_id), "iat": 0}, SECRET, algorithm="HS256")
 
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -581,7 +585,7 @@ async def test_verifier_rejects_malformed_jti_string(
     )
 
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -609,7 +613,7 @@ async def test_verifier_rejects_a_hub_login_token_signed_with_the_same_secret(
     )
 
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -651,7 +655,7 @@ async def test_verifier_accepts_operator_token_and_stashes_its_row(
 ) -> None:
     _account_id, token = await _mint_operator(sessionmaker)
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -675,7 +679,7 @@ async def test_verifier_reads_operator_scopes_live_from_the_row(
     async with sessionmaker() as s, s.begin():
         await s.execute(_SET_SCOPES, {"scopes": ["tenant:read"], "jti": _jti(token)})
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -695,7 +699,7 @@ async def test_verifier_refuses_operator_token_once_its_admin_is_demoted(
     async with sessionmaker() as s, s.begin():
         await set_role(s, account_id, Role.USER)
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -711,7 +715,7 @@ async def test_verifier_refuses_revoked_operator_token(
     async with sessionmaker() as s, s.begin():
         await revoke_mcp_token(s, jti=_jti(token), now=dt.datetime.now(dt.UTC))
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -730,7 +734,7 @@ async def test_verifier_refuses_operator_token_whose_row_expired(
             {"at": dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1), "jti": _jti(token)},
         )
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -755,7 +759,7 @@ async def test_verifier_refuses_operator_token_past_its_exp_claim(
             ttl_days=30,
         )
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -769,7 +773,7 @@ async def test_verifier_refuses_operator_token_without_a_platform_user(
 ) -> None:
     _account_id, token = await _mint_operator(sessionmaker, platform_user_id=None)
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -787,7 +791,7 @@ async def test_verifier_refuses_operator_token_with_no_scopes_left(
     async with sessionmaker() as s, s.begin():
         await s.execute(_SET_SCOPES, {"scopes": [], "jti": _jti(token)})
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -803,7 +807,7 @@ async def test_verifier_refuses_kind_claim_without_a_registered_jti(
     async with sessionmaker() as s, s.begin():
         _tenant_id, account_id = await seed_server_admin(s)
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -831,7 +835,7 @@ async def test_verifier_accepts_registered_cli_token(
             ttl_days=90,
         )
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -866,7 +870,7 @@ async def test_verifier_audits_each_refusal_of_a_registered_token(
         claims = pyjwt.decode(token, options={"verify_signature": False})
         token = pyjwt.encode({**claims, "kind": "cli"}, SECRET, algorithm="HS256")
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -913,7 +917,7 @@ async def test_verifier_refuses_nonadmin_bound_token(
 ) -> None:
     token = await _agent_token(sessionmaker, platform="discord", channel_id="c-1")
     result = await DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -934,7 +938,7 @@ async def test_verifier_drops_a_bound_channel_claimed_in_the_jwt(
         {"sub": str(account_id), "iat": 0, "bound_channel_id": "c-1"}, SECRET, algorithm="HS256"
     )
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -950,7 +954,7 @@ async def test_verifier_rejects_a_binding_on_another_platform(
 ) -> None:
     token = await _agent_token(sessionmaker, platform="slack", channel_id="C1")
     verifier = DaimonJWTVerifier(
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
         secret=SECRET,
         sessionmaker=sessionmaker,
@@ -1731,7 +1735,7 @@ async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
     verifier = DaimonJWTVerifier(
         secret=SECRET,
         sessionmaker=sessionmaker,
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=True,
     )
     accepted = await verifier.verify_token(token)
@@ -1776,7 +1780,7 @@ async def test_personal_signed_kind_is_refused_before_account_lookup(
     verifier = DaimonJWTVerifier(
         secret=SECRET,
         sessionmaker=sessionmaker,
-        legacy_token_cutoff=LEGACY_CUTOFF,
+        legacy_token_cutoff=legacy_cutoff(),
         allow_legacy_tokens=not registered,
     )
     token = pyjwt.encode(claims, SECRET, algorithm="HS256")

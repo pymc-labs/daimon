@@ -39,7 +39,7 @@ from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
-from daimon.core.stores.execution_grants import read_routine_execution, record_tools_digest
+from daimon.core.stores.execution_grants import read_routine_execution
 from daimon.core.stores.external_ids import unlink
 from daimon.core.stores.routines import (
     PrivateRequester,
@@ -860,8 +860,12 @@ async def test_a_private_jobs_answer_is_checked_again_before_it_is_released(
         await _tie_address(setup.room)
     elif change == "list":
         async with setup.sessions.begin() as db:
-            claim = credential.routine_execution
-            await record_tools_digest(db, routine.tenant_id, *claim, "other")
+            # No fire's proof is rewritten: this stands for a server that knows another list.
+            await db.execute(
+                update(ExecutionGrant)
+                .where(ExecutionGrant.id == credential.routine_execution[1])
+                .values(tools_digest="other")
+            )
     else:
         async with setup.sessions.begin() as db:
             assert await update_routine(

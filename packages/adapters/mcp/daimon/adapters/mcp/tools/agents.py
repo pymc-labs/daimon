@@ -25,7 +25,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import reachability
-from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+from daimon.adapters.mcp.tools._authz_facts import creation_refused, creator_subject, mcp_subject
 from daimon.adapters.mcp.tools._channel_policy import require_agent_creatable, turn_origin_place
 from daimon.adapters.mcp.tools._ctx import (
     _auth,  # pyright: ignore[reportPrivateUsage]
@@ -63,6 +63,7 @@ from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import (
     AgentArchiveChanged,
+    AgentCreationRefused,
     AgentDiscardFailedError,
     agent_creation,
     archive_agent_and_cleanup,
@@ -951,13 +952,15 @@ async def _create_agent_impl(
     try:
         ma_agent_id = await agent_editing.create_agent(
             _edit_deps(runtime),
-            actor=_edit_actor(auth),
+            actor=replace(_edit_actor(auth), subject=await creator_subject(runtime, auth)),
             spec=spec,
             owner=owner,
             start=start,
         )
     except agent_editing.AgentNameTakenError as exc:
         raise ToolError(_name_taken(auth, spec.name)) from exc
+    except AgentCreationRefused as exc:
+        raise creation_refused(exc) from exc
     except agent_editing.AgentDiscardFailedError as exc:
         raise ToolError(str(exc)) from exc
     except agent_editing.AgentEditError as exc:
@@ -1381,8 +1384,8 @@ async def _fork_agent_impl(
                 "for the copy. Nothing was created."
             )
     # Forking another agent is an admin's call: a fork routes nowhere and has no
-    # channel pin of its own, so it is free to run anywhere the source can't. Anyone
-    # may copy the agent answering their own chat turn (it is theirs to own; TARGET-V2
+    # channel pin of its own, so it is free to run anywhere the source can't. Anyone on
+    # the team here may copy the agent answering their own chat turn (it is theirs to own; TARGET-V2
     # J10), so only a person's own turn credential gets that far.
     if not auth.admin_for(DelegatedAction.AGENT_LIFECYCLE) and (
         auth.chat_agent_id is None or not may_own(auth)
@@ -1402,6 +1405,7 @@ async def _fork_agent_impl(
         async with agent_creation(
             runtime.client,
             runtime.session_factory,
+            subject=await creator_subject(runtime, auth),
             tenant_id=auth.tenant_id,
             name=new_name,
             scope=_edit_actor(auth).scope(),
@@ -1481,6 +1485,8 @@ async def _fork_agent_impl(
                 )
             except DaimonError as exc:
                 raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
+    except AgentCreationRefused as exc:
+        raise creation_refused(exc) from exc
     except AgentDiscardFailedError as exc:
         raise ToolError(str(exc)) from exc
     agent_fork.queue_agent_face(
@@ -2490,10 +2496,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         as_helper: bool = False,
     ) -> AgentInfo:
         """Make a copy of Daimon or another agent that you can edit under a new name.
-        Anyone may copy you (the agent answering them), and owns that copy; copying
-        any other agent is admin-only. Only for a saved, named copy someone asked
-        to keep. The copy keeps its source's tool rules (copied once, at the fork:
-        later changes to the source's rules don't follow).
+        Anyone on the team here may copy you (the agent answering them), and owns
+        that copy; copying any other agent is admin-only. Only for a saved, named
+        copy someone asked to keep. The copy keeps its source's tool rules (copied
+        once, at the fork: later changes to the source's rules don't follow).
         Copies its prompt, model, skills and the MCP servers that need
         no stored token. The copy starts with no credentials: no repo binding or
         GitHub access, no API/service keys and no connector tokens; attach its own
@@ -2585,8 +2591,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
             Use when an admin or the agent's owner asks to switch it to Anthropic, OpenAI,
             Gemini or a self-hosted model. It stays the same agent on a new model: say
-            "Researcher now uses Gemini 4 Carbon", never a version, copy or variant. A member
-            can make a copy they own with fork_agent and switch that copy.
+            "Researcher now uses Gemini 4 Carbon", never a version, copy or variant. Anyone
+            on the team here can make a copy they own with fork_agent and switch that copy.
             If the named model isn't available, say that with the allowed list.
             A person may name a model naturally: "switch Researcher to carbon" or
             "switch Researcher to luna". For an Anthropic model change such as
