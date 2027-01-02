@@ -188,6 +188,7 @@ def _router(
     events_by_session: dict[str, list[dict[str, object]]] | None = None,
     created_model: str = "claude-sonnet-4-6",
     refused_session_ids: frozenset[str] = frozenset(),
+    logs_read: list[str] | None = None,
 ) -> MARouter:
     """A router serving memory-store cold-provision, session-create (each
     call assigns the next `sess_N` id), events.send, events.list and
@@ -202,6 +203,8 @@ def _router(
     that mapping 404s on `events.list`, exactly as a deleted one does.
 
     A session in `refused_session_ids` lives, but its sends answer a plain 400.
+
+    `logs_read` collects the id of each session whose event log is listed.
 
     `created_model` is the model every session created through this router
     freezes; it decides whether the replacement can be sent a
@@ -275,6 +278,8 @@ def _router(
 
     def _events_list(_request: httpx.Request, match: re.Match[str]) -> httpx.Response:
         sid = match.group("sid")
+        if logs_read is not None:
+            logs_read.append(sid)
         if sid not in listable_events:
             return not_found_response("session gone")
         return list_response(listable_events[sid])

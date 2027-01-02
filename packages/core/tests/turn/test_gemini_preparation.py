@@ -60,7 +60,7 @@ from mux.testing.drivers.gemini.fake import MemoryStorage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._observed_store import ObservedStore
+from ._observed_store import LostBeforeBinding, ObservedStore, WorkerLost
 from ._room_grant import with_room_grant
 from .test_gemini_codec import TrackedTransport, interaction
 
@@ -582,6 +582,43 @@ async def test_a_hold_change_replaces_the_gemini_conversation_and_carries_nothin
     assert not once.reused and once.continuity.clean_start
     assert once.continuity.applied == ("credential_hold",)
     assert (await prepare(host)).reused, "the new binding records its hold"
+
+
+@pytest.mark.parametrize("then", ["same", "other"])
+async def test_a_gemini_session_made_but_never_bound_is_kept_for_its_own_hold(
+    host: Host, then: str
+) -> None:
+    """The worker was lost before the binding. The same hold's next turn takes the session it
+    made; another hold's makes its own."""
+    ordinary, store = host.admission, host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+
+    def under(client: bool) -> Admission:
+        return replace(ordinary, hold=TurnHold("slack", "C-SYN-1", client))
+
+    async def made() -> set[str]:
+        async with host.journal.storage.read() as records:
+            return set(records.sessions)
+
+    lost = LostBeforeBinding(store)
+    journal = replace(host.journal, state_store=lost)  # pyright: ignore[reportArgumentType]
+    runtime = replace(host.deps.turn_runtimes[PROFILE], journal=journal)
+    deps = replace(
+        host.deps,
+        state_store=lost,  # pyright: ignore[reportArgumentType]
+        turn_runtimes={PROFILE: runtime},
+    )
+    with pytest.raises(WorkerLost):
+        await prepare(replace(host, deps=deps, journal=journal), under(False))
+    (first,) = await made()
+
+    prepared = await prepare(host, under(then == "other"))
+    assert (prepared.ma_session_id == first) is (then == "same")
+    assert await made() == {first, prepared.ma_session_id}
+    bound = await store.get_binding(slot)
+    assert bound is not None and bound.native_refs["session"] == prepared.ma_session_id
+    standing = "member" if then == "same" else "client"
+    assert bound.native_refs["credential_hold"] == f"slack:C-SYN-1:{standing}"
 
 
 @pytest.mark.parametrize("failure", ["runtime", "deployment", "tenant", "revision"])

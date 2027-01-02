@@ -19,6 +19,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
+from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_impl
@@ -34,8 +36,18 @@ from mux.errors import ContinuityLost, UnsupportedCapability
 from mux.state.lease import LeaseBusy, Slot
 from mux.state.memory import MemoryStateStore
 
+from ._observed_store import LostBeforeBinding, ObservedStore, WorkerLost
+from ._room_grant import with_room_grant
 from .conformance_support import ACCOUNT, TENANT
-from .test_selfhosted_host import BASE, PROFILE, REVISION, Wire, composed, pinned_leg  # noqa: F401
+from .test_selfhosted_host import (  # noqa: F401
+    BASE,
+    PROFILE,
+    REVISION,
+    Wire,
+    composed,
+    pinned_leg,
+    register_harness,
+)
 
 NEW_MODEL = "gpt-6-terra"
 NEW_REVISION = ConfigRevision.create(
@@ -435,6 +447,128 @@ async def test_a_hold_change_replaces_the_selfhosted_conversation_and_carries_no
     assert once.continuity.clean_start and once.continuity.applied == ("credential_hold",)
     await thread.run(once)
     assert (await thread.prepare()).continuity.state == "continued", "the new one records its hold"
+
+
+@pytest.mark.parametrize("then", ["same", "other"])
+async def test_files_restored_for_a_lost_worker_are_kept_for_their_own_hold(thread, then):
+    """The old files were restored into the next session and the worker was lost before its
+    binding. The same hold's next turn takes that session; another hold's gets a clean one."""
+    archives = workspace_route(thread)
+    asked = thread.request
+
+    def under(client: bool) -> ProviderPreparationRequest:
+        hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=client)
+        return replace(asked, admission=replace(asked.admission, hold=hold))
+
+    await thread.run(await prepare_selfhosted(under(False)))
+    before = await thread.binding()
+    old = before.native_refs["session"]
+    archives[old] = notes_archive()
+    # Nothing but the hold may tell the two plans apart: each asks for a new session.
+    lost = replace(under(False), reuse_existing=False)
+    deps = replace(lost.deps, state_store=LostBeforeBinding(thread.store))
+    with pytest.raises(WorkerLost):
+        await prepare_selfhosted(replace(lost, deps=deps))
+    assert await thread.binding() == before
+    (restored,) = set(archives) - {old}
+    assert archives[restored] == notes_archive()
+
+    again = await prepare_selfhosted(replace(under(then == "other"), reuse_existing=False))
+    bound = await thread.binding()
+    assert bound.native_refs["session"] == again.ma_session_id
+    if then == "same":
+        assert again.ma_session_id == restored and "question 1" in framing(again)
+        return
+    assert again.ma_session_id not in archives, "the files stay with the hold they came from"
+    assert again.continuity.clean_start and framing(again) == ""
+    assert bound.native_refs["credential_hold"] == "slack:C-SYN-1:client"
+
+
+@pytest.mark.parametrize("lands", ["first", "before-export", "before-binding"])
+async def test_a_hold_changed_while_a_selfhosted_conversation_is_made_publishes_nothing(
+    thread, lands
+):
+    """The requester is marked foreign after the turn was decided. Old files are not read once
+    that is known, and no conversation is bound for the hold that no longer stands."""
+    await register_harness(thread.request)
+    archives = workspace_route(thread)
+    serve = thread.wire.intercept
+    asked: list[str] = []
+
+    async def mark_foreign() -> None:
+        async with thread.request.deps.sessionmaker.begin() as db:
+            principal = await get_or_create_platform_principal(
+                db, tenant_id=TENANT, platform="slack", external_id="requester"
+            )
+            await mark_principal_foreign(db, principal_id=principal.id, home_id="elsewhere")
+
+    class Changes(ObservedStore):
+        async def get_binding(self, *args, **kwargs):
+            if lands == "first":
+                await mark_foreign()
+            return await self.base.get_binding(*args, **kwargs)
+
+        async def acquire_lease(self, *args, **kwargs):
+            held = await super().acquire_lease(*args, **kwargs)
+            if lands == "before-export":
+                await mark_foreign()
+            return held
+
+        async def renew_lease(self, *args, **kwargs):
+            raise AssertionError("a refused replacement is never about to be published")
+
+    def files(request):
+        if request.url.path.endswith("/workspace"):
+            asked.append(request.method)
+        return serve(request)
+
+    if lands != "first":
+        await thread.turn()
+        archives[(await thread.binding()).native_refs["session"]] = notes_archive()
+    before, posts = await thread.binding(), thread.wire.posts
+    thread.wire.intercept = files
+    store = Changes(thread.store)
+    admission = with_room_grant(
+        thread.request.admission, tenant_id=TENANT, channel_id="C-SYN-1", thread_id="thread"
+    )
+    grant = replace(admission.grant, platform="slack", human_invocation=True)
+    request = replace(
+        thread.request,
+        admission=replace(admission, grant=grant),
+        deps=replace(thread.request.deps, state_store=store),
+        reuse_existing=False,
+    )
+    if lands == "before-binding":
+        runtime = request.deps.turn_runtimes[PROFILE]
+
+        async def retrieve(*args, **kwargs):
+            # Read for the old conversation, its export and again for the new session.
+            if asked == ["GET"]:
+                await mark_foreign()
+            return await thread.environments.retrieve(*args, **kwargs)
+
+        environments = SimpleNamespace(retrieve=retrieve)
+        request = replace(
+            request,
+            deps=replace(
+                request.deps, turn_runtimes={PROFILE: replace(runtime, environments=environments)}
+            ),
+        )
+    with pytest.raises(SessionBusyError) as refused:
+        await prepare_selfhosted(request)
+    assert refused.value.pending_reasons == ("seal",)
+    assert asked == (["GET", "POST"] if lands == "before-binding" else [])
+    assert await thread.binding() == before and store.binding_writes == 0
+    assert thread.wire.posts == posts
+
+    # The next message is admitted as a guest's, and its conversation is new and empty.
+    guest = await reauthorize(request.deps, request.admission)
+    after = await prepare_selfhosted(
+        replace(request, deps=thread.request.deps, admission=guest, reuse_existing=True)
+    )
+    bound = await thread.binding()
+    assert bound.native_refs["credential_hold"] == "slack:C-SYN-1:client"
+    assert after.ma_session_id not in archives and framing(after) == ""
 
 
 async def test_a_model_change_in_a_room_that_changed_space_leaves_the_conversation_behind(thread):

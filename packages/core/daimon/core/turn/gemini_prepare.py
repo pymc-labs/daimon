@@ -331,6 +331,9 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             part: str(value) for part, value in asdict(run).items() if value is not None
         }
         creator = ":run:" + request_digest(whole)
+    # And a conversation's for its credential hold alone: one created under another hold and
+    # never bound is not returned to this turn.
+    creator += f":hold:{credential_hold_record(admission)}"
 
     async def created(era: str) -> ProviderBinding:
         agent = deployment.native_agent

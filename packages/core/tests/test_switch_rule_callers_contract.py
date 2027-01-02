@@ -554,6 +554,9 @@ _CORE_RULES = {
     ("turn/selfhosted_host.py", "_prepare_selfhosted"): ProviderRule(
         "runtime", "raises", "prepared agent and runtime configuration"
     ),
+    ("turn/selfhosted_host.py", "_prepare_selfhosted.decide_again"): ProviderRule(
+        "runtime", "raises", "the turn's access, decided again after a wait"
+    ),
     ("turn/selfhosted_host.py", "prepare_selfhosted"): ProviderRule(
         "runtime", "raises", "prepared agent and runtime configuration"
     ),
@@ -1647,6 +1650,10 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/selfhosted_deployment.py", "reading_runtime"): (1, 0),
     ("packages/core/daimon/core/turn/selfhosted_deployment.py", "reading_runtime.no_plan"): (1, 0),
     ("packages/core/daimon/core/turn/selfhosted_host.py", "_prepare_selfhosted"): (4, 0),
+    (
+        "packages/core/daimon/core/turn/selfhosted_host.py",
+        "_prepare_selfhosted.decide_again",
+    ): (1, 0),
     ("packages/core/daimon/core/turn/selfhosted_host.py", "prepare_selfhosted"): (2, 0),
     ("packages/core/daimon/core/turn/selfhosted_host.py", "runtime_for"): (2, 0),
     ("packages/core/daimon/core/turn/selfhosted_records.py", "resolve_records"): (2, 0),

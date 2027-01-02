@@ -3872,10 +3872,8 @@ async def test_an_ordinary_selfhosted_preparation_reads_and_writes_what_it_did(c
     assert counts == {"fresh": (8, 4), "reused": (6, 1), "released": (23, 7)}
 
 
-@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
-async def test_a_selfhosted_conversation_records_the_hold_its_credential_is_made_with(
-    composed, monkeypatch
-):
+async def register_harness(request: ProviderPreparationRequest) -> None:
+    """The team's harness as set up in the web app, so the provider counts as available."""
     from daimon.core.stores import selfhosted_catalog
     from daimon.core.stores.domain import SelfHostedSetupRow
     from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
@@ -3883,9 +3881,6 @@ async def test_a_selfhosted_conversation_records_the_hold_its_credential_is_made
     from daimon.testing.factories import make_account
     from mux.contracts.extensions import ExtensionConfig
 
-    request, wire, _, _ = composed
-    runtime = request.deps.turn_runtimes[PROFILE]
-    deps = replace(request.deps, turn_runtimes={}, turn_runtime_factory=lambda _: runtime)
     async with request.deps.sessionmaker.begin() as db:
         tenant = await get_tenant(db, TENANT)
         await make_account(db, tenant=tenant, id=ACCOUNT)
@@ -3916,6 +3911,16 @@ async def test_a_selfhosted_conversation_records_the_hold_its_credential_is_made
     )
     async with request.deps.sessionmaker.begin() as db:
         await selfhosted_catalog.upsert_setup(db, setup)
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_selfhosted_conversation_records_the_hold_its_credential_is_made_with(
+    composed, monkeypatch
+):
+    request, wire, _, _ = composed
+    runtime = request.deps.turn_runtimes[PROFILE]
+    deps = replace(request.deps, turn_runtimes={}, turn_runtime_factory=lambda _: runtime)
+    await register_harness(request)
     patch_hosted(monkeypatch, PROFILE, prepare_runtime=None)  # the composed one needs no setup
     await refuses_a_hold_that_changes_once_the_runtime_is_built(
         replace(request, deps=deps), selfhosted_host, monkeypatch

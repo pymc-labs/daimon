@@ -758,7 +758,20 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     request = replace(request, space_binding=space_label.value)
     continuity = CONTINUED
     environment_id = spec.environment.id
-    create_key = "selfhosted:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json() + digest))
+    # The credential hold names the session too: working files restored under one hold sit in a
+    # session no other hold's turn is given. It is not in `digest`, which an open conversation's
+    # binding records: a changed hold replaces that one by its own rule (`select_replacement`).
+    create_key = "selfhosted:prepare:" + str(
+        uuid5(NAMESPACE_URL, slot.model_dump_json() + digest + credential_hold_record(current))
+    )
+
+    async def decide_again() -> None:
+        """Refuse a turn whose admission changed since this conversation was planned. Asked
+        after each wait, before old files are exported and before a binding is published."""
+        final = await reauthorize(request.deps, current)
+        require_prepared_settings(current, final, attended=False)
+        if final != current:
+            raise AdmissionDenied(reason="backend_unsupported")
 
     def session_ref(bound: ProviderBinding) -> ResourceRef:
         return ResourceRef(
@@ -821,6 +834,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             era: str, resources: tuple[ResourceBinding, ...], lease: Lease
         ) -> ProviderBinding:
             native, published = await created(era)
+            await decide_again()
             successors.append(native)
             return published
 
@@ -828,6 +842,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             # The successor is the session `created(era)` names: restore creates it first.
             if session.backend is None or session.ref is None:
                 return WorkspaceCarry(in_place=False)
+            await decide_again()
             sessions = session.backend.sessions
             try:
                 export = await sessions.export(
@@ -940,6 +955,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
+        await decide_again()
         binding = await store.put_binding(published, expected_generation=0)
     elif isinstance(decision, ReplaceSession):
         replacement = await replaced(binding, decision.reasons)

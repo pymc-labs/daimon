@@ -1317,7 +1317,7 @@ async def test_a_turn_refused_adoption_runs_on_that_conversation_once_prepared(
     assert live.effective_config.memory_store_id == "memstore_old"
 
 
-@pytest.mark.parametrize("change", ["pin", "seal"])
+@pytest.mark.parametrize("change", ["pin", "seal", "hold"])
 async def test_recovery_create_rechecks_after_transcript_replay(
     db_session, db_committing_engine, monkeypatch, change
 ):
@@ -1328,7 +1328,7 @@ async def test_recovery_create_rechecks_after_transcript_replay(
     from daimon.core.turn import run
 
     async def replay(*args, **kwargs):
-        await policy(change)
+        await (_mark_foreign(factory, tenant) if change == "hold" else policy(change))
         return None
 
     monkeypatch.setattr(run, "_replay_previous_session", replay)
@@ -1348,6 +1348,12 @@ async def test_recovery_create_rechecks_after_transcript_replay(
     if change == "pin":
         with pytest.raises(AdmissionDenied):
             await recover()
+        assert transport.creates == before
+    elif change == "hold":
+        # The member's conversation was read for this successor: no guest's session gets it.
+        with pytest.raises(SessionBusyError) as busy:
+            await recover()
+        assert busy.value.pending_reasons == ("credential_hold",)
         assert transport.creates == before
     else:
         recovered = await recover()

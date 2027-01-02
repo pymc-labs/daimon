@@ -99,7 +99,7 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
-from daimon.core.stores.domain import TaskContinuationRow, TransferKind
+from daimon.core.stores.domain import TaskContinuationRow, TransferKind, TurnOriginRow
 from daimon.core.stores.gemini_runtime_state import complete
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
@@ -235,7 +235,6 @@ from daimon.core.turn.prepare import (
     insert_mapping,
     private_receiver_listing,
     private_routine_receiver,
-    room_space_for_turn,
     stamp_session_seal,
 )
 from daimon.core.turn.progress_plans import progress_plans_prefix
@@ -1192,6 +1191,18 @@ async def _move_turn_marker(
     )
 
 
+def _origin_under(origin: TurnOriginRow, admission: Admission) -> TurnOriginRow:
+    """The turn's origin as its controls name it under `admission`: who asks and the room, as
+    decided again for a recovery. Only ever held more tightly than when the turn began."""
+    return origin.model_copy(
+        update={
+            "sender_foreign": origin.sender_foreign
+            or (admission.hold is not None and admission.hold.client),
+            "shared_channel": origin.shared_channel or admission.shared_channel,
+        }
+    )
+
+
 def _in_flight_origin(
     prepared: PreparedTurn, dead: SessionSnapshot | None, space: str | None
 ) -> Origin:
@@ -1376,7 +1387,11 @@ async def _replace_dead_session_locked(
             recorded_space = (
                 dead_snapshot.space_binding if dead_snapshot is not None else prepared.space_binding
             )
-            current_space = await room_space_for_turn(
+            # Decided again after the lock wait, as an adoption is: what may be replayed, and
+            # the credential and record of the successor, all follow this one admission. A
+            # hold that changed while waiting starts clean under the new hold; a seal added
+            # meanwhile is stamped on the successor; a pin raises `AdmissionDenied`.
+            admission, current_space = await decide_in_room(
                 deps,
                 admission,
                 tenant_id=tenant_id,
@@ -4143,8 +4158,10 @@ async def run_prepared_turn_impl(
                         ):
                             controls = (
                                 render_turn_origin(
-                                    current_origin,
-                                    effective_is_admin=recovery_admission.is_admin,
+                                    _origin_under(current_origin, recovery_admission),
+                                    # A held turn has no admin standing (`admit`).
+                                    effective_is_admin=recovery_admission.is_admin
+                                    and recovery_admission.hold is None,
                                     features=recovery_admission.features,
                                     session_state=told_state,
                                     private=dm_private_run.get(),

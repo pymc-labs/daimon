@@ -9,6 +9,10 @@ from mux.state.lease import Lease, LeaseBusy
 from mux.state.store import StateStore
 
 
+class WorkerLost(Exception):
+    """Stands for a process that ends: nothing after it runs, nothing is cleaned up by name."""
+
+
 class ObservedStore:
     def __init__(self, base: StateStore) -> None:
         self.base = base
@@ -30,3 +34,11 @@ class ObservedStore:
         except LeaseBusy:
             self.blocked.set()
             raise
+
+
+class LostBeforeBinding(ObservedStore):
+    """The worker is lost once the conversation is made and before its binding is written."""
+
+    async def put_binding(self, *args: Any, **kwargs: Any) -> Any:
+        self.binding_writes += 1
+        raise WorkerLost
