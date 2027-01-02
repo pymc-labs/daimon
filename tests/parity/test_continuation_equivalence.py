@@ -153,12 +153,13 @@ async def test_dispatch_effects_match_recording(
             real = getattr(wakes, name)
 
             async def wrapped(*args, **kwargs):
-                # An omitted skip reason and the explicit default None have the same write;
-                # the row and error class only label the ops issue a failed skip reports.
+                # Omitted skip reasons and start guards behave like an explicit None.
+                # The row and error class only label the ops issue a failed skip reports.
                 call = {
                     k: v
                     for k, v in kwargs.items()
-                    if (k != "skip_reason" or v is not None) and k not in ("row", "error_class")
+                    if (k not in ("skip_reason", "may_start") or v is not None)
+                    and k not in ("row", "error_class")
                 }
                 events.append((name, call))
                 if scenario == "claim_lost" and name == "claim_wake":

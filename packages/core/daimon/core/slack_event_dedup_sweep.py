@@ -12,11 +12,14 @@ event?". `_RETENTION` is a module constant, not a setting: `.env.example` is
 generated from the Settings models, and a knob with a 1700x margin is not
 worth that churn.
 
+A row that still owes somebody a notice is kept past that, for as long as the
+pass of a Slack process can settle it (`stores.message_endings.prunable`).
 Deleting a row here never recovers a crashed turn — pruning is deliberately
-out-of-band from any turn path, never per-turn.
+out-of-band from any turn path, never per-turn. The registrations of dead Slack
+processes that no row names any more go with it.
 
-Shell-only: opens one session, delegates the delete to the store's
-select-keys-then-delete helper, commits, and logs the count. `now` is
+Shell-only: opens one session for each of the two, delegates to the stores,
+commits, and logs the count. `now` is
 injected, never read from a clock inside this module, and there is no
 try/except here — the scheduler's call site owns the boundary catch, exactly
 as it does for the existing sweepers (`wizard_sweep.py`,
@@ -29,7 +32,8 @@ from datetime import datetime, timedelta
 from typing import Final
 
 import structlog
-from daimon.core.stores.slack_event_dedup import delete_event_dedup_older_than
+from daimon.core.stores.message_workers import prune_workers
+from daimon.core.stores.slack_event_dedup import SLACK_ROWS, delete_event_dedup_older_than
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -51,5 +55,8 @@ async def sweep_expired_slack_event_dedup(
     """
     async with session_factory() as session, session.begin():
         count = await delete_event_dedup_older_than(session, cutoff=now - _RETENTION, limit=limit)
+    # After that commit: its row locks must not be held beside these.
+    async with session_factory() as session, session.begin():
+        await prune_workers(session, platform="slack", rows=SLACK_ROWS)
     _log.info("slack_event_dedup_sweep.expired", count=count)
     return count

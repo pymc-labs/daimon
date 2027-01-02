@@ -49,10 +49,15 @@ _REPLACEMENT = "sess_parity_test"
 _FIRST = "sess_first"
 _OTHER_TURN = "the-other-turns-card"
 
-#: Teams with `teams_message_lifecycle` on.
+#: Each also as a process that records how its messages end.
+_DISCORD_RECORDED = "discord, messages recorded"
+_SLACK_RECORDED = "slack, messages recorded"
 _TEAMS_RECORDED = "teams, messages recorded"
 
-_platforms = pytest.mark.parametrize("platform", ["discord", "slack", "teams", _TEAMS_RECORDED])
+_platforms = pytest.mark.parametrize(
+    "platform",
+    ["discord", _DISCORD_RECORDED, "slack", _SLACK_RECORDED, "teams", _TEAMS_RECORDED],
+)
 
 
 @dataclass
@@ -131,10 +136,13 @@ class _Room:
         }
         if self.platform == "slack":
             return await SlackDriver().dispatch_turn(
-                **common, channel_id=self.parent_id, thread_ts=self.thread_id
+                **common,
+                channel_id=self.parent_id,
+                thread_ts=self.thread_id,
+                records=self.records_messages,
             )
         driver = (
-            DiscordDriver()
+            DiscordDriver(message_mode="writer" if self.records_messages else "reader")
             if self.platform == "discord"
             else TeamsDriver(writes_messages=self.records_messages)
         )
@@ -148,8 +156,8 @@ def _stream(session_id: str) -> str:
 async def _room(
     platform: str, db_session: AsyncSession, factory: async_sessionmaker[AsyncSession]
 ) -> _Room:
-    records_messages = platform == _TEAMS_RECORDED
-    platform = "teams" if records_messages else platform
+    records_messages = platform in (_DISCORD_RECORDED, _SLACK_RECORDED, _TEAMS_RECORDED)
+    platform = platform.partition(",")[0]
     if platform == "slack":
         workspace, user, parent, thread = "T_MARKER", "U_MARKER", "C_MARKER", "9000006000.000001"
     else:

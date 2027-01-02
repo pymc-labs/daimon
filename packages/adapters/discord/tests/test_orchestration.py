@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import types
 import uuid
 from collections.abc import AsyncIterator, Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +19,7 @@ import aiohttp
 import anthropic as _anthropic
 import discord
 import pytest
+import structlog
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -28,6 +30,7 @@ from daimon.core.config import McpSettings, ThreadNamingSettings
 from daimon.core.discord_card import component_text
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -47,15 +50,20 @@ from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_thread_session
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_channel_budget
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.message_processes import register_process
 from daimon.testing.settings_mock import mock_settings
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_MODEL_ID, ma_session
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import make_tenant
+from .discord_wire import wired
 from .harness import make_bot
+from .recorded_room import snowflake
 from .shared_fakes import make_channel_message as _make_channel_message
 from .shared_fakes import make_turn_deps as _make_turn_deps
 
@@ -296,6 +304,74 @@ class TestNewThreadCreation:
         assert bot.turn_queue.in_flight() == 0
         assert bot.turn_queue.depth() == 0
         assert bot._processing == set()  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.parametrize("during", ["admission", "the thread's naming", "a rate limit"])
+    @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
+    @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
+    @patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
+    async def test_a_stop_before_the_thread_opens_leaves_a_recorded_mention_waiting(
+        self,
+        mock_resolve: AsyncMock,
+        mock_find_env: AsyncMock,
+        mock_find_agent: AsyncMock,
+        db_session: AsyncSession,
+        db_session_factory: async_sessionmaker[AsyncSession],
+        during: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Admission lets the turn in. Nor is a model asked to name the thread, or a creation
+        that met a rate limit repeated."""
+        tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+        await _setup_workspace_and_config(db_session, tenant.id)
+        owner = await register_process(db_session, platform="discord", mode="writer")
+        await db_session.commit()
+        mock_resolve.return_value = _stub_resolved_config()
+        mock_find_agent.return_value = "ag_test"
+        runtime = replace(
+            _make_runtime(tenant.id, db_session_factory),
+            owner_key=owner,
+            message_mode="writer",
+            heartbeat=OwnerHeartbeat(confirmed_at=math.inf),
+        )
+        assert runtime.settings.discord is not None
+        runtime.settings.discord.startup_replay_minutes = 15
+        bot = make_bot(runtime)
+        message = _make_channel_message()
+        message.id = discord.utils.time_snowflake(datetime.now(UTC))
+        message.reply, message.add_reaction = AsyncMock(), AsyncMock()  # pyright: ignore[reportAttributeAccessIssue]
+        message.remove_reaction, message.create_thread = AsyncMock(), AsyncMock()  # pyright: ignore[reportAttributeAccessIssue]
+
+        async def environment(*_: object, **__: object) -> str:
+            if during == "admission":
+                bot.stop_intake()
+            return "env_test"
+
+        async def names_threads(*_: object, **__: object) -> bool:
+            if during == "a rate limit":
+                return False
+            bot.stop_intake()
+            return True
+
+        mock_find_env.side_effect = environment
+        if during != "admission":
+            bot._feature_on = names_threads  # type: ignore[method-assign]
+
+        async with wired(bot, monkeypatch) as wire:
+            message.create_thread.side_effect = wire.send  # pyright: ignore[reportAttributeAccessIssue]
+            wire.failures, wire.then = [429], bot.stop_intake
+            await bot.on_message(message)
+
+        mock_find_env.assert_awaited()
+        assert bot.draining
+        cast(Any, runtime.anthropic).messages.create.assert_not_called()
+        assert wire.asked == (["POST"] if during == "a rate limit" else [])
+        message.reply.assert_not_awaited()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        message.channel.send.assert_not_awaited()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+        waiting = await db_session.execute(
+            text("SELECT handled, ending, owner_key FROM discord_message_admissions")
+        )
+        assert waiting.all() == [(False, None, owner)]
+        assert bot.turn_queue.in_flight() == 0
 
     @pytest.mark.parametrize(
         ("lookup", "reused"),
@@ -1077,6 +1153,10 @@ class TestProtectedChannelAdmission:
             message.create_thread.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
 
+def _refused_as_protected(logs: list[Any]) -> list[Any]:
+    return [entry for entry in logs if entry["event"] == "turn.skipped.writers_none"]
+
+
 class TestProtectedChannelNotice:
     """QA-NEW13: a mention in a Who-can-post-Nobody channel is not silent. The
     mention gets a 🔒 reaction and the author a direct message naming the rule
@@ -1104,6 +1184,7 @@ class TestProtectedChannelNotice:
             message = _make_channel_message(channel_id=789, author_id=author_id)
             message.channel.category_id = None
         message.author.send = AsyncMock()
+        message.id = snowflake()  # a replay drops an old one
         return message
 
     @pytest.mark.parametrize("in_thread", [False, True], ids=["channel", "thread-under-it"])
@@ -1205,8 +1286,10 @@ class TestProtectedChannelNotice:
         )
         message = self._protected_message()
 
-        await bot.on_message(message, startup_replay=True)
+        with structlog.testing.capture_logs() as logs:
+            await bot.on_message(message, startup_replay=True)
 
+        assert [entry.get("state") for entry in _refused_as_protected(logs)] == ["protected"]
         message.add_reaction.assert_not_called()
         message.author.send.assert_not_called()
 
@@ -1341,12 +1424,18 @@ class TestProtectedChannelNotice:
         )
         message = self._protected_message()
 
-        with patch(
-            "daimon.adapters.discord.bot._channel_protection_state",
-            new=AsyncMock(return_value=ProtectionState.UNPROTECTED),
+        with (
+            patch(
+                "daimon.adapters.discord.bot._channel_protection_state",
+                new=AsyncMock(return_value=ProtectionState.UNPROTECTED),
+            ) as at_entry,
+            structlog.testing.capture_logs() as logs,
         ):
             await bot.on_message(message, startup_replay=True)
 
+        at_entry.assert_awaited()
+        [refusal] = _refused_as_protected(logs)
+        assert "state" not in refusal, "admission refused it, not the entry check"
         message.channel.send.assert_not_called()
         assert ("🔒",) not in [c.args for c in message.add_reaction.await_args_list], (
             "no lock reaction (the entry's 👀 is the existing pre-admission acknowledgement)"
@@ -2733,6 +2822,30 @@ class TestOverCapQueue:
             assert ctx.bot.turn_queue.in_flight() == 0
             gate.set()
             await _settle_background(ctx.bot)
+
+
+@pytest.mark.parametrize("lost", [True, False])
+async def test_the_card_of_a_turn_that_did_not_run_is_not_ended_after_a_loss(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    lost: bool,
+) -> None:
+    """Discord limits the edit, and the process loses its messages in that pause."""
+    async with (
+        _over_cap_turn(db_session, db_session_factory) as ctx,
+        wired(ctx.bot, monkeypatch) as wire,
+    ):
+        owns = [True]
+        ctx.bot.may_show_failure = lambda: owns[0]  # type: ignore[method-assign]
+        ctx.card.edit.side_effect = wire.edit
+        wire.failures = [429]
+        if lost:
+            wire.then = lambda: owns.__setitem__(0, False)
+        ctx.stop()
+        async with hang_limit("the stopped turn"):
+            await ctx.turn
+        assert wire.asked == ["PATCH"] * (1 if lost else 2)
 
 
 def _give_thread(message: discord.Message, *, thread_id: int, card_id: int) -> MagicMock:

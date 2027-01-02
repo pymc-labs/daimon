@@ -18,6 +18,7 @@ from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.dm_access import dm_agents_of
 from daimon.core.dm_settings import MAX_SUBJECTS, NO_DMS, DmActor, DmRuleSpec, PlatformId
 from daimon.core.errors import UserFacingError
+from daimon.core.stores.access_policy import policy_base
 from daimon.core.stores.domain import DmRuleSubject
 from daimon.core.web_admin import ModuleName, WebAdmin, WebAdminError
 from fastmcp import Context, FastMCP
@@ -72,6 +73,9 @@ async def _change_impl(
         people = [uuid.UUID(p) for p in invoker_people]
     except ValueError as err:
         raise ToolError("invoker_people must be person ids.") from err
+    # No chat tool shows who may start turns, so the change is made from the policy of now.
+    async with runtime.session_factory() as db:
+        base = await policy_base(db, tenant_id=actor.tenant_id)
     dm_changed = await _change_dm(runtime, actor, dm_default_agent, dm_rules)
     try:
         changed = await web_admin.change_settings(
@@ -79,6 +83,7 @@ async def _change_impl(
             actor,
             now(),
             agents=await agent_names(runtime, actor.tenant_id),
+            base=base,
             modules=modules,
             default_agent=default_agent,
             everyone_invokes=everyone_invokes,

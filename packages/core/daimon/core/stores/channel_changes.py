@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Final
 
@@ -37,21 +37,53 @@ async def record_change(
     at: datetime | None = None,
 ) -> None:
     """Add one change row; a no-op change (same before and after) records nothing."""
-    if before == after:
-        return
-    row = ChannelChange(
+    await record_changes(
+        session,
         tenant_id=tenant_id,
         platform=platform,
-        channel_id=channel_id,
+        channel_ids=(channel_id,),
         setting=setting,
         before=before,
         after=after,
         actor_account_id=actor_account_id,
         surface=surface,
+        at=at,
     )
+
+
+async def record_changes(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_ids: Sequence[str],
+    setting: ChannelSetting,
+    before: JsonValue,
+    after: JsonValue,
+    actor_account_id: uuid.UUID | None,
+    surface: ChangeSurface,
+    at: datetime | None = None,
+) -> None:
+    """The same change of several channels: one row for each (`record_change`), in one insert."""
+    if before == after:
+        return
+    rows = [
+        ChannelChange(
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            setting=setting,
+            before=before,
+            after=after,
+            actor_account_id=actor_account_id,
+            surface=surface,
+        )
+        for channel_id in channel_ids
+    ]
     if at is not None:
-        row.at = at
-    session.add(row)
+        for row in rows:
+            row.at = at
+    session.add_all(rows)
     await session.flush()
 
 

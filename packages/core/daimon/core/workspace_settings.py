@@ -28,7 +28,9 @@ from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.stores import identity, web_people
 from daimon.core.stores.access_policy import (
+    PolicyBase,
     load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     lock_policy_writes_exclusive_retrying,
     set_access_policy,
@@ -134,19 +136,22 @@ async def _change_policy(
     *,
     tenant_id: uuid.UUID,
     subject: Subject,
+    base: PolicyBase,
     build: Callable[[TenantAccessPolicy], dict[str, object]],
 ) -> TenantAccessPolicy:
-    """Merge what `build` returns for the stored policy, under the policy lock, as an admin."""
+    """Merge what `build` returns for the stored policy, under the policy lock, as an admin.
+    `base` is the policy the caller read before choosing the change: one that changed since is
+    refused with `PolicyMovedOn`."""
     await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
     await lock_access_policy(session, tenant_id=tenant_id)
-    current = await load_access_policy(session, tenant_id=tenant_id)
+    current, _ = await load_access_policy_to_change(session, tenant_id=tenant_id)
     _require_admin(current, subject)
     try:
         updated = TenantAccessPolicy.model_validate(current.model_dump() | build(current))
     except ValidationError as exc:
         raise SettingRefused("That value isn't allowed. Nothing changed.") from exc
     if updated != current:
-        await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+        await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
     return updated
 
 
@@ -157,12 +162,18 @@ async def set_invokers(
     subject: Subject,
     platform: str,
     user_ids: Sequence[str],
+    base: PolicyBase,
     trusted: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """Replace who may start turns; an empty list lets everyone. Returns the stored list."""
+    """Replace who may start turns; an empty list lets everyone. Returns the stored list.
+    `base` as for `_change_policy`."""
     parsed = parse_invokers(user_ids, platform=platform, trusted=trusted)
     policy = await _change_policy(
-        session, tenant_id=tenant_id, subject=subject, build=lambda _: {"invoker_user_ids": parsed}
+        session,
+        tenant_id=tenant_id,
+        subject=subject,
+        base=base,
+        build=lambda _: {"invoker_user_ids": parsed},
     )
     return policy.invoker_user_ids
 
@@ -293,8 +304,10 @@ async def set_invoker_people(
     tenant_id: uuid.UUID,
     subject: Subject,
     person_ids: Sequence[uuid.UUID] | None,
+    base: PolicyBase,
 ) -> InvokerPeople:
-    """Limit who may start turns to these people; None lets everyone.
+    """Limit who may start turns to these people; None lets everyone. `base` as for
+    `_change_policy`.
 
     Each person is listed by every id their turns can run as, so the limit holds in
     the web app and in chat. Ids of people the web app doesn't know stay listed.
@@ -315,5 +328,7 @@ async def set_invoker_people(
             raise SettingRefused("Pick at least one person, or let everyone. Nothing changed.")
         return {"invoker_user_ids": listed}
 
-    policy = await _change_policy(session, tenant_id=tenant_id, subject=subject, build=build)
+    policy = await _change_policy(
+        session, tenant_id=tenant_id, subject=subject, base=base, build=build
+    )
     return _named(policy.invoker_user_ids, known)

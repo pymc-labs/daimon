@@ -264,12 +264,15 @@ async def test_real_gate_and_adapter_denial_have_no_native_sends_or_provider_roo
                 settings=SimpleNamespace(discord=None),
             ),
             _wait_for_orphan_recovery=AsyncMock(),
+            _messages=SimpleNamespace(may_not_start=lambda: False),
             # The default protected-channel signal is a platform reaction, never a native send.
             _signal_protected_channel=AsyncMock(),
         ),
     )
 
     bot._orchestrate_observed_guarded = MethodType(DaimonBot._orchestrate_observed_guarded, bot)  # pyright: ignore[reportPrivateUsage]
+    bot._check_may_start = MethodType(DaimonBot._check_may_start, bot)  # pyright: ignore[reportPrivateUsage]
+    bot._refuse_turn = MethodType(DaimonBot._refuse_turn, bot)  # pyright: ignore[reportPrivateUsage]
 
     async def invoke(observer: AdmissionObserver) -> None:
         async def observed(*args: Any, **kwargs: Any) -> object:

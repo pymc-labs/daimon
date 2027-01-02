@@ -109,6 +109,11 @@ def _sent_at(inbound: TeamsInbound, now: datetime) -> datetime:
     return sent if sent.tzinfo is not None else sent.replace(tzinfo=UTC)
 
 
+def sent_by(inbound: TeamsInbound) -> datetime:
+    """When a message read from Graph was sent; before everything when that is unknown."""
+    return _sent_at(inbound, datetime.min.replace(tzinfo=UTC))
+
+
 def too_old_to_replay(inbound: TeamsInbound, now: datetime) -> bool:
     """One with no timestamp counts as old: its age is unknown."""
     return inbound.timestamp is None or _sent_at(inbound, now) < now - REPLAY_MAX_AGE

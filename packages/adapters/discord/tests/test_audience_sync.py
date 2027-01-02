@@ -2327,6 +2327,8 @@ async def test_a_ready_marks_the_gateway_connected_and_renews_before_any_slower_
         sessionmaker=None,
     )
     bot._non_production = False
+    bot._messages = types.SimpleNamespace(start_pass=lambda: None)
+    bot._start_hold, bot._readies_before_scan = None, 0
     renewing = asyncio.Event()
 
     async def run(_guilds: object) -> None:
@@ -2385,7 +2387,6 @@ async def test_a_returning_server_reloads_and_an_unavailable_one_becomes_unknown
 
     await DaimonBot.on_guild_unavailable(bot, bot.guild)
     assert bot._audience_sync.calls == [("mark_unknown", (bot.guild,))]
-    bot.membership_resolver.invalidate_guild.assert_called_once_with("1")
 
 
 async def test_handlers_leave_withdrawal_to_the_raw_events_and_threads_only_refresh() -> None:

@@ -87,6 +87,8 @@ class Discord:
         self.world = world
         self.http = _HTTP(evidence_id="sim", parent_channel_id=CHANNEL)
         self._next_id = 5000
+        #: What a test's own process is, beside the stock runtime: who it is, what it records.
+        self.process: dict[str, Any] = {}
         self._serve_rest()
         self._boot()
 
@@ -111,6 +113,7 @@ class Discord:
             deployment_default=world.deps.deployment_default,
             resolver_cache=world.deps.resolver_cache,
             turn_deps=world.deps,
+            **self.process,
         )
         self.bot = _Bot(
             runtime=runtime, intents=discord.Intents.none(), http_client=cast(HTTPClient, self.http)
@@ -165,6 +168,13 @@ class Discord:
 
     async def say(self, text: str, *, thread: int | None = None) -> list[str]:
         """Mention the bot in the channel (or a thread); return the posts the turn made."""
+        start = len(self.http.posts)
+        self.send(text, thread=thread)
+        await self.settle()
+        return self.texts(start)
+
+    def send(self, text: str, *, thread: int | None = None) -> int:
+        """The person's mention arrives; nothing waits for what it starts."""
         self._next_id += 1
         channel = thread or CHANNEL
         payload: dict[str, Any] = {
@@ -191,11 +201,9 @@ class Discord:
                 "flags": 0,
             },
         }
-        start = len(self.http.posts)
         self.http.history.setdefault(channel, []).append(json.loads(json.dumps(payload)))
         self.bot._connection.parse_message_create(cast("MessageCreateEvent", payload))  # pyright: ignore[reportPrivateUsage]
-        await self.settle()
-        return self.texts(start)
+        return self._next_id
 
     def thread_of_last_reply(self) -> int:
         """The thread the bot's latest post went to."""

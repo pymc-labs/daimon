@@ -238,6 +238,23 @@ async def _only_run(world: World) -> workflow_runs.RunRow:
     return await world.get(run_id)
 
 
+async def test_a_message_that_started_a_workflow_is_still_the_chats(
+    db_session: AsyncSession,
+) -> None:
+    world, server = await _world(db_session), Server()
+    said = server.message(ALICE)
+    await _said(world, server, said)
+    assert [event.delivery_id for event in await _recorded(world)] == [f"discord:{said.id}"]
+    async with world.sm() as s:
+        assert not await workflow_triggers.chat_message_taken(
+            s,
+            tenant_id=world.tenant_id,
+            platform="discord",
+            channel_id=str(ROOM),
+            message_id=str(said.id),
+        )
+
+
 SERVER = Server()
 
 

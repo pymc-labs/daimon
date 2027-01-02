@@ -27,7 +27,7 @@ from daimon.core.mcp_oauth import discovery
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import TenantScopeRef
 from daimon.core.stores import scoped_config_write, thread_provider_releases
-from daimon.core.stores.access_policy import set_selfhosted_models
+from daimon.core.stores.access_policy import policy_base, set_selfhosted_models
 from daimon.core.switch_cards import move_this_thread
 from daimon.core.thread_model_flow import build_thread_pick, pick_thread_model, thread_actor
 from daimon.core.thread_release import caller_slot
@@ -402,7 +402,12 @@ async def test_a_conversation_leaves_a_self_hosted_model_no_longer_offered(moves
     await moves.message(A, files=True)
     await moves.choose("setting", CLAUDE)
     async with moves.e2e.sessionmaker.begin() as db:
-        await set_selfhosted_models(db, tenant_id=moves.e2e.tenant_id, patterns=(OTHER_MODEL,))
+        await set_selfhosted_models(
+            db,
+            tenant_id=moves.e2e.tenant_id,
+            patterns=(OTHER_MODEL,),
+            base=await policy_base(db, tenant_id=moves.e2e.tenant_id),
+        )
 
     await moves.message(CLAUDE)
 

@@ -15,6 +15,7 @@ import contextlib
 import mimetypes
 import re
 import uuid
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -223,8 +224,11 @@ async def claim_inbound(
     tenant_id: uuid.UUID,
     sender: TeamsSender,
     reader: ThreadReader | None = None,
+    *,
+    sent_at: datetime | None = None,
 ) -> bool:
     """Answer an ask with a reply in a channel thread it opened. True when no turn follows.
+    `sent_at`, for a message a boot read back, leaves out the asks opened after it.
 
     Personal chats have no threads, so an ask sent by DM is answered on its card."""
     if parsed.kind != "channel" or ";messageid=" not in parsed.conversation_id:
@@ -240,6 +244,7 @@ async def claim_inbound(
             text=parsed.text.strip(),
             thread_id=parsed.conversation_id,
             files=_files(runtime, parsed, reader),
+            sent_at=sent_at,
         ),
     )
     if claimed is None:

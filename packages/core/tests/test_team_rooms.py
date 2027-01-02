@@ -20,6 +20,8 @@ from daimon.core.team_rooms import (
 )
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
+from daimon.testing.policy_races import stored_policy
+from daimon.testing.room_spaces import record_steps
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 OPERATOR = Subject(is_admin=True, operator=True)
@@ -189,9 +191,42 @@ async def test_a_mark_is_cleared_without_reading_the_room_and_all_at_once(
     assert "team_room_ids" not in policy.model_dump(), "left out, for a build before the mark"
 
 
+async def test_clearing_every_mark_is_one_change_of_all_rooms_however_many(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """An archive waits half a second for the policy, so the clear must not hold it by the room."""
+    statements: dict[int, int] = {}
+    for rooms in (("7001",), ("7001", "7002", "7003")):
+        tenant = await make_tenant(db_session, platform="discord", workspace_id=f"41{len(rooms)}")
+        marked = TenantAccessPolicy(internal_role_ids=("222",), team_room_ids=rooms)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=marked)
+        await db_session.commit()
+        steps: list[str] = []
+        with record_steps(db_session_factory, steps, other="statement"):
+            cleared = await clear_team_rooms(
+                db_session_factory, tenant_id=tenant.id, platform="discord", subject=OPERATOR
+            )
+        statements[len(rooms)] = len(steps)
+        assert cleared == rooms
+
+    kept = TenantAccessPolicy(internal_role_ids=("222",))
+    assert await stored_policy(db_session_factory, tenant.id) == (kept, 2)
+    async with db_session_factory() as session:
+        for room in ("7001", "7002", "7003"):
+            [row] = await list_changes(session, tenant_id=tenant.id, channel_id=room)
+            assert (row.platform, row.setting, row.before, row.after, row.surface) == (
+                "discord",
+                "team_room",
+                True,
+                False,
+                "cli",
+            )
+    assert statements[1] == statements[3], "the work in the database does not grow with the rooms"
+
+
 def test_the_mark_has_one_writer() -> None:
-    """Product code changes `team_room_ids` only through `set_team_room`, so every change
-    is checked and recorded. Found from the code: a call to `with_team_room`, or a call
+    """Product code changes `team_room_ids` only in `team_rooms.py`, so every change
+    is checked and recorded. Found from the code: a call to either helper, or a call
     that names `team_room_ids` on a policy, anywhere else fails here."""
     import ast
     from pathlib import Path
@@ -207,9 +242,10 @@ def test_the_mark_has_one_writer() -> None:
                 any(k.arg == "team_room_ids" for k in node.keywords)
                 or '"team_room_ids"' in ast.unparse(node).replace("'", '"')
             )
-            if name == "with_team_room" or builds:
+            if name in {"with_team_room", "without_team_rooms"} or builds:
                 writers.add(f"{path.relative_to(packages)}:{name}")
     assert writers == {
         "core/daimon/core/team_rooms.py:with_team_room",
+        "core/daimon/core/team_rooms.py:without_team_rooms",
         "core/daimon/core/permissions.py:_rebuilt",
     }

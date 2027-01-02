@@ -2497,3 +2497,24 @@ async def test_terminal_success_when_opt_out_lookup_fails_then_answer_lands_unpi
 
     text = _block_text(_last_update_blocks(fake_slack_web_client))
     assert "ask @Bo today" in text, "the answer lands with the person named, not tagged"
+
+
+@pytest.mark.parametrize("lost", ["before it ended", "while the balance is read", "never"])
+async def test_a_failure_is_shown_only_while_the_process_has_the_messages(
+    fake_slack_web_client: Any, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    """Otherwise the card stays as it is, and the next start finds it."""
+    lc, *_ = _make_lifecycle(fake_slack_web_client)
+    ours = lost != "before it ended"
+    lc._still_ours = lambda: ours  # pyright: ignore[reportPrivateUsage]
+
+    async def balance() -> None:
+        nonlocal ours
+        ours = lost == "never"
+
+    monkeypatch.setattr(lc, "_apply_balance", balance)
+    await lc.post_initial()
+    await lc.on_terminal_failure(TurnState(), RuntimeError("x"))
+    edits = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert len(edits) == (1 if lost == "never" else 0)
+    assert lc.told is (lost == "never") and lc.ended

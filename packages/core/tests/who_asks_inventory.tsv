@@ -68,6 +68,7 @@ packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_det
 packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_roster|load_roster|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_roster|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/slack/daimon/adapters/slack/agent_setup/submit.py|run_new_agent_submission|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp._offer|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
 packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp._orchestrate|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
 packages/adapters/slack/daimon/adapters/slack/github_connect.py|handle_github_command|load_roster|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/slack/daimon/adapters/slack/here.py|handle_here_command|load_here_card|1|other||this call does not choose a person-facing room answer

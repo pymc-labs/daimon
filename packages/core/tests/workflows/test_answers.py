@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from dataclasses import replace
+from datetime import datetime, timedelta
+from typing import Any
 
 import pytest
+from daimon.core._models import WorkflowWait
 from daimon.core.stores import tenants, web_identities, workflow_deliveries, workflow_waits
 from daimon.core.stores.accounts import get_account
 from daimon.core.workflows import answers, asks, engine, runs, waits
 from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
-from daimon.testing.workflows import NOW, make_world
+from daimon.testing.workflows import NOW, World, make_world
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic
 from pydantic import JsonValue
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 ASK = {
     "kind": "approval",
@@ -63,8 +67,13 @@ async def test_a_thread_answer_keeps_its_files_on_the_wait_and_the_step(
         thread_id="T1",
         files=ingest,
     )
+    other = replace(reply, thread_id="T2")
+    replied = replace(reply, thread_id=None, reply_to="M1")
+    asks_here = [await answers.awaits_reply(world.sm, said) for said in (reply, other, replied)]
+    assert asks_here == [True, False, True], "asked only, by thread or by the post replied to"
     claimed = await answers.claim_reply(world.sm, world.settings, reply, now=NOW)
     assert claimed is not None and claimed.status == "answered", claimed
+    assert await answers.awaits_reply(world.sm, reply), "answered, and still the ask's"
     [(file_id, (meta, content))] = state.files.items()
     assert (meta.filename, content) == ("notes.txt", b"hello"), "the file is uploaded once"
     async with world.sm() as s:
@@ -134,6 +143,183 @@ async def test_a_reply_in_a_thread_of_item_asks_answers_the_ask_it_replies_to(
     assert await reply("R0", None) == ("hint", ["waiting", "waiting"]), "no ask is guessed"
     assert await reply("R1", "M0") == ("answered", ["succeeded", "waiting"]), "its own item"
     assert await reply("R2", None) == ("answered", ["succeeded", "succeeded"]), "the last one"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize("found_by", ["thread", "reply"])
+async def test_a_message_answers_one_ask_however_often_it_is_delivered(
+    db_session: AsyncSession, platform: answers.Chat, found_by: str
+) -> None:
+    """Two people must approve "a"; then "b" is asked in the same thread. A message with the same
+    id in another thread is another message."""
+    ask = {k: v for k, v in ASK.items() if k not in ("answer", "next")}
+    nodes = {
+        "a": ask | {"min_approvals": 2, "next": "b"},
+        "b": ask | {"next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a", home="C1", platform=platform)
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    for person in ("7", "8"):
+        account = await make_account(db_session, tenant=tenant)
+        await make_platform_principal(
+            db_session, platform=platform, external_id=person, tenant=tenant, account=account
+        )
+    await db_session.commit()
+    run = await world.run()
+
+    async def post(key: str, thread: str, of: uuid.UUID = run.id) -> uuid.UUID:
+        wait_id = await world.park(of, key)
+        async with world.sm.begin() as s:
+            await workflow_waits.record_post(
+                s, tenant_id=world.tenant_id, wait_id=wait_id, platform=platform,
+                channel_id="C1", thread_id=thread, message_id=f"ask-{key}",
+                addressee_account_id=None,
+            )  # fmt: skip
+        return wait_id
+
+    async def deliver(author: str, *, edited: bool = False, thread: str = "T1") -> str | None:
+        reply = answers.Reply(
+            platform=platform, tenant_ids=(world.tenant_id,), author=author,
+            message_id=f"m{author}", text="approve", thread_id=thread,
+            reply_to="ask-a" if found_by == "reply" else None, edited=edited,
+        )  # fmt: skip
+        awaited = await answers.awaits_reply(world.sm, reply)
+        claimed = await answers.claim_reply(world.sm, world.settings, reply, now=NOW)
+        assert awaited is (claimed is not None), "it says what the claim would do"
+        assert claimed is None or claimed.status != "repeat" or claimed == answers.Claimed("repeat")
+        return None if claimed is None else claimed.status
+
+    await post("a", "T1" if found_by == "thread" else "T0")
+    assert await deliver("7") == "answered"
+    assert await deliver("7") == "repeat", "while the ask still waits for the other person"
+    assert await deliver("8") == "answered"
+    assert await deliver("8") == "repeat", "with nothing open"
+    b = await post("b", "T1")
+    assert [await deliver("7"), await deliver("8")] == ["repeat", "repeat"]
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, b)
+    assert wait is not None and wait.status == "waiting", "nobody answered this one"
+    if found_by == "thread":
+        await post("a", "T2", (await world.run()).id)
+        assert await deliver("7", thread="T2") == "answered", "another message, for this ask"
+    assert await deliver("7", edited=True) == "answered", "its new words are for what is open"
+
+
+async def _thread_of_asks(db_session: AsyncSession, opened: list[datetime]) -> tuple[World, Any]:
+    """Asks opened at these times in one thread, where "7" and "8" may answer: the world, and
+    what each has come to."""
+    ask = {k: v for k, v in ASK.items() if k not in ("answer", "next")}
+    each = {"kind": "for_each", "items": f"${{{{ {[*range(len(opened))]} }}}}", "do": ask}
+    nodes = {"ask": each | {"concurrency": 3, "next": "f"}, "f": {"kind": "finish"}}
+    world = await make_world(db_session, nodes, "ask", home="C1", platform="teams")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    for person in ("7", "8"):
+        account = await make_account(db_session, tenant=tenant)
+        await make_platform_principal(
+            db_session, platform="teams", external_id=person, tenant=tenant, account=account
+        )
+    await db_session.commit()
+    run = await world.run()
+    for index, at in enumerate(opened):
+        wait_id = await world.park(run.id, f"ask[{index}]")
+        async with world.sm.begin() as s:
+            await s.execute(
+                update(WorkflowWait).where(WorkflowWait.id == wait_id).values(opened_at=at)
+            )
+            await workflow_waits.record_post(
+                s, tenant_id=world.tenant_id, wait_id=wait_id, platform="teams",
+                channel_id="C1", thread_id="T1", message_id=f"M{index}", addressee_account_id=None,
+            )  # fmt: skip
+
+    async def statuses() -> list[str]:
+        items = await world.items(run.id)
+        return [items[f"ask[{i}]"].status for i in range(len(opened))]
+
+    return world, statuses
+
+
+def _approves(world: World, message_id: str, author: str = "7", **given: Any) -> answers.Reply:
+    return answers.Reply(
+        platform="teams", tenant_ids=(world.tenant_id,), author=author,
+        message_id=message_id, text="approve", thread_id="T1", **given,
+    )  # fmt: skip
+
+
+async def test_a_reply_with_its_time_sees_the_asks_open_then(db_session: AsyncSession) -> None:
+    """One sent before both asks is not theirs, and gets no hint; one sent between them
+    answers the older, without counting the newer."""
+    opened = [NOW - timedelta(minutes=5), NOW - timedelta(minutes=1)]
+    world, statuses = await _thread_of_asks(db_session, opened)
+
+    async def reply(sent_at: datetime) -> tuple[str | None, list[str]]:
+        said = _approves(world, sent_at.isoformat(), sent_at=sent_at)
+        awaited = await answers.awaits_reply(world.sm, said)
+        claimed = await answers.claim_reply(world.sm, world.settings, said, now=sent_at)
+        assert awaited is (claimed is not None), "it says what the claim would do"
+        return None if claimed is None else claimed.status, await statuses()
+
+    assert await reply(NOW - timedelta(minutes=6)) == (None, ["waiting", "waiting"])
+    assert await reply(NOW - timedelta(minutes=3)) == ("answered", ["succeeded", "waiting"])
+    assert await reply(NOW - timedelta(minutes=2)) == (None, ["succeeded", "waiting"])
+    assert await reply(opened[1]) == ("answered", ["succeeded", "succeeded"]), "open by then"
+
+
+async def test_a_reply_that_fitted_two_asks_does_not_get_the_one_that_is_left(
+    db_session: AsyncSession,
+) -> None:
+    """Written while two were open, read back when one of them is over and a third is open."""
+    world, statuses = await _thread_of_asks(
+        db_session, [NOW - timedelta(minutes=ago) for ago in (5, 4, 1)]
+    )
+    other = _approves(world, "other", "8", reply_to="M1")
+    closed = await answers.claim_reply(
+        world.sm, world.settings, other, now=NOW - timedelta(minutes=2)
+    )
+    assert closed is not None and closed.status == "answered"
+
+    old = _approves(world, "old", sent_at=NOW - timedelta(minutes=3))
+    claimed = await answers.claim_reply(world.sm, world.settings, old, now=NOW)
+    assert claimed is not None and claimed.status == "hint", "as when it was sent"
+    assert await statuses() == ["waiting", "succeeded", "waiting"]
+
+
+@pytest.mark.parametrize("only_asked", [True, False])
+async def test_an_answer_saved_between_the_two_looks_is_seen(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    only_asked: bool,
+) -> None:
+    """Two deliveries at once: the other one's answer is saved after the first look."""
+    world, statuses = await _thread_of_asks(db_session, [NOW])
+    # Each delivery on its own connection.
+    world.sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    said, looks = _approves(world, "m7"), list[str]()
+
+    def then_the_other(name: str) -> None:
+        look = getattr(workflow_waits, name)
+
+        async def looked(*args: Any, **kwargs: Any) -> Any:
+            found = await look(*args, **kwargs)
+            looks.append(name)
+            if len(looks) == 1:
+                other = await answers.claim_reply(world.sm, world.settings, said, now=NOW)
+                assert other is not None and other.status == "answered"
+            return found
+
+        monkeypatch.setattr(workflow_waits, name, looked)
+
+    then_the_other("list_open_posts_for")
+    then_the_other("message_answered")
+    if only_asked:
+        assert await answers.awaits_reply(world.sm, said), "so it is not kept as chat"
+    else:
+        claimed = await answers.claim_reply(world.sm, world.settings, said, now=NOW)
+        assert claimed == answers.Claimed("repeat"), "so no run and no turn follow"
+    assert await statuses() == ["succeeded"]
 
 
 async def test_a_role_approver_answers_by_the_groups_of_their_sign_ins(

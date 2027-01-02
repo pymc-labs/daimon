@@ -13,6 +13,7 @@ from daimon.core.agent_fork import _record_copy_owner  # pyright: ignore[reportP
 from daimon.core.agent_lifecycle import create_blank_agent
 from daimon.core.agent_ownership import agent_owner
 from daimon.core.agent_reach import load_target_facts
+from daimon.core.authz import Subject
 from daimon.core.errors import AgentNameCollision
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.native_admins import AdminCaller
@@ -114,6 +115,7 @@ async def test_the_person_who_presses_new_agent_owns_it(tenant_people) -> None:
     async def create(creator: uuid.UUID) -> Any:
         return await create_blank_agent(
             client,
+            subject=Subject(),
             tenant_id=tenant.id,
             name="mine",
             system=None,
@@ -152,6 +154,7 @@ async def test_two_panel_creators_of_one_name_get_one_agent(
         *(
             create_blank_agent(
                 client,
+                subject=Subject(),
                 tenant_id=tenant.id,
                 name="race",
                 system=None,

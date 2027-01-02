@@ -32,9 +32,11 @@ async def post_as_agent(
     client: AsyncWebClient,
     identity: AgentIdentity | None,
     on_customized: Callable[[bool], None] | None = None,
+    before_again: Callable[[], None] | None = None,
     **kwargs: Any,  # noqa: ANN401
 ) -> AsyncSlackResponse:
-    """Retry once as the bot only when Slack explicitly needs customize scope."""
+    """Retry once as the bot only when Slack explicitly needs customize scope. That is a second
+    send: `before_again` is asked right before it, and raises when it may not go out."""
     token = getattr(client, "token", None)
     if identity is None or identity.builtin or missing_customize_scope(token):
         await authorize_output()
@@ -61,6 +63,8 @@ async def post_as_agent(
             raise
         remember_missing_customize_scope(token)
         await authorize_output()
+        if before_again is not None:
+            before_again()
         response = await client.chat_postMessage(**kwargs)  # pyright: ignore[reportUnknownMemberType, reportArgumentType]
         if on_customized is not None:
             on_customized(False)

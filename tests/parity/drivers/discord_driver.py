@@ -22,6 +22,7 @@ the SDK boundary -- there is no Discord gateway to receive from.
 from __future__ import annotations
 
 import contextlib
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
@@ -70,6 +71,7 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.membership import Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import CardKind
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.purge import AccountPurgeResult
 from daimon.core.purge import purge_account as core_purge_account
 from daimon.core.scope import DeploymentDefault
@@ -79,12 +81,14 @@ from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.message_processes import register_process
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_leg import turn_leg
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .cards import CapturedCard, read_discord_card, walk_components
@@ -296,6 +300,8 @@ class DiscordDriver:
     _request_ids: ClassVar[Iterator[int]] = count(1_000_000)
 
     param_id: str = "discord"
+    #: "writer" runs the turn as a process that records how each message ends.
+    message_mode: Literal["reader", "writer"] = "reader"
     #: Every card this driver posted or edited, oldest first.
     _cards: list[CapturedCard] = field(default_factory=list[CapturedCard])
     #: One fake client for the whole lifecycle, so every `edit_posted_card`
@@ -335,6 +341,7 @@ class DiscordDriver:
         discord_settings.max_concurrent_turns_per_tenant = 100
         discord_settings.thread_open_notice_after_s = 3.0
         discord_settings.bot_display_name = "daimon"
+        discord_settings.startup_replay_minutes = 0
         settings.discord = discord_settings
         settings.thread_naming = ThreadNamingSettings(enabled=False)
         anthropic = build_fake_anthropic(router.dispatch)
@@ -442,6 +449,11 @@ class DiscordDriver:
         mcp: McpSettings | None = None,
     ) -> list[str]:
         runtime = self._make_runtime(sessionmaker, router, billing_config=billing_config, mcp=mcp)
+        if self.message_mode == "writer":
+            async with sessionmaker.begin() as session:
+                owner = await register_process(session, platform="discord", mode="writer")
+            beats = OwnerHeartbeat(confirmed_at=time.monotonic())
+            runtime = replace(runtime, message_mode="writer", owner_key=owner, heartbeat=beats)
         bot = self._make_bot(runtime)
         bot.membership_resolver.members[user_id] = Membership(is_member=True)  # type: ignore[attr-defined]
         message = self._make_message(
@@ -461,6 +473,10 @@ class DiscordDriver:
             )
             mock_build_context_xml.return_value = (f"<user_query>{text}</user_query>", [])
             await bot.on_message(message)
+            if self.message_mode == "writer":
+                async with sessionmaker() as session:
+                    ended = sql_text("SELECT ending FROM discord_message_admissions WHERE handled")
+                    assert (await session.scalars(ended)).all() == ["card"], "it was recorded"
 
         message_ref = cast(MagicMock, thread.send.return_value)
         # A deleted card's edits are gone: the person reads the answer under it.

@@ -10,6 +10,10 @@ process may still be connected to Discord until it fails stop. The
 `discord_gateway_lease` row therefore records the holder and whether it let go
 cleanly; a successor that finds an unclean holder waits for `owner_is_alive`
 to turn false before connecting.
+
+A take whose answer was lost may have landed: the row then names a live process that is
+not connected, and the next one would wait for it for as long as it lives. So a process
+that is in doubt about its take, and does not get the lock back, lets go of the row.
 """
 
 from __future__ import annotations
@@ -72,10 +76,10 @@ class GatewayLease:
         started = time.monotonic()
         announced = False
         taken_on: AsyncConnection | None = None
-        previous: tuple[int, bool] | None = None  # (holder key, released cleanly)
+        in_doubt = False  # a take of ours may have landed without an answer
 
         async def attempt() -> int | None:
-            nonlocal taken_on, previous
+            nonlocal taken_on, in_doubt
             conn = self._line.usable
             if conn is not taken_on:
                 taken_on = None  # the connection was replaced: the lock went with it
@@ -85,19 +89,28 @@ class GatewayLease:
                 )
                 if got:
                     taken_on = conn
-                    row = (
-                        await conn.execute(
-                            text("""SELECT holder_owner_key, released_at IS NOT NULL
-                                 FROM discord_gateway_lease WHERE id = 1""")
-                        )
-                    ).first()
-                    previous = (row[0], row[1]) if row is not None else None
+                elif in_doubt:
+                    # Nobody connects on a take in doubt, so whoever has the lock may go on.
+                    # Again at each attempt: the lost take can still land after this.
+                    await conn.execute(
+                        text("""UPDATE discord_gateway_lease SET released_at = clock_timestamp()
+                             WHERE id = 1 AND holder_owner_key = :key AND released_at IS NULL"""),
+                        {"key": self.owner_key},
+                    )
                 await conn.commit()
             if conn is not None and taken_on is not None:
                 # A process from before the lease may be connected
                 # without holding it: on the first rollout, and again
                 # after a rollback, when an old row is still there.
                 blocked = await self._other_owner_alive(conn)
+                row = (
+                    await conn.execute(
+                        text("""SELECT holder_owner_key, released_at IS NOT NULL
+                             FROM discord_gateway_lease WHERE id = 1""")
+                    )
+                ).first()
+                # Read each time: a holder in doubt about its take lets go of it later.
+                previous: tuple[int, bool] | None = None if row is None else (row[0], row[1])
                 if not blocked and previous is not None:
                     # Our own unreleased row means our earlier take
                     # committed but its acknowledgement was lost.
@@ -107,6 +120,7 @@ class GatewayLease:
                         and await owner_is_alive(conn, previous[0])
                     )
                 if not blocked:
+                    in_doubt = True
                     await conn.execute(
                         text("""INSERT INTO discord_gateway_lease
                              (id, holder_owner_key, acquired_at, released_at)

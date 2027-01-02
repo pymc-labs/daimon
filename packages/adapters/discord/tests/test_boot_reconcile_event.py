@@ -83,6 +83,8 @@ def _bot(guild_ids: list[int]) -> DaimonBot:
 
 
 async def _drain(bot: DaimonBot) -> None:
+    if (rounds := bot._messages._loop_task) is not None:  # pyright: ignore[reportPrivateUsage]
+        rounds.cancel()  # It runs until the process stops.
     while bot._bg_tasks:  # pyright: ignore[reportPrivateUsage]
         await asyncio.gather(*list(bot._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
 

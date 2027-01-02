@@ -10,14 +10,11 @@ handler can call one function instead of duplicating the decrypt dance.
 from __future__ import annotations
 
 from daimon.adapters.slack.admin import WorkspaceWebClient
+from daimon.adapters.slack.repeats import ConnectionErrorRetry, RateLimitRetry
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.stores.slack_bot_tokens import get_slack_bot_token
 from slack_sdk.http_retry.async_handler import AsyncRetryHandler
-from slack_sdk.http_retry.builtin_async_handlers import (
-    AsyncRateLimitErrorRetryHandler,
-    async_default_handlers,
-)
 from slack_sdk.web.async_client import AsyncWebClient
 
 
@@ -29,10 +26,11 @@ def build_retry_handlers() -> list[AsyncRetryHandler]:
     outside the Marketplace at one ``conversations.history``/
     ``conversations.replies`` call per minute, and the listener boundary posts
     nothing on failure, so an unretried 429 reads as a dead bot.
-    ``AsyncRateLimitErrorRetryHandler`` honours ``Retry-After``; its default
-    single retry is deliberate, since that wait can be 60s.
+    ``RateLimitRetry`` honours ``Retry-After``; its default single retry is
+    deliberate, since that wait can be 60s. Both ask after their wait whether
+    the call is still wanted, where the caller said so (``only_while``).
     """
-    return [*async_default_handlers(), AsyncRateLimitErrorRetryHandler()]
+    return [ConnectionErrorRetry(), RateLimitRetry()]
 
 
 async def resolve_web_client(runtime: SlackRuntime, *, team_id: str) -> AsyncWebClient | None:

@@ -71,14 +71,23 @@ class TypedStops:
         """The thread's turn is over."""
         self._turns.pop(thread_id, None)
 
-    def stop(self, thread_id: int, *, author_id: int, is_admin: bool) -> StopOutcome:
-        """Stop the thread's running turn for its requester or a server admin; idempotent."""
+    def find(
+        self, thread_id: int, *, author_id: int, is_admin: bool
+    ) -> tuple[StopOutcome, asyncio.Event | None]:
+        """What `stop` would answer now, and the event of the turn that runs now. Sets nothing.
+
+        For a caller that waits before it stops: setting this event cannot stop a later turn.
+        """
         turn = self._turns.get(thread_id)
         if turn is None:
-            return "no_running_turn"
+            return "no_running_turn", None
         if author_id != turn.requester_id and not is_admin:
-            return "not_allowed"
-        if turn.cancel.is_set():
-            return "already_stopping"
-        turn.cancel.set()
-        return "stopped"
+            return "not_allowed", turn.cancel
+        return "already_stopping" if turn.cancel.is_set() else "stopped", turn.cancel
+
+    def stop(self, thread_id: int, *, author_id: int, is_admin: bool) -> StopOutcome:
+        """Stop the thread's running turn for its requester or a server admin; idempotent."""
+        outcome, cancel = self.find(thread_id, author_id=author_id, is_admin=is_admin)
+        if outcome == "stopped" and cancel is not None:
+            cancel.set()
+        return outcome

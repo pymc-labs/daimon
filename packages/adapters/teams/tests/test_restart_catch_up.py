@@ -154,6 +154,7 @@ class Boot:
         standard: dict[str, str | None] | None = None,
         fence: bool = True,
         serving_at: datetime | None = None,
+        writes_messages: bool = False,
     ) -> None:
         # When the service began accepting activities: the catch-up reads up to it.
         self.serving_at = serving_at or datetime.now(UTC)
@@ -182,7 +183,7 @@ class Boot:
             return self.serving_at
 
         self.app = TeamsApp(
-            runtime=build_teams_runtime(factory),
+            runtime=build_teams_runtime(factory, writes_messages=writes_messages),
             sender=sender or FakeSender(),
             commands={},
             bot_token=bot_token,
@@ -358,7 +359,9 @@ async def test_an_ask_answer_is_never_run_as_a_turn(
     open_answers = {live_answer, gap_answer}
     claimed: list[str] = []
 
-    async def claim_inbound(_runtime: object, parsed: TeamsInbound, *_: object) -> bool:
+    async def claim_inbound(
+        _runtime: object, parsed: TeamsInbound, *_: object, **_kw: object
+    ) -> bool:
         claimed.append(parsed.activity_id)
         return parsed.activity_id in open_answers
 

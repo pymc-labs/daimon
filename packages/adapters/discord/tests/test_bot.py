@@ -35,7 +35,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from .harness import make_bot
+from .harness import arrives, make_bot
 from .shared_fakes import AsyncIter as _AsyncIter
 
 _resolved_config = partial(
@@ -606,7 +606,7 @@ class TestIsAdminDerivation:
         mock_thread.send = AsyncMock()
         message.create_thread.return_value = mock_thread  # pyright: ignore[reportAttributeAccessIssue]
 
-        await bot.on_message(message)
+        await arrives(bot, message)
 
         # is_admin drives a live DB role write, not vault-credential baking.
         mock_create_session.assert_called_once()
@@ -797,6 +797,8 @@ async def _finish_bot_work(bot, *callbacks):
                 await asyncio.gather(*batch)
     finally:
         owned.update(bot._bg_tasks)
+        if bot._messages._loop_task is not None:  # runs until the process stops
+            owned.add(bot._messages._loop_task)
         pending = [task for task in owned if not task.done()]
         for task in pending:
             task.cancel()
@@ -1945,7 +1947,7 @@ class TestPerTurnRoleUpsert:
         mock_thread.send = AsyncMock()
         message.create_thread.return_value = mock_thread  # pyright: ignore[reportAttributeAccessIssue]
 
-        await bot.on_message(message)
+        await arrives(bot, message)
 
         # Verify the account role was written to the DB.
         async with db_session_factory() as s:
@@ -2587,7 +2589,7 @@ async def test_cancelled_input_before_first_card_remains_replayable(
 
     bot._handle_mention = AsyncMock(side_effect=paused)
     message = _make_channel_message(guild_id=int(guild_id))
-    message.id = 55556
+    message.id = discord.utils.time_snowflake(discord.utils.utcnow())
     message.webhook_id = None
     message.reference = None
     task = asyncio.create_task(bot.on_message(message))
@@ -2670,7 +2672,12 @@ async def test_startup_scan_replays_unseen_addressed_messages_through_live_gates
             message_id=str(base),
             owner_key=runtime.owner_key,
         )
-        await finish_messages(session, tenant_id=tenant.tenant_id, message_ids=(str(base),))
+        await finish_messages(
+            session,
+            tenant_id=tenant.tenant_id,
+            message_ids=(str(base),),
+            owner_key=runtime.owner_key,
+        )
         await session.commit()
     try:
         async with asyncio.timeout(5):
@@ -2698,7 +2705,7 @@ async def test_replay_does_not_repeat_a_provisioning_notice(
     bot = make_bot(_make_runtime(db_session_factory))
     bot._seed_tenant_defaults = AsyncMock()
     message = _make_thread_message_for_bot(guild_id=int(guild_id))
-    message.id = 55558
+    message.id = discord.utils.time_snowflake(discord.utils.utcnow())
     message.webhook_id = None
     message.reference = None
     await bot.on_message(message)

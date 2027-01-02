@@ -242,3 +242,6 @@ then restarts until the database is back; a process you start by hand needs a
 supervisor, or a restart by you. At the next start Daimon tries to update the
 status cards of replies that were cut off. Check the thread then, and ask again
 if your message still has no answer.
+
+Daimon can also try to
+[tell people whose message was dropped](slack-restarts.md).

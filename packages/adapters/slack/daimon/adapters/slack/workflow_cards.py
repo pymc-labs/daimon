@@ -396,8 +396,17 @@ __all__ = [
 ]
 
 
-async def claim_mention(runtime: SlackRuntime, event: dict[str, Any], *, team_id: str) -> bool:
-    """Start the workflow a tag of Daimon triggers here; True when it did (no turn follows)."""
+async def claim_mention(
+    runtime: SlackRuntime,
+    event: dict[str, Any],
+    *,
+    team_id: str,
+    on_taken: Callable[[], None] | None = None,
+) -> bool:
+    """Start the workflow a tag of Daimon triggers here; True when it did (no turn follows).
+
+    `on_taken` is called once the workflow has the message, before its card is posted.
+    """
     channel, ts = str(event.get("channel") or ""), str(event.get("ts") or "")
     thread = str(event["thread_ts"]) if event.get("thread_ts") else None
     if not channel or not ts or event.get("bot_id") or not team_id:
@@ -430,6 +439,8 @@ async def claim_mention(runtime: SlackRuntime, event: dict[str, Any], *, team_id
     )
     if claimed is None:
         return False
+    if on_taken is not None:
+        on_taken()
     if claimed.card is not None and client is not None:
         sent = await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
             channel=channel, thread_ts=thread or ts, **_card_fields(claimed.card)

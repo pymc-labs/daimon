@@ -1166,6 +1166,7 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     settings = MagicMock()
     settings.crypto.keys = ()
     settings.anthropic.skills_requests_per_minute = 10
+    settings.features = {}
     monkeypatch.setattr(runtime, "open_slack_http_session", nullcontext)
 
     def build():

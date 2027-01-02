@@ -7,8 +7,8 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0325_pending_carry_over_hold"
-down_revision = "0324_teams_message_open_idx"
+revision = "0328_pending_carry_over_hold"
+down_revision = "0327_slack_open_messages_idx"
 branch_labels = None
 depends_on = None
 

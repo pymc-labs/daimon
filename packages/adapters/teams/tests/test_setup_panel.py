@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import structlog
+import structlog.testing
 from daimon.adapters.teams import setup_card, setup_panel
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.adapters.teams.setup_card import ENDED
@@ -31,17 +32,21 @@ from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.setup_conversations import setup_thread_name
+from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.domain import ThreadAgentBindingRow
+from daimon.core.stores.identity import mark_principal_foreign
 from daimon.core.stores.mcp_tokens import get_mcp_token, list_mcp_tokens
 from daimon.core.stores.platform_names import upsert_channel_names
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import list_active_bindings
 from daimon.testing.access_policy import seed_access_policy
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -64,6 +69,7 @@ from .conftest import (
 pytestmark = pytest.mark.usefixtures("entra_env", "stub_bot_token", "provisioned_tenant")
 TENANT = derive_tenant_uuid(platform="teams", workspace_id=ENTRA_TENANT_ID)
 DAIMON_ID, ANALYST_ID = "agent_daimon", "agent_analyst"
+CREATE_REFUSED = "Only the team here can create an agent. Ask someone on the team."
 
 
 def _ma_state() -> FakeMAState:
@@ -422,11 +428,78 @@ async def test_create_rejects_a_bad_name_then_creates_an_unrouted_agent(
     assert queued == [(TENANT, "scout")], "the new agent's face renders when it is created"
 
 
+async def _people(sessions: async_sessionmaker[AsyncSession]) -> int:
+    async with sessions() as session:
+        return await session.scalar(text("SELECT count(*) FROM platform_principals")) or 0
+
+
+@pytest.mark.parametrize(
+    ("who", "answer"),
+    [
+        ("staff", "Created scout"),
+        ("admin", "Created scout"),
+        ("daimon-admin", "Created scout"),
+        ("their-tenant-is-another", CREATE_REFUSED),
+        ("known-as-another-organisations", CREATE_REFUSED),
+        ("not-known", "This agent is not available for this account."),
+    ],
+)
+async def test_the_create_form_itself_makes_an_agent_only_for_the_organisations_own_people(
+    service_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    who: str,
+    answer: str,
+) -> None:
+    """The set-up card never reaches another organisation: this sends the form without it."""
+    state = _ma_state()
+    before = set(state.agents)
+    submits: list[dict[str, Any]] = []
+    for name in ("scout", "scout-2"):  # whoever made the first owns an agent by the second
+        form = {"action": "agent_create", "name": name, "model": DEFAULT_AGENT_MODEL}
+        submits.append(make_invoke("task/submit", {"data": form}, kind="channel"))
+    for submit in submits:
+        if who == "their-tenant-is-another":
+            submit["channelData"]["tenant"] = {"id": str(uuid.UUID(int=99))}
+        if who == "not-known":
+            del submit["from"]["aadObjectId"]
+    async with service_session_factory.begin() as session:
+        if who == "daimon-admin":
+            await change_grant(
+                session,
+                tenant_id=TENANT,
+                platform="teams",
+                subject_kind="user",
+                subject_id=AAD_OBJECT_ID,
+                actor_user_id=OTHER_AAD_OBJECT_ID,
+                is_platform_admin=True,
+            )
+        if who == "known-as-another-organisations":
+            tenant = await get_tenant(session, TENANT)
+            assert tenant is not None
+            person = await make_platform_principal(
+                session, platform="teams", external_id=AAD_OBJECT_ID, tenant=tenant
+            )
+            await mark_principal_foreign(session, principal_id=person.id, home_id="another")
+    admins = (AAD_OBJECT_ID,) if who == "admin" else ()
+    async with _running(service_session_factory, teams_api_fake, admins, state) as (service, _):
+        known = await _people(service_session_factory)
+        with structlog.testing.capture_logs() as logs:
+            answers = [json.dumps(await post_activity(service, submit)) for submit in submits]
+
+    if answer == CREATE_REFUSED:
+        assert await _people(service_session_factory) == known, "nothing is kept about them"
+    assert [answer in told for told in answers] == [True, True], answers
+    refusals = [log for log in logs if log["event"] == "teams.agent_setup.new_agent_refused"]
+    assert [log["log_level"] for log in refusals] == (
+        ["info", "info"] if answer == CREATE_REFUSED else []
+    )
+    made = {str(agent["name"]) for key, agent in state.agents.items() if key not in before}
+    assert made == ({"scout", "scout-2"} if answer == "Created scout" else set())
+
+
 async def test_coding_tools_mint_is_admin_only_and_only_the_minter_revokes(
     service_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
 ) -> None:
-    from daimon.core.stores.daimon_admins import change_grant
-
     async with service_session_factory.begin() as session:
         await change_grant(
             session,

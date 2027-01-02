@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -102,17 +103,19 @@ async def test_member_update_remove_and_guild_unavailability_revoke_cached_grant
         user=None,
         _member_sync=SimpleNamespace(joined=AsyncMock(), left=AsyncMock()),
         _audience_sync=SimpleNamespace(schedule=MagicMock(), mark_unknown=AsyncMock()),
+        _catching_up=False,
         get_guild=lambda _: None,
     )
+    host._observe_member = partial(DaimonBot._observe_member, host)  # pyright: ignore[reportPrivateUsage]
     resolver.observe(tenant, "1", "2", Membership(is_member=True, role_ids=("123",)))
     member.roles = []
-    await DaimonBot.on_member_update(host, _member(), member)  # type: ignore[arg-type]
+    take = partial(DaimonBot._take_membership, host)  # pyright: ignore[reportPrivateUsage]
+    take("member_update", _member(), member)
     assert (await resolver.resolve(tenant, "1", "2")).role_ids == ()
-    await DaimonBot.on_raw_member_remove(
-        host, SimpleNamespace(guild_id=1, user=SimpleNamespace(id=2))
-    )  # type: ignore[arg-type]
+    take("raw_member_remove", SimpleNamespace(guild_id=1, user=SimpleNamespace(id=2)))
     assert (await resolver.resolve(tenant, "1", "2")).is_member is None
     resolver.observe(tenant, "1", "2", Membership(is_member=True, role_ids=("123",)))
+    take("guild_unavailable", SimpleNamespace(id=1))
     await DaimonBot.on_guild_unavailable(host, SimpleNamespace(id=1))  # type: ignore[arg-type]
     assert (await resolver.resolve(tenant, "1", "2")).is_member is None
     host._invalidate_admission.assert_awaited_once_with(1)

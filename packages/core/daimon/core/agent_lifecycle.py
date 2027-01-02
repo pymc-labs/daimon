@@ -26,6 +26,7 @@ import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_name_lock,
@@ -33,9 +34,11 @@ from daimon.core.agent_ownership import (
     names_used_after_archive,
     own_agent_names,
     record_agent_creator,
+    remove_archived_agent_rules,
 )
 from daimon.core.anthropic_guard import AnthropicDisabled
-from daimon.core.authz import Subject
+from daimon.core.authz import Action as AccessAction
+from daimon.core.authz import Subject, authorize
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_environments import sealed_pick_refusal
 from daimon.core.config import Settings
@@ -47,7 +50,6 @@ from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_compat import archive_agent
-from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.space_agents import load_saved_spaces, refuse_archive_of_a_spaces_agent
 from daimon.core.specs import AgentSpec
@@ -62,13 +64,12 @@ from daimon.core.stores import (
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
-    load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive_retrying,
-    set_access_policy,
 )
 from daimon.core.stores.scoped_config_read import list_channels_picking_agent
 from daimon.core.stores.scoped_config_write import clear_agent_references
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError
 from pydantic import ValidationError
@@ -84,6 +85,18 @@ class AgentDiscardFailedError(UserFacingError):
         super().__init__(
             f"{name} couldn't be set up, and removing it failed too. "
             f"Ask an admin to archive {name}."
+        )
+
+
+class AgentCreationRefused(UserFacingError):
+    """This person may not create an agent here (`authorize(CREATE_AGENT)`)."""
+
+    def __init__(self, subject: Subject, reason: str | None) -> None:
+        self.reason = reason
+        super().__init__(
+            admission_refusal_text("membership_unavailable", RefusalNouns.for_caller(None))
+            if subject.membership_lookup_failed
+            else "Only the team here can create an agent. Ask someone on the team."
         )
 
 
@@ -177,6 +190,7 @@ async def agent_creation(
     client: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession] | None,
     *,
+    subject: Subject,
     tenant_id: uuid.UUID,
     name: str,
     scope: Scope,
@@ -187,12 +201,19 @@ async def agent_creation(
 ) -> AsyncIterator[tuple[AgentCreation, async_sessionmaker[AsyncSession] | None]]:
     """Create under the name lock, with record operations on its transaction.
 
+    Every new agent is made in here, so this is where the create rule is asked:
+    `subject` is who asks for it, or the command line's `operator`, who is no person.
+    A place's own rule (an origin or a hold) stays with the caller that knows the place.
     Remember the provider ID as soon as the create returns it. The guard covers
     commit and essential follow-up. Follow-up runs after the transaction closes
     so it can read the committed agent and owner on its own connections.
     A follow-up that points at the new agent marks it to be kept before commit.
     Known refusals without a recorded ID skip the unknown-outcome warning.
     """
+    # Who is asking decides this alone, so there is no policy to read.
+    decision = authorize(OPEN_ACCESS_POLICY, subject=subject, action=AccessAction.CREATE_AGENT)
+    if not decision:
+        raise AgentCreationRefused(subject, decision.reason)
     creation = AgentCreation(name=name)
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -237,6 +258,7 @@ async def create_user_agent(
     anthropic: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession] | None,
     *,
+    subject: Subject,
     tenant_id: uuid.UUID,
     spec: AgentSpec,
     account_id: uuid.UUID,
@@ -260,6 +282,7 @@ async def create_user_agent(
     async with agent_creation(
         anthropic,
         sessionmaker,
+        subject=subject,
         tenant_id=tenant_id,
         name=spec.name,
         scope=owned_scope(tenant_id, account_id),
@@ -305,6 +328,7 @@ async def create_user_agent(
 async def create_blank_agent(
     anthropic: AsyncAnthropic,
     *,
+    subject: Subject,
     tenant_id: uuid.UUID,
     name: str,
     system: str | None,
@@ -325,6 +349,7 @@ async def create_blank_agent(
     return await create_user_agent(
         anthropic,
         sessionmaker,
+        subject=subject,
         tenant_id=tenant_id,
         spec=spec,
         account_id=account_id,
@@ -470,10 +495,7 @@ async def _forget_archived_agent(
             async with session.begin_nested():
                 await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
                 await lock_access_policy(session, tenant_id=tenant_id)
-                policy = await load_access_policy(session, tenant_id=tenant_id)
-                updated = without_agent_rules(policy, names)
-                if updated != policy:
-                    await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+                await remove_archived_agent_rules(session, tenant_id=tenant_id, names=names)
         except (AccessPolicyUnreadable, PolicyBusyError):
             _log.warning(
                 "agent_lifecycle.agent_rule_kept",

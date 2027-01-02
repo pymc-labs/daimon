@@ -14,6 +14,10 @@ to 24 hours old to resend, where Daimon may post. A turn that had started is
 never rerun, but a follow-up that a running reply had taken can be answered
 twice if the process is cut off. Messages sent to 1:1 chats meanwhile are lost.
 
+A reply that Daimon reads back after a restart answers only workflow questions
+asked before it was sent. One sent at the same moment as a question may not
+count; the question stays open.
+
 Unless a clean stop was recorded, the next process takes over about three
 minutes after the old one's last heartbeat, at its next 30-second check, once
 the database has released the old lock. A process without its database for 140

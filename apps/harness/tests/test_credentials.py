@@ -506,6 +506,28 @@ def test_log_redaction_leaves_the_process_as_it_was(caplog):
     assert after.exc_info is not None and after.exc_info[0] is ValueError
 
 
+def test_log_redaction_leaves_a_factory_that_was_set_over_it(monkeypatch, caplog):
+    import logging
+
+    from daimon_harness.credentials import credential_log_redaction
+
+    monkeypatch.setattr(logging, "_logRecordFactory", logging.getLogRecordFactory())
+
+    def theirs(*args, **kwargs):
+        record = logging.LogRecord(*args, **kwargs)
+        record.theirs = True
+        return record
+
+    with credential_log_redaction({"a": "first-secret"}):
+        logging.setLogRecordFactory(theirs)
+    assert logging.getLogRecordFactory() is theirs
+    with credential_log_redaction({"b": "second-secret"}):
+        logging.getLogger("sdk").warning("response: %s", "second-secret")
+    assert logging.getLogRecordFactory() is theirs
+    (record,) = caplog.records
+    assert record.theirs and record.getMessage() == "response: [redacted]"
+
+
 @pytest.mark.parametrize("auth_mode", ["key", "bearer"])
 async def test_sdk_debug_logs_keep_header_filters_and_hide_all_secrets(
     tmp_path, monkeypatch, caplog, auth_mode

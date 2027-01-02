@@ -76,12 +76,13 @@ class TestSlackRuntime:
             "confirmations",
             "owner_key",
             "heartbeat",
+            "message_mode",
             "stop_clock",
         }, (
             "expected exactly settings/anthropic/sessionmaker/billing_config/http_client/"
             "resolver_cache/turn_deps/deployment_default/"
             f"slack_http/group_members/dm_bursts/notice_keys/noticed_files/connections/confirmations/"
-            f"owner_key/heartbeat/stop_clock fields, "
+            f"owner_key/heartbeat/message_mode/stop_clock fields, "
             f"got {fields}"
         )
 

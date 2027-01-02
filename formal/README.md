@@ -86,8 +86,11 @@ configurations that keep a counterexample reproducible. It also fails unless
 the distinct-state count equals the pinned one, and whenever TLC explored 0
 states: an emptied `Init` or an over-constrained `Next` still ends in "No error
 has been found", so a verdict-only check would pass it as clean. TLC runs with
-one worker, so the counts are deterministic; when you change a model on
-purpose, copy the new count from the `check.sh` output into `expected.tsv`. The
+one worker. For a configuration expected to violate a temporal property, put
+`-lncheck final` in the flags column. Otherwise TLC can find the violation
+during a timed check before the search ends, and the count depends on how
+fast the machine runs. When you change a model on purpose, copy the new count
+from the `check.sh` output into `expected.tsv`. The
 [`formal-models`](../.github/workflows/formal-models.yml) workflow runs it on
 pull requests that touch `formal/`; it does not read the code, so it will not
 re-run when the code a model describes changes. When you change that code, update the matching model action; when you close a gap,

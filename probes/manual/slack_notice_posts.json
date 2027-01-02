@@ -1,0 +1,9 @@
+{
+  "a notice under a deleted first message shows in the channel by itself": false,
+  "a notice under a deleted reply shows in the channel by itself": false,
+  "a notice under a deleted first message with replies shows in the channel by itself": false,
+  "an ephemeral answer has message_ts": true,
+  "an ephemeral answer has ts": false,
+  "an edited card keeps its time": true,
+  "an edited card shows": ["section"]
+}

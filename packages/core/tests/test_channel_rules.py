@@ -25,6 +25,7 @@ from daimon.core.channel_rules import (
     copy_name,
     describe_rule,
     render_rule_refusal,
+    rule_failure_message,
     set_agent_rule,
     set_category_rule,
     set_channel_rule,
@@ -42,7 +43,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import RuleRefused, runs_only_in, thread_rule_key
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.skills.ingest import bundle_from_markdown
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import PolicyMovedOn, load_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
@@ -51,6 +52,7 @@ from daimon.testing.builders import skill_listed
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.policy_races import ASSISTANT, change_during_rename, stored_policy
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     NotHandled,
@@ -1490,3 +1492,32 @@ async def test_a_native_one_shot_cancel_during_the_archive_is_re_raised_after_it
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(archived) == 1, "the archive finished before the cancellation went on"
+
+
+async def test_a_copy_made_during_a_rename_is_archived_and_the_channel_keeps_its_agent(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    """The copy exists at the provider before the policy is written: refused, it must not stay."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        tenant_id, state = await _shared_in_two_channels(session)
+    archived: list[str] = []
+    client = _archive_recorder(state, archived)
+
+    refused = await change_during_rename(
+        sessions, tenant_id, lambda: _set_rule(client, sessions, tenant_id, "c1", copy=True)
+    )
+
+    kept = TenantAccessPolicy(agent_rules=ASSISTANT)
+    assert await stored_policy(sessions, tenant_id) == (kept, 2), refused
+    assert isinstance(refused, PolicyMovedOn)
+    assert rule_failure_message(refused) == (
+        "The access settings changed since you opened them. Open them again and make your "
+        "change there. Nothing was changed."
+    ), "said once"
+    assert len(archived) == 1 and list(state.agents) == ["agent_0"], "only the copy is gone"
+    async with sessions() as session:
+        bound = await get_scope(
+            session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id="c1")
+        )
+    assert bound is not None and bound.agent_name == "shared"

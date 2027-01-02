@@ -81,7 +81,7 @@ def workflows() -> Iterator[list[str]]:
     """Which workflow checks ran, in order; no workflow takes a message."""
     seen: list[str] = []
 
-    async def check(name: str, *_: object) -> bool:
+    async def check(name: str, *_: object, **_kw: object) -> bool:
         seen.append(name)
         return False
 
@@ -200,7 +200,7 @@ async def test_workflow_goes_first(
 ) -> None:
     teams, asked, calls = app(sessions), ask(), list[str]()
 
-    async def no_ask(*_: object) -> bool:
+    async def no_ask(*_: object, **_kw: object) -> bool:
         calls.append("ask")
         return False
 

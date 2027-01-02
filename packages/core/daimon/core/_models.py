@@ -2799,15 +2799,47 @@ class SlackEventDedup(Base):
     redelivery schedule by a wide margin, so a prune can never re-admit a
     duplicate event.
 
+    With `slack_message_lifecycle` on, a row also says which process has to finish its
+    message and how that ended (`stores/message_endings.py`). A row without an owner was
+    written by a process that does not record that, and owes nothing.
+
     Private to `daimon.core.stores.**` per the import-linter ORM contract.
     """
 
     __tablename__ = "slack_event_dedup"
+    __table_args__ = (
+        #: What the periodic pass reads every half minute.
+        Index(
+            "ix_slack_event_dedup_open",
+            "created_at",
+            "team_id",
+            "channel",
+            "event_ts",
+            postgresql_where=text(
+                "handled IS FALSE "
+                "OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'))"
+            ),
+        ),
+    )
 
     team_id: Mapped[str] = mapped_column(primary_key=True)
     channel: Mapped[str] = mapped_column(primary_key=True)
     event_ts: Mapped[str] = mapped_column(primary_key=True)
     created_at: Mapped[TsNow]
+    owner_key: Mapped[int | None] = mapped_column(BigInteger)
+    handled: Mapped[bool] = mapped_column(server_default=text("true"))
+    # Where a notice about the message goes.
+    thread_ts: Mapped[str | None]
+    # False for a button press, which nobody in the channel saw as a message.
+    visible: Mapped[bool] = mapped_column(server_default=text("true"))
+    # No check on `ending` and no foreign key on the offer: a later release may add a value,
+    # and an offer whose card was pruned must not look like one that was never made.
+    ending: Mapped[str | None]
+    decided_at: Mapped[datetime | None]
+    shown_at: Mapped[datetime | None]
+    offered_intent_id: Mapped[uuid.UUID | None]
+    pass_seen_at: Mapped[datetime | None]
+    picker_id: Mapped[uuid.UUID | None]
 
 
 class FileUpload(Base):
@@ -5639,6 +5671,17 @@ class DiscordMessageAdmission(Base):
     __table_args__ = (
         Index("ix_discord_admissions_activity", "tenant_id", "created_at"),
         Index("ix_discord_admissions_channel", "tenant_id", "channel_id", "created_at"),
+        # What the pass of `turn/message_endings.py` looks for, every 30 seconds.
+        Index(
+            "ix_discord_message_admissions_open",
+            "created_at",
+            "tenant_id",
+            "message_id",
+            postgresql_where=text(
+                "handled IS FALSE"
+                " OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'))"
+            ),
+        ),
     )
     tenant_id: Mapped[TenantPk]
     message_id: Mapped[str] = mapped_column(primary_key=True)
@@ -5649,6 +5692,15 @@ class DiscordMessageAdmission(Base):
     )
     handled: Mapped[FalseFlag]
     created_at: Mapped[TsNow]
+    # How the message ended and what is still owed for it: `stores/message_endings.py`.
+    # No check on `ending` and no foreign key on the offer: a later release may add a value,
+    # and an offer whose card was pruned must not look like one that was never made.
+    ending: Mapped[str | None]
+    decided_at: Mapped[datetime | None]
+    shown_at: Mapped[datetime | None]
+    offered_intent_id: Mapped[uuid.UUID | None]
+    pass_seen_at: Mapped[datetime | None]
+    picker_id: Mapped[uuid.UUID | None]
 
 
 class DiscordWorkerHeartbeat(Base):

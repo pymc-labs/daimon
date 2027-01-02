@@ -11,6 +11,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
+from daimon.adapters.slack.repeats import CALL_ERRORS, only_while
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.continuity.continuation import (
     ContinuationContextUnavailable,
@@ -88,10 +89,16 @@ async def dispatch_pending_continuations(
     page_limit: int = DEFAULT_PAGE_LIMIT,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     only: Collection[ContinuationReason] | None = None,
+    may_start: Callable[[], bool] | None = None,
+    before_notice: Callable[[], None] = lambda: None,
+    still_ours: Callable[[], bool] = lambda: True,
 ) -> None:
     """Dispatch under the caller's guard, preserving its active-turn check.
 
-    With `only`, the thread's other rows are left as they are.
+    With `only`, the thread's other rows are left as they are. `may_start` is the shared
+    dispatcher's; None asks nothing. `before_notice` is asked right before each post, and
+    `still_ours` before Slack's client repeats one; the `TurnNotStarted` of the first gives the row
+    back, and another process tells.
     """
 
     async def latest(row: TaskContinuationRow) -> RecentMessages:
@@ -124,9 +131,15 @@ async def dispatch_pending_continuations(
                 state=state.value,
             )
             return
-        await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel, thread_ts=real_thread_id(thread_id), **notice_fields(text)
-        )
+        before_notice()
+        try:
+            with only_while(still_ours):
+                await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                    channel=channel, thread_ts=real_thread_id(thread_id), **notice_fields(text)
+                )
+        except CALL_ERRORS:
+            before_notice()  # It was not repeated once it was not ours any more.
+            raise
 
     await dispatch_core(
         sessionmaker,
@@ -144,4 +157,5 @@ async def dispatch_pending_continuations(
         only=only,
         # What is left here in a private chat names no channel that pays, as a timer there.
         billed_here=thread_id.startswith(DM_SCOPE_PREFIX),
+        may_start=may_start,
     )

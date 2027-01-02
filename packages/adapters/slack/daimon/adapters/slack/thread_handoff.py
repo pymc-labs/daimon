@@ -10,6 +10,7 @@ dropped.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -21,6 +22,7 @@ from daimon.adapters.slack.admin_caller import admin_caller
 from daimon.adapters.slack.blockkit import notice_fields, notice_update_fields
 from daimon.adapters.slack.gating import is_external_interactive
 from daimon.adapters.slack.interactions import resolve_web_client
+from daimon.adapters.slack.repeats import only_while
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.user_groups import user_group_lookup
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -58,9 +60,17 @@ def build_hand_over_blocks(*, text: str, agent_id: str, agent_name: str) -> list
 
 
 async def handle_hand_over_click(
-    runtime: SlackRuntime, payload: dict[str, Any], *, app: SlackApp
+    runtime: SlackRuntime,
+    payload: dict[str, Any],
+    *,
+    app: SlackApp,
+    still_ours: Callable[[], bool] = lambda: True,
 ) -> None:
-    """Switch the clicked thread to the button's agent, or say privately why not."""
+    """Switch the clicked thread to the button's agent, or say privately why not.
+
+    `still_ours` is asked after the waits, before the switch and before the notice or the
+    button changes: a process that lost its messages does none of it.
+    """
     clicked_at = datetime.now(UTC)
     if is_external_interactive(payload):
         log.info("thread_handoff.external_click_rejected")
@@ -115,6 +125,9 @@ async def handle_hand_over_click(
     except SlackApiError:
         seed = None
         log.warning("thread_handoff.seed_unreadable", thread_id=thread_ts)
+    caller = await admin_caller(client, user_id=user_id)
+    if not still_ours():
+        return
     outcome = await switch_thread_on_request(
         runtime.anthropic,
         runtime.sessionmaker,
@@ -123,7 +136,7 @@ async def handle_hand_over_click(
         parent_channel_id=channel_id,
         thread_id=thread_ts,
         ma_agent_id=agent_id,
-        caller=await admin_caller(client, user_id=user_id),
+        caller=caller,
         default=runtime.deployment_default,
         channel=f"<#{channel_id}>",
         now=datetime.now(UTC),
@@ -132,6 +145,8 @@ async def handle_hand_over_click(
     log.info(
         "thread_handoff.clicked", platform="slack", switched=outcome.switched, agent_id=agent_id
     )
+    if not still_ours():
+        return
     if outcome.switched:
         click_ts = str(actions[0].get("action_ts") or f"{clicked_at.timestamp():.6f}")
         event = {
@@ -149,23 +164,25 @@ async def handle_hand_over_click(
         app._spawn(app._handle_app_mention(event, team_id=team_id))  # pyright: ignore[reportPrivateUsage]  # normal mention ingress outlives the click
     try:
         if not outcome.switched:
-            await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
-                channel=channel_id,
-                user=user_id,
-                thread_ts=thread_ts,
-                **notice_fields(outcome.text),
-            )
+            with only_while(still_ours):
+                await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+                    channel=channel_id,
+                    user=user_id,
+                    thread_ts=thread_ts,
+                    **notice_fields(outcome.text),
+                )
             return
         # The agent now answering is told (`switch_thread_on_request`); nothing is posted.
         if notice_ts:
             # The notice's button has done its job; keep its text, drop the card's button.
             attachments: list[dict[str, Any]] = message.get("attachments") or [{}]
             notice_text = str(attachments[0].get("fallback") or message.get("text") or "")
-            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
-                channel=channel_id,
-                ts=notice_ts,
-                **notice_update_fields(notice_text, neutral=True),
-            )
+            with only_while(still_ours):
+                await client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+                    channel=channel_id,
+                    ts=notice_ts,
+                    **notice_update_fields(notice_text, neutral=True),
+                )
     except SlackApiError as err:
         log.warning(
             "thread_handoff.notice_failed",

@@ -1564,6 +1564,7 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     settings.crypto.keys = ()
     settings.notebook.publish_rate_per_hour = 10
     settings.anthropic.skills_requests_per_minute = 10
+    settings.features = {}
     monkeypatch.setattr(runtime, "hold_worker_owner", lambda *_args, **_kwargs: nullcontext())
     await check_rule_shutdown(
         monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2

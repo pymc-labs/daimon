@@ -17,12 +17,14 @@ import uuid
 import anthropic
 import structlog
 from daimon.adapters.discord.agent_setup.details_view import DetailsView
+from daimon.adapters.discord.agent_setup.door import setup_subject
 from daimon.adapters.discord.agent_setup.hydrate import load_details_for, panel_viewer
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.tenant import resolve_tenant_for_panel
 from daimon.adapters.discord.agent_setup.write import create_blank_agent, validate_model_id
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.errors import generate_request_id, render_error
+from daimon.core.agent_lifecycle import AgentCreationRefused
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.errors import DaimonError, UserFacingError
@@ -68,7 +70,6 @@ class NewAgentModal(SetupModal, title="New agent"):
         self.state = page.state
         self.runtime = page.runtime
         self.allowed_user_id = page.allowed_user_id
-        self._panel_render_seq = page.state.render_seq
         # The wrapping Label names each input. Discord rejects the whole modal
         # (400 "Cannot set label on a TextInput in a Label component") when
         # the TextInput carries its own `label=` too.
@@ -132,6 +133,7 @@ class NewAgentModal(SetupModal, title="New agent"):
             tenant_id = await resolve_tenant_for_panel(self.runtime, interaction)
             created = await create_blank_agent(
                 self.runtime,
+                subject=await setup_subject(interaction),
                 tenant_id=tenant_id,
                 name=new_name,
                 system=system_value,
@@ -156,7 +158,7 @@ class NewAgentModal(SetupModal, title="New agent"):
                     viewer=(viewer := await panel_viewer(session, self.runtime, state=self.state)),
                     records=self.runtime.sessionmaker,
                 )
-            if self._panel_render_seq != self.state.render_seq:
+            if not self.page.on_screen():
                 await interaction.followup.send(
                     view=notice_card(
                         f"Created **{new_name}**. The setup panel has moved on; run "
@@ -188,7 +190,7 @@ class NewAgentModal(SetupModal, title="New agent"):
                     "The agent was created but is not listed yet. Reopen `/agent-setup` to see it."
                 )
             details = await load_details_for(self.runtime, state=self.state, agent=agent)
-            if self._panel_render_seq != self.state.render_seq:
+            if not self.page.on_screen():
                 await interaction.followup.send(
                     view=notice_card(
                         f"Created **{new_name}**. The setup panel has moved on; run "
@@ -211,6 +213,10 @@ class NewAgentModal(SetupModal, title="New agent"):
                 ).bind_render_interaction(interaction, panel=self.state),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+        except AgentCreationRefused as refused:
+            log.info("agent_setup.new.refused")
+            await interaction.followup.send(view=notice_card(str(refused)), ephemeral=True)
+            return
         except (DaimonError, anthropic.APIError) as err:
             rid = generate_request_id()
             log.exception(
