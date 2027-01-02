@@ -33,6 +33,7 @@ from daimon.core import observability
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import DefaultsError
 from daimon.core.process_owner import HardExit, hold_owner_key
+from daimon.core.turn.runtimes import import_channel_runtimes
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import sibling_nullpool_engine
@@ -152,7 +153,7 @@ async def test_a_process_that_lost_its_owner_key_stops_and_exits_with_an_error(
     monkeypatch.chdir(tmp_path)  # no .env
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     await provision_tenant(sessions, platform="teams", workspace_id=ENTRA_TENANT_ID)
-    exits: list[int] = []
+    limits: list[float] = []
     services: list[TeamsHttpService] = []
     draining: list[bool] = []
 
@@ -183,11 +184,7 @@ async def test_a_process_that_lost_its_owner_key_stops_and_exits_with_an_error(
         assert await eventually(told_to_stop), "uvicorn stops as it does for a signal"
         draining.append(services[0].turns.draining)
         await post_activity(services[0], make_message_activity(text="hi", activity_id="late"))
-
-        async def forced() -> bool:
-            return exits == [1]
-
-        assert await eventually(forced), "a shutdown that hangs here is cut off"
+        assert limits == [100], "a shutdown that hangs here is cut off"
 
     monkeypatch.setattr(entrypoint, "create_teams_http_service", service)
     monkeypatch.setattr(entrypoint, "configure_logging", MagicMock())  # global to the test run
@@ -195,15 +192,14 @@ async def test_a_process_that_lost_its_owner_key_stops_and_exits_with_an_error(
     build = functools.partial(
         build_runtime,
         make_engine=lambda *_, **__: sibling_nullpool_engine(db_nullpool_engine),
-        hold_key=functools.partial(
-            hold_owner_key, interval_s=0.01, hard_exit_s=0, exit_process=exits.append
-        ),
+        hold_key=functools.partial(hold_owner_key, interval_s=0.01),
     )
+    hard_exit = HardExit(pytest.fail, later=lambda after, _: limits.append(after))
 
     client = build_teams_client(teams_api_fake)
     if lost:
         with patched_turns() as turns, pytest.raises(SystemExit) as exc:
-            await main(build=build, client=client)
+            await main(build=build, client=client, hard_exit=hard_exit)
         async with sessions() as session:
             stored = await session.execute(
                 text("SELECT message_id, handled, message ->> 'text' FROM teams_message_admissions")
@@ -212,10 +208,10 @@ async def test_a_process_that_lost_its_owner_key_stops_and_exits_with_an_error(
         assert turns == []
         assert exc.value.code == 1
         assert draining == [True], "intake ends with the loss, before uvicorn has shut down"
-        assert exits == [1]
+        assert limits == [100]
     else:
-        await main(build=build, client=client)
-        assert exits == []
+        await main(build=build, client=client, hard_exit=hard_exit)
+        assert limits == [200]
 
 
 @pytest.mark.parametrize("writes", [False, True])
@@ -476,14 +472,16 @@ async def test_an_exit_without_a_drain_closes_the_pass_before_the_owner_key_goes
 
 
 @pytest.mark.parametrize(
-    ("why", "limit_s"),
+    ("why", "limits"),
     [
-        ("a signal", 200),
-        ("a taken port", 200),
-        ("no server", 200),
-        ("a lost key", 100),
-        ("no owner key", 100),
-        ("no defaults", 100),
+        ("a signal", [200]),
+        ("a taken port", [200]),
+        ("no server", [200]),
+        ("a lost key", [100]),
+        ("a key lost as the providers load", [100]),
+        ("a key lost as the clients close", [200, 100]),
+        ("no owner key", [100]),
+        ("no defaults", [100]),
     ],
 )
 async def test_a_process_whose_engines_never_close_still_ends(
@@ -495,21 +493,49 @@ async def test_a_process_whose_engines_never_close_still_ends(
     stub_bot_token: None,
     teams_api_fake: TeamsApiFake,
     why: str,
-    limit_s: float,
+    limits: list[float],
 ) -> None:
     """It ends by itself, with the exit code or the error that it was ending with. The last
-    resort counts from the first sign of the stop, also in a start that fails."""
+    resort counts from the first sign of the stop, also in a start that fails. From a loss on it
+    is never more than 100 s, whatever the process is doing."""
     monkeypatch.chdir(tmp_path)  # no .env
     stops: list[float] = []
     at_once: list[bool] = []
     clients_closed: list[bool] = []
     close_client = httpx.AsyncClient.aclose
 
+    begun = asyncio.Event()
+    to_thread = asyncio.to_thread
+
+    async def lose_the_key() -> None:
+        async with db_nullpool_engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "UPDATE message_workers "
+                    "SET last_seen_at = clock_timestamp() - interval '141 seconds'"
+                )
+            )
+
+    async def until_limited() -> None:
+        begun.clear()
+        await lose_the_key()
+        async with hang_limit("the loss to limit the process"):
+            await begun.wait()
+
     async def closing(closed: httpx.AsyncClient) -> None:
         clients_closed.append(len(stops) > 0)
+        if why == "a key lost as the clients close" and len(clients_closed) == 1:
+            await until_limited()
         await close_client(closed)
 
+    async def thread(work: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if work is import_channel_runtimes and why == "a key lost as the providers load":
+            await until_limited()
+            return None
+        return await to_thread(work, *args, **kwargs)
+
     def stop_began(after_s: float, _: object) -> None:
+        begun.set()
         stops.append(after_s)
         at_once.append("teams.owner-loss" in {task.get_name() for task in asyncio.all_tasks()})
 
@@ -519,18 +545,12 @@ async def test_a_process_whose_engines_never_close_still_ends(
     async def serve(server: uvicorn.Server) -> None:
         if why == "a taken port":
             raise OSError("port taken")
-        if why == "a signal":
+        if why in ("a signal", "a key lost as the clients close"):
             server.handle_exit(signal.SIGTERM, None)
             await asyncio.sleep(0)
-            assert stops == [limit_s], "from the signal on, not from the end of the drain"
+            assert stops == [200], "from the signal on, not from the end of the drain"
             return
-        async with db_nullpool_engine.begin() as connection:
-            await connection.execute(
-                text(
-                    "UPDATE message_workers "
-                    "SET last_seen_at = clock_timestamp() - interval '141 seconds'"
-                )
-            )
+        await lose_the_key()
 
         async def told_to_stop() -> bool:
             return server.should_exit
@@ -550,6 +570,7 @@ async def test_a_process_whose_engines_never_close_still_ends(
     monkeypatch.setattr(entrypoint, "configure_logging", MagicMock())  # global to the test run
     monkeypatch.setattr(uvicorn.Server, "serve", serve)
     monkeypatch.setattr(httpx.AsyncClient, "aclose", closing)
+    monkeypatch.setattr(asyncio, "to_thread", thread)
     if why == "no defaults":  # before anything is there to close
         (tmp_path / "config.yaml").write_text("no: defaults")
         monkeypatch.setenv("DAIMON_DEFAULTS_ROOT", str(tmp_path))
@@ -558,13 +579,15 @@ async def test_a_process_whose_engines_never_close_still_ends(
     build = functools.partial(
         build_runtime,
         make_engine=make,
-        hold_key=functools.partial(hold_owner_key, interval_s=0.01, exit_process=MagicMock()),
+        hold_key=functools.partial(hold_owner_key, interval_s=0.01),
     )
     ends: dict[str, Any] = {
         "a signal": contextlib.nullcontext(),
         "a taken port": pytest.raises(OSError, match="port taken"),
         "no server": pytest.raises(RuntimeError, match="no server"),
         "a lost key": pytest.raises(SystemExit, match="1"),
+        "a key lost as the providers load": pytest.raises(SystemExit, match="1"),
+        "a key lost as the clients close": pytest.raises(SystemExit, match="1"),
         "no owner key": pytest.raises(ConnectionRefusedError, match="no owner key"),
         "no defaults": pytest.raises(DefaultsError),
     }
@@ -577,7 +600,7 @@ async def test_a_process_whose_engines_never_close_still_ends(
         await ends_without_its_engines(
             process, engines=0 if why == "no defaults" else 2, limits=stops
         )
-    assert stops == [limit_s] and all(clients_closed)
+    assert stops == limits and all(clients_closed)
     assert bool(clients_closed) is (why not in ("no owner key", "no defaults"))
     if why in ("a signal", "a taken port", "a lost key"):
         assert at_once == [True], "before anything is cancelled or waited for"

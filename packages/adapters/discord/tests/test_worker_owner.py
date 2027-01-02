@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+import structlog
 from asyncpg import CannotConnectNowError  # pyright: ignore[reportMissingTypeStubs]
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.runtime import hold_worker_owner
@@ -73,7 +74,9 @@ async def test_owner_role_survives_short_idle_timeout(
 
     lost = asyncio.Event()
     try:
-        async with hold_worker_owner(owner_engine, owner_key=owner_key, ownership_lost=lost):
+        async with hold_worker_owner(
+            owner_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+        ):
             async with db_nullpool_engine.connect() as control:
                 await control.execute(text("SELECT pg_sleep(0.06)"))
             await _assert_owner_lock(db_nullpool_engine, owner_key)
@@ -93,6 +96,7 @@ async def test_a_first_start_may_take_longer_than_a_heartbeat(
                 db_nullpool_engine,
                 owner_key=owner_key,
                 ownership_lost=asyncio.Event(),
+                hard_exit=HardExit(),
                 probe_interval_s=3600,  # no heartbeat runs in this test
             )
             try:
@@ -125,6 +129,7 @@ async def test_transient_owner_connection_loss_does_not_cancel_worker(
             owner_engine,
             owner_key=owner_key,
             ownership_lost=ownership_lost,
+            hard_exit=HardExit(),
         ):
             entered.set()
             await stopped.wait()
@@ -177,7 +182,9 @@ async def test_one_timed_out_heartbeat_recovers_without_stopping(
                 await release.wait()
         return await original_execute(self, statement, *args, **kwargs)
 
-    async with hold_worker_owner(owner_engine, owner_key=owner_key, ownership_lost=lost):
+    async with hold_worker_owner(
+        owner_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+    ):
         factory = async_sessionmaker(db_nullpool_engine)
         async with factory() as session:
             first_seen = await session.scalar(
@@ -234,7 +241,9 @@ async def test_reconnect_after_grace_fails_stop(
 
     owner_engine.connect.side_effect = connect
     factory = async_sessionmaker(db_nullpool_engine)
-    async with hold_worker_owner(owner_engine, owner_key=owner_key, ownership_lost=lost):
+    async with hold_worker_owner(
+        owner_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+    ):
         await _terminate_owner(db_nullpool_engine, owner_key)
         (await owner_probe()).set()
         retry = await owner_probe(1)
@@ -274,7 +283,10 @@ async def test_startup_prunes_only_expired_heartbeats(
         await locked.commit()
         async with (
             hold_worker_owner(
-                db_nullpool_engine, owner_key=owner_key, ownership_lost=asyncio.Event()
+                db_nullpool_engine,
+                owner_key=owner_key,
+                ownership_lost=asyncio.Event(),
+                hard_exit=HardExit(),
             ),
             factory() as session,
         ):
@@ -341,6 +353,7 @@ async def test_sustained_owner_loss_drains_without_cancellation(
             owner_engine,
             owner_key=owner_key,
             ownership_lost=ownership_lost,
+            hard_exit=hard_exit,
         ):
             # Repeated failed probes exhaust the bounded reconnect period.
             monkeypatch.setattr(AsyncConnection, "execute", fail_owner_execute)
@@ -461,7 +474,7 @@ async def test_owner_teardown_frees_the_owner_key_even_when_a_step_fails(
     monkeypatch.setattr(AsyncConnection, "close", close_owner)
     lost = asyncio.Event()
     async with hold_worker_owner(
-        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
     ) as lease:
         await owner_probe()
         await _assert_owner_lock(db_nullpool_engine, owner_key)
@@ -508,7 +521,11 @@ async def test_a_lease_lost_on_reconnect_drains_closes_the_client_and_exits(
     hard_exit = HardExit(exit_process, later=later)
     lost = bot.runtime.ownership_lost
     async with hold_worker_owner(
-        engine, owner_key=owner_key, ownership_lost=lost, gateway_lock_key=gateway_key
+        engine,
+        owner_key=owner_key,
+        ownership_lost=lost,
+        hard_exit=hard_exit,
+        gateway_lock_key=gateway_key,
     ) as lease:
         await asyncio.wait_for(lease.acquire(lost), 5)
         watcher = asyncio.create_task(entry.drain_on_owner_loss(bot, hard_exit))
@@ -530,6 +547,46 @@ async def test_a_lease_lost_on_reconnect_drains_closes_the_client_and_exits(
     assert limits == [100]
 
 
+@pytest.mark.parametrize("reconnects", [False, True])
+async def test_a_loss_is_told_and_limited_before_anything_else(
+    db_nullpool_engine: AsyncEngine, worker_settings, owner_probe, reconnects: bool
+) -> None:
+    """Nobody listens for it here, as while the process starts or its runtime closes. Its log is
+    broken: the reader of it can be what ended first."""
+    steps: list[object] = []
+
+    def broken(_logger: object, _method: str, line: dict[str, object]) -> str:
+        steps.append(line["event"])
+        raise BrokenPipeError
+
+    def later(after_s: float, _: object) -> None:
+        steps.append((after_s, lost.is_set()))
+
+    hard_exit = HardExit(pytest.fail, limit_s=200, later=later)
+    processors = structlog.get_config()["processors"]  # a bound logger holds this very list
+    was = processors.copy()
+    async with runtime_module.build_runtime(worker_settings, hard_exit=hard_exit) as runtime:
+        await runtime.turn_deps.context_providers.aclose()
+        lost = runtime.ownership_lost
+        guard = next(t for t in asyncio.all_tasks() if t.get_name() == "discord.worker_owner_guard")
+        for sql in _aged(181).values():
+            await _write(db_nullpool_engine, sql, runtime.owner_key)
+        if reconnects:  # its tries are logged first
+            await _terminate_owner(db_nullpool_engine, runtime.owner_key)
+        else:
+            processors[:] = [broken]
+        try:
+            (await owner_probe()).set()
+            async with hang_limit("the loss"):
+                await lost.wait()
+                await asyncio.wait({guard})
+        finally:
+            processors[:] = was
+        assert guard.exception() is None
+    told = [] if reconnects else ["process_owner.stop_began", "discord.worker_owner_lost"]
+    assert steps == [(100, True), *told], "its own 100 s, and before the log"
+
+
 async def test_connection_loss_cannot_reclaim_live_pending_message(
     db_nullpool_engine: AsyncEngine,
     owner_key: int,
@@ -540,7 +597,9 @@ async def test_connection_loss_cannot_reclaim_live_pending_message(
     async with factory() as session:
         tenant = await make_tenant(session)
         await session.commit()
-    async with hold_worker_owner(db_nullpool_engine, owner_key=owner_key, ownership_lost=lost):
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+    ):
         async with factory() as session:
             assert await claim_message(
                 session, tenant_id=tenant.id, channel_id="1", message_id="2", owner_key=owner_key
@@ -589,7 +648,9 @@ async def test_connection_loss_cannot_recover_live_card(
         row = next(
             r for r in await list_orphaned_turns(session, platform="discord") if r.id == row.id
         )
-    async with hold_worker_owner(db_nullpool_engine, owner_key=owner_key, ownership_lost=lost):
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+    ):
         await _terminate_owner(db_nullpool_engine, owner_key)
         async with factory() as session:
             assert await lock_orphaned_turn(session, row=row) is None
@@ -649,6 +710,7 @@ async def test_owner_retries_reconnect_error_but_stops_on_lease_mismatch(
         engine,
         owner_key=owner_key,
         ownership_lost=lost,
+        hard_exit=HardExit(),
         gateway_lock_key=owner_key + (1 << 30),
     ) as lease:
         await lease.acquire(lost)
@@ -712,6 +774,7 @@ async def test_a_process_registers_and_is_confirmed_before_it_serves(
         db_nullpool_engine,
         owner_key=owner_key,
         ownership_lost=asyncio.Event(),
+        hard_exit=HardExit(),
         mode=mode,
         heartbeat=heartbeat,
         clock=clock,
@@ -737,7 +800,10 @@ async def test_a_process_does_not_start_on_a_key_that_was_used(
         owner_key,
     )
     owner = hold_worker_owner(
-        db_nullpool_engine, owner_key=owner_key, ownership_lost=asyncio.Event()
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=asyncio.Event(),
+        hard_exit=HardExit(),
     )
     with pytest.raises(RuntimeError, match="already registered"):
         await owner.__aenter__()
@@ -760,6 +826,7 @@ async def test_a_beat_counts_from_before_it_was_sent(
         db_nullpool_engine,
         owner_key=owner_key,
         ownership_lost=asyncio.Event(),
+        hard_exit=HardExit(),
         heartbeat=heartbeat,
         clock=clock,
     ):
@@ -788,7 +855,7 @@ async def test_a_process_with_half_a_heartbeat_stops_for_good(
     if autocommit:
         engine = engine.execution_options(isolation_level="AUTOCOMMIT")
     async with hold_worker_owner(
-        engine, owner_key=owner_key, ownership_lost=lost, heartbeat=heartbeat
+        engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit(), heartbeat=heartbeat
     ):
         spoil = f"DELETE FROM {table} WHERE owner_key = :key" if how == "deleted" else None
         await _write(db_nullpool_engine, spoil or _aged(181)[table], owner_key)
@@ -807,7 +874,9 @@ async def test_a_process_whose_beat_ran_out_while_it_was_away_never_retakes_its_
     db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, table: str
 ) -> None:
     lost = asyncio.Event()
-    async with hold_worker_owner(db_nullpool_engine, owner_key=owner_key, ownership_lost=lost):
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+    ):
         await _terminate_owner(db_nullpool_engine, owner_key)
         await _write(db_nullpool_engine, _aged(181)[table], owner_key)
         before = await _beats(db_nullpool_engine, owner_key)
@@ -827,6 +896,7 @@ async def test_a_process_away_for_less_than_the_grace_goes_on(
         db_nullpool_engine,
         owner_key=owner_key,
         ownership_lost=lost,
+        hard_exit=HardExit(),
         heartbeat=heartbeat,
         clock=clock,
     ):
@@ -856,7 +926,9 @@ async def test_a_beat_that_runs_out_while_the_key_is_retaken_is_refused(
                 judged.append(await owner_is_alive(session, owner_key))
         return await scalar(self, statement, *args, **kwargs)
 
-    async with hold_worker_owner(db_nullpool_engine, owner_key=owner_key, ownership_lost=lost):
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
+    ):
         await _terminate_owner(db_nullpool_engine, owner_key)
         monkeypatch.setattr(AsyncConnection, "scalar", run_out_first)
         (await owner_probe()).set()
@@ -873,7 +945,11 @@ async def test_a_process_silent_by_its_own_clock_does_not_even_ask(
 ) -> None:
     lost, clock = asyncio.Event(), _Clock()
     async with hold_worker_owner(
-        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, clock=clock
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=lost,
+        hard_exit=HardExit(),
+        clock=clock,
     ):
         if not connected:
             await _terminate_owner(db_nullpool_engine, owner_key)
@@ -892,7 +968,11 @@ async def test_a_loss_noticed_elsewhere_ends_the_beats(
 ) -> None:
     lost, heartbeat = asyncio.Event(), OwnerHeartbeat()
     async with hold_worker_owner(
-        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, heartbeat=heartbeat
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=lost,
+        hard_exit=HardExit(),
+        heartbeat=heartbeat,
     ):
         before = await _beats(db_nullpool_engine, owner_key)
         heartbeat.lost.set()
@@ -915,7 +995,11 @@ async def test_a_clean_stop_is_recorded_before_the_key_is_free(
         return await execute(self, statement, *args, **kwargs)
 
     async with hold_worker_owner(
-        db_nullpool_engine, owner_key=owner_key, ownership_lost=asyncio.Event(), mode="writer"
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=asyncio.Event(),
+        hard_exit=HardExit(),
+        mode="writer",
     ):
         monkeypatch.setattr(AsyncConnection, "execute", look)
     assert at_unlock == [(None, None)]
@@ -936,6 +1020,7 @@ async def test_nothing_waits_for_the_pause_between_two_reconnects(
         owner_engine,
         owner_key=owner_key,
         ownership_lost=lost,
+        hard_exit=HardExit(),
         gateway_lock_key=owner_key + (1 << 30),
     )
     lease = await owner.__aenter__()
@@ -956,7 +1041,7 @@ async def test_a_failed_lease_statement_does_not_cost_the_next_heartbeat(
 ) -> None:
     lost = asyncio.Event()
     async with hold_worker_owner(
-        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, hard_exit=HardExit()
     ) as lease:
         connection = lease._line.usable
         assert connection is not None
@@ -993,6 +1078,7 @@ async def test_the_first_beat_after_a_slow_start_is_not_late_too(
         db_nullpool_engine,
         owner_key=owner_key,
         ownership_lost=asyncio.Event(),
+        hard_exit=HardExit(),
         heartbeat=heartbeat,
         clock=clock,
     ):
@@ -1032,6 +1118,7 @@ async def test_a_loss_during_a_statement_is_seen_right_after_it(
         db_nullpool_engine,
         owner_key=owner_key,
         ownership_lost=lost,
+        hard_exit=HardExit(),
         heartbeat=heartbeat,
         clock=clock,
     ):
@@ -1071,6 +1158,7 @@ async def test_a_cancel_during_the_owners_teardown_reaches_its_caller(
             owner_engine,
             owner_key=owner_key,
             ownership_lost=asyncio.Event(),
+            hard_exit=HardExit(),
             probe_interval_s=0.01,
         ):
             owner_engine.connect.side_effect = reconnect

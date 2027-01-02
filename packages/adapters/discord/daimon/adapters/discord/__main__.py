@@ -37,7 +37,7 @@ GATEWAY_CLOSE_WAIT_S = 30
 
 async def drain_on_owner_loss(bot: DaimonBot, hard_exit: HardExit) -> None:
     await bot.runtime.ownership_lost.wait()
-    hard_exit.begin(OWNER_HARD_EXIT_S)
+    hard_exit.begin(OWNER_HARD_EXIT_S)  # the message pass can notice a loss before the guard
     try:
         await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]  # entrypoint owns shutdown
     finally:
@@ -149,15 +149,11 @@ async def idle(hard_exit: HardExit, health_port: int = 8081) -> None:
     """Stay up without a bot, answering the health check, until stopped. An exit, even a
     clean one, is restarted for ever by the compose file, which always starts this service."""
     stopped = asyncio.Event()
-
-    def stop() -> None:
-        hard_exit.begin()  # the health check's port waits for its clients without a limit
-        stopped.set()
-
-    async with await start_liveness_responder(health_port):
+    # Left first: the port waits for a health check that is still open, without a limit.
+    async with await start_liveness_responder(health_port), hard_exit.leaving():
         # As a container's first process it ignores a SIGTERM it does not handle.
         with contextlib.suppress(NotImplementedError):
-            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop)
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
         await stopped.wait()
 
 

@@ -117,6 +117,7 @@
     "daimon.core.output_delivery._POLL_DELAYS_S",
     "daimon.core.owner_notices._SEND_TIMEOUT_S",
     "daimon.core.pg_listen.CLOSE_S",
+    "daimon.core.pg_listen.RETRY_S",
     "daimon.core.place_decision.SWITCH_STATEMENT_TIMEOUT_MS",
     "daimon.core.platform_names._LOOKUP_TIMEOUT_S",
     "daimon.core.platform_sign_in.MICROSOFT_PROFILE_TIMEOUT_S",

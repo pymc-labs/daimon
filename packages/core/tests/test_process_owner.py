@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from secrets import randbits
 from typing import Any, Literal, cast
 
@@ -32,6 +31,27 @@ from sqlalchemy import Engine, event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, Pool, QueuePool
 from structlog.testing import capture_logs
+
+
+def _on_the_loop(after_s: float, work: Callable[[], object]) -> None:
+    asyncio.get_running_loop().call_later(after_s, work)
+
+
+@contextmanager
+def _a_broken_log(steps: list[str]) -> Iterator[None]:
+    """The reader of the log can be what ended first: then a write hangs, or raises."""
+
+    def broken(*_: object) -> str:
+        steps.append("log")
+        raise BrokenPipeError
+
+    processors = structlog.get_config()["processors"]  # a bound logger holds this very list
+    was = processors.copy()
+    processors[:] = [broken]
+    try:
+        yield
+    finally:
+        processors[:] = was
 
 
 class Owner:
@@ -74,7 +94,7 @@ class Owner:
             beat_s=self.beat_s,
             stop_s=self.stop_s,
             hard_exit_s=self.hard_exit_s,
-            exit_process=self.exits.append,
+            hard_exit=HardExit(self.exits.append, later=_on_the_loop),
             clock=self.clock,
         )
 
@@ -826,7 +846,8 @@ def test_a_heartbeat_is_fresh_until_its_limit_and_never_after_a_loss() -> None:
 async def test_a_lost_process_exits_whatever_it_is_doing(owner: Owner) -> None:
     """Nobody listens for the loss here, as while a process still starts or already cleans up."""
     limits = inspect.signature(hold_owner_key).parameters
-    assert (limits["hard_exit_s"].default, limits["exit_process"].default) == (100, os._exit)
+    assert limits["hard_exit_s"].default == 100
+    assert limits["hard_exit"].default is inspect.Parameter.empty, "each caller hands its own in"
 
     async def exited() -> bool:
         return owner.exits == [1]
@@ -836,6 +857,24 @@ async def test_a_lost_process_exits_whatever_it_is_doing(owner: Owner) -> None:
         assert await eventually(exited)
         await _until_no_more_beats(owner)
     assert owner.exits == [1]
+
+
+async def test_a_loss_is_told_and_limited_though_its_log_is_broken(owner: Owner) -> None:
+    steps: list[str] = []
+
+    async def exited() -> bool:
+        return owner.exits == [1]
+
+    async with owner.hold() as heartbeat:
+        watch = _task("teams.owner-key-watch")
+        assert watch is not None
+        with _a_broken_log(steps):
+            owner.now += 140
+            async with hang_limit("the loss"):
+                await heartbeat.lost.wait()
+            assert await eventually(exited)
+        assert watch.done() and watch.exception() is None
+    assert steps
 
 
 async def test_a_clean_stop_forces_no_exit(owner: Owner) -> None:
@@ -894,20 +933,9 @@ def test_a_stop_is_limited_from_its_first_sign_and_a_loss_can_only_shorten_it() 
 
 
 def test_a_stop_is_limited_though_its_log_is_broken() -> None:
-    """The reader of the log can be what ended first: then a write hangs, or raises."""
     steps: list[str] = []
-
-    def broken(*_: object) -> str:
-        steps.append("log")
-        raise BrokenPipeError
-
-    processors = structlog.get_config()["processors"]  # a bound logger holds this very list
-    was = processors.copy()
-    processors[:] = [broken]
-    try:
+    with _a_broken_log(steps):
         HardExit(lambda _: None, later=lambda *_: steps.append("timer")).begin()
-    finally:
-        processors[:] = was
     assert steps == ["timer", "log"]
 
 

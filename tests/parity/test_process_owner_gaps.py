@@ -135,6 +135,7 @@ def test_discord_is_gone_before_the_grace_ends() -> None:
         "OWNER_PROBE_TIMEOUT_S",
         "OWNER_RETRY_BUDGET_S",
         "OWNER_LOSS_GRACE_S",
+        "OWNER_HARD_EXIT_S",
     }
     gives_up_s = (
         times.OWNER_PROBE_INTERVAL_S + times.OWNER_PROBE_TIMEOUT_S + times.OWNER_RETRY_BUDGET_S

@@ -789,7 +789,10 @@ async def test_draining_skips_approval_recovery(db_committing_engine, db_clean) 
 
 
 @pytest.mark.parametrize("hangs", [False, True])
-async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped(hangs: bool) -> None:
+@pytest.mark.parametrize("how", ["a signal", "a cancel"])
+async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped(
+    how: str, hangs: bool
+) -> None:
     """A health check that never ends would keep it for ever: then the last resort ends it."""
     from daimon.adapters.discord.__main__ import idle
 
@@ -819,11 +822,15 @@ async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped(hang
                 answered = await check()
                 checks[1].write(b"GET /")
                 assert await answered.read(), "so the one before it is connected too"
-            signal.raise_signal(signal.SIGTERM)
+            if how == "a signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                running.cancel()  # as Ctrl+C does
             if hangs:
                 assert await eventually(forced) and not running.done()
                 checks[0].close()
-            await running
+            await asyncio.wait({running})
+        assert running.cancelled() is (how == "a cancel")
     finally:
         for asks in checks:
             asks.close()

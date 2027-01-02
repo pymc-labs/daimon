@@ -383,6 +383,7 @@ async def build_runtime(
                 message_mode,
                 give_up_s=OWNER_REVIVAL_LIMIT_S,
                 silent_for_s=OWNER_REVIVAL_LIMIT_S,
+                hard_exit=hard_exit,
             ) as heartbeat,
             _bounded(
                 AsyncAnthropic(

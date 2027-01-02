@@ -43,6 +43,7 @@ from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.discord_gateway_lease import GatewayLease, GatewayLeaseLost
 from daimon.core.stores.message_workers import register_worker, stop_worker
 from daimon.core.stores.worker_ownership import (
+    OWNER_HARD_EXIT_S,
     OWNER_LOSS_GRACE_S,
     OWNER_PROBE_INTERVAL_S,
     OWNER_PROBE_TIMEOUT_S,
@@ -120,6 +121,7 @@ async def hold_worker_owner(
     *,
     owner_key: int,
     ownership_lost: asyncio.Event,
+    hard_exit: HardExit,
     probe_interval_s: float = OWNER_PROBE_INTERVAL_S,
     gateway_lock_key: int | None = None,
     mode: Literal["reader", "writer"] = "reader",
@@ -131,7 +133,8 @@ async def hold_worker_owner(
     Registers the process in `message_workers` as `mode`, and beats there and in
     `discord_worker_heartbeats` together. `heartbeat` says what this process itself knows of
     that. A process that was silent for the whole grace, by its own clock or the database's,
-    never beats and never takes its key again: others may have taken its messages.
+    never beats and never takes its key again: others may have taken its messages. From a loss
+    on, `hard_exit` leaves the process the time that the grace counts with.
 
     Yields the gateway lease that shares this owner connection: a lease that
     cannot be re-confirmed after a reconnect fails stop like an expired owner.
@@ -151,9 +154,12 @@ async def hold_worker_owner(
 
     beats = OwnerHeartbeat() if heartbeat is None else heartbeat
 
-    def lose() -> None:
+    def lose(err: Exception) -> None:
         beats.lost.set()
         ownership_lost.set()
+        hard_exit.begin(OWNER_HARD_EXIT_S)
+        with suppress(Exception):
+            log.error("discord.worker_owner_lost", error_type=type(err).__name__)
 
     def check_not_silent() -> None:
         """Before the database is asked: a key taken again would count as alive at once."""
@@ -263,8 +269,7 @@ async def hold_worker_owner(
                 continue
             except OwnershipExpired as err:
                 # Others may have judged this process by that row: no reconnect repairs it.
-                log.error("discord.worker_owner_lost", error_type=type(err).__name__)
-                lose()
+                lose(err)
                 await line.drop()
                 return
             except Exception as err:
@@ -291,8 +296,7 @@ async def hold_worker_owner(
                             )
                             await asyncio.sleep(1)
             except (TimeoutError, OwnershipExpired) as err:
-                log.error("discord.worker_owner_lost", error_type=type(err).__name__)
-                lose()
+                lose(err)
                 await line.drop()
                 return
 
@@ -428,6 +432,7 @@ async def build_runtime(
                 owner_engine,
                 owner_key=owner_key,
                 ownership_lost=ownership_lost,
+                hard_exit=hard_exit,
                 mode=message_mode,
                 heartbeat=heartbeat,
             ) as gateway_lease:

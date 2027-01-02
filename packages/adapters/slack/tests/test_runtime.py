@@ -306,6 +306,7 @@ async def test_the_owner_key_gets_its_own_engine_and_the_give_up_time(
     monkeypatch: pytest.MonkeyPatch, slack_process_env: None, db_nullpool_engine: AsyncEngine
 ) -> None:
     engines = _Engines(db_nullpool_engine)
+    hard_exit = HardExit()
     given: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     def hold(*args: object, **limits: object) -> AbstractAsyncContextManager[OwnerHeartbeat]:
@@ -313,10 +314,11 @@ async def test_the_owner_key_gets_its_own_engine_and_the_give_up_time(
         return nullcontext(OwnerHeartbeat())
 
     async with build_runtime(
-        load_settings(_env_file=None), make_engine=engines.make, hold_key=hold
+        load_settings(_env_file=None), make_engine=engines.make, hold_key=hold, hard_exit=hard_exit
     ) as runtime:
         [(args, limits)] = given
         assert args == (engines.by_role["advisory_lock"], runtime.owner_key, "slack", "reader")
+        assert limits.pop("hard_exit") is hard_exit
         assert limits == {"give_up_s": 140, "silent_for_s": 140}
 
 

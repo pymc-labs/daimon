@@ -91,6 +91,8 @@ class _Process:
         self.started: Counter[str] = Counter()
         self.refused_task: str | None = None
         self.exits: list[int] = []
+        # How long a loss leaves it. Here it is ended at once, where a test wants to see that.
+        self.loss_s = 0.0
         # The last resort of a stop, whenever it was set.
         self.limits: list[float] = []
         self.tasks: list[asyncio.Task[Any]] = []
@@ -155,9 +157,7 @@ class _Process:
         async with build_runtime(
             settings,
             make_engine=self.make_engine,
-            hold_key=functools.partial(
-                hold_owner_key, interval_s=0.01, hard_exit_s=0, exit_process=self.exits.append
-            ),
+            hold_key=functools.partial(hold_owner_key, interval_s=0.01, hard_exit_s=self.loss_s),
             stop_clock=self.stop_clock,
             **given,
         ) as self.runtime:
@@ -178,9 +178,7 @@ class _Process:
                 await main(
                     build=self.build,
                     open_client=self.open,
-                    hard_exit=HardExit(
-                        pytest.fail, later=lambda after, _: self.limits.append(after)
-                    ),
+                    hard_exit=HardExit(self.exits.append, later=self.limited),
                 )
         finally:
             asyncio.get_running_loop().set_task_factory(None)
@@ -194,6 +192,11 @@ class _Process:
             if left:
                 async with hang_limit("what the process left"):
                     await asyncio.wait(left)
+
+    def limited(self, after_s: float, end: Callable[[], object]) -> None:
+        self.limits.append(after_s)
+        if after_s == 0:
+            end()
 
     async def lose(self) -> None:
         """The real loss: the database has heard nothing for longer than the limit."""
@@ -680,7 +683,9 @@ async def test_a_port_in_use_ends_the_start(
     assert process.drains == 1, "the client is closed though it never connected"
 
 
-@pytest.mark.parametrize("why", ["a signal", "a taken port", "no client", "a lost key"])
+@pytest.mark.parametrize(
+    "why", ["a signal", "a taken port", "no client", "a lost key", "a lost key early"]
+)
 async def test_a_process_whose_engines_never_close_still_ends(
     process: _Process, monkeypatch: pytest.MonkeyPatch, why: str
 ) -> None:
@@ -688,15 +693,25 @@ async def test_a_process_whose_engines_never_close_still_ends(
     resort counts from the first sign of the stop. A start that fails before there is a
     process to drain has its own test, with the runtime's."""
     process.stop_clock = StopClock(engine_s=0.01)
+    process.loss_s = 90  # not the stop's own, to tell who began it: the guard does, at once
+    limits = [90 if "lost key" in why else 100]
+
+    async def lost_early() -> None:  # the providers load, and nothing has started yet
+        await process.lose()
+        async with hang_limit("the loss"):
+            await process.lost.wait()
+        assert process.limits == limits
 
     async def signalled() -> None:
         _terminate()
 
     async def closing() -> None:
-        assert process.limits == [100], "from the first sign on, not from the end of the drain"
+        assert process.limits == limits, "from the first sign on, not from the end of the drain"
 
     process.hooks |= {"health": process.lose if why == "a lost key" else signalled}
     process.hooks["close"] = closing
+    if why == "a lost key early":
+        process.hooks["preload"] = lost_early
     ends: Any = contextlib.nullcontext()
     with socket.create_server(("0.0.0.0", 0)) as taken:
         if why == "a taken port":
@@ -705,11 +720,11 @@ async def test_a_process_whose_engines_never_close_still_ends(
         elif why == "no client":
             monkeypatch.setattr(process, "open", MagicMock(side_effect=RuntimeError("no client")))
             ends = pytest.raises(RuntimeError, match="no client")
-        elif why == "a lost key":
+        elif "lost key" in why:
             ends = pytest.raises(SystemExit, match="1")
         with ends:
             await ends_without_its_engines(process.run(), engines=2, limits=process.limits)
-    assert process.limits == [100]
+    assert process.limits == limits
 
 
 async def test_the_vendor_client_ends_what_an_open_connection_runs() -> None:

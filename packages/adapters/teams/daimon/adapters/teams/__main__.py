@@ -115,7 +115,6 @@ async def main(
         lost = runtime.heartbeat.lost
 
         def stop() -> None:
-            hard_exit.begin(OWNER_HARD_EXIT_S)  # its successor counts on that
             # Intake ends here: what arrives until the socket closes is held, not run.
             service.turns.taking_over_ended = True
             service.turns.begin_stop(time.monotonic())
