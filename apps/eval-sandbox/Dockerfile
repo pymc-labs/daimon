@@ -3,7 +3,7 @@
 #   docker build -f apps/eval-sandbox/Dockerfile -t daimon-eval-sandbox .
 # CLI arms run the `cli` target (`--target cli`), which adds Claude Code; CI builds it but
 # never publishes it.
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS tools
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS tools
 ADD --checksum=sha256:d27878741598e44dfec0155e3b07deada90b5886027970cb4402383ef0577788 \
     https://github.com/openai/codex/releases/download/rust-v0.173.0-alpha.1/codex-x86_64-unknown-linux-musl.tar.gz /tmp/codex.tar.gz
 ADD --checksum=sha256:fce229dd482ec1caff15cd147a293513ffb5a52390394e52136f85b4a497c742 \
@@ -18,7 +18,7 @@ RUN tar -xOf /tmp/codex.tar.gz codex-x86_64-unknown-linux-musl > /usr/local/bin/
     && for s in bash dash; do \
          gcc -O2 -Wall -Werror "-DREAL=\"/usr/libexec/eval/$s\"" -o /usr/local/bin/exec-$s /tmp/exec-shell.c; done
 
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS lock
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS lock
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 WORKDIR /workspace
 # Reads the whole repository, so it runs again after every change. It has its own stage because
@@ -27,7 +27,7 @@ RUN --mount=type=bind,source=.,target=/workspace,readonly \
     uv export --locked --no-dev --package daimon-eval-sandbox \
       --no-emit-workspace --no-header --no-annotate --output-file /requirements.txt >/dev/null
 
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS builder
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.9.11@sha256:5aa820129de0a600924f166aec9cb51613b15b68f1dcd2a02f31a500d2ede568 /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy
 COPY --from=lock /requirements.txt /tmp/requirements.txt
@@ -38,12 +38,12 @@ RUN --mount=type=bind,source=packages/mux,target=/src/mux,readonly \
     for p in mux harness eval-sandbox; do uv build --wheel /src/$p --out-dir /tmp/wheels; done && \
     uv pip install --python /opt/venv/bin/python --no-deps /tmp/wheels/*.whl
 
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS claude
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS claude
 ADD --checksum=sha256:bda2246c5f3cac5305da0163f5dd22f04e8dcff23d02c27c151a18e218affa4d \
     https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.347.tgz /tmp/claude.tgz
 RUN mkdir /tmp/claude && tar -xzf /tmp/claude.tgz -C /tmp/claude
 
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS sandbox
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS sandbox
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git gh iptables libcap2-bin libfaketime nodejs npm tini \
     && rm -rf /var/lib/apt/lists/* \
