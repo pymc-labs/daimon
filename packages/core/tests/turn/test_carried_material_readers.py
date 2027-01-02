@@ -206,6 +206,10 @@ def test_every_carried_material_reader_is_classified_and_guarded() -> None:
         and node.func.id == "may_carry"
         for node in ast.walk(permits)
     ), "the shared decision must still check recorded responders"
+    first = permits.body[0]
+    assert isinstance(first, ast.If) and ast.unparse(first.test) == "not same_hold(source, now)", (
+        "the hold is asked before any answer that returns early"
+    )
 
 
 @pytest.mark.parametrize("guarded", [False, True])
@@ -224,6 +228,9 @@ def test_carried_material_scan_detects_a_synthetic_new_reader(guarded: bool) -> 
                 gates,
                 {("synthetic.py", "unexpected", "read_turns"): Row("new reader", True)},
             )
+
+
+ORIGIN_REFS = {"answers", "space_binding", "credential_hold"}
 
 
 def direct_binding_origin_reads(tree: ast.Module) -> list[int]:
@@ -263,17 +270,88 @@ def direct_binding_origin_reads(tree: ast.Module) -> list[int]:
                 and native_refs(node.func.value)
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value in {"answers", "space_binding"}
+                and node.args[0].value in ORIGIN_REFS
             )
         ):
             found.append(node.lineno)
         if isinstance(node, ast.Subscript) and (
             native_refs(node.value)
             and isinstance(node.slice, ast.Constant)
-            and node.slice.value in {"answers", "space_binding"}
+            and node.slice.value in ORIGIN_REFS
         ):
             found.append(node.lineno)
     return found
+
+
+#: Where a recorded origin is read back, and the one place a turn's own is built.
+ORIGIN_BUILDERS = {
+    ("turn/origin_now.py", "origin_now"): "the turn's own side, for every reader",
+    ("stores/thread_sessions.py", "claude_session_origin"): "a Claude session's row",
+    ("turn/binding_origin.py", "binding_origin"): "a hosted conversation's binding",
+    ("stores/pending_carry_overs.py", "pending_carry_over_origin"): "a kept framing's row",
+    ("turn/run.py", "_in_flight_origin"): "a dead session whose row names no responder",
+}
+
+
+def origin_builders(tree: ast.Module) -> set[str]:
+    """The top-level functions and classes that build a `who_answers.Origin`, aliases included."""
+    names: set[str] = set()
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "daimon.core.who_answers":
+            names.update(a.asname or a.name for a in node.names if a.name == "Origin")
+        elif isinstance(node, ast.ImportFrom) and node.module == "daimon.core":
+            modules.update(a.asname or a.name for a in node.names if a.name == "who_answers")
+        elif isinstance(node, ast.Import):
+            modules.update(
+                a.asname or a.name for a in node.names if a.name == "daimon.core.who_answers"
+            )
+    return {
+        getattr(owner, "name", "<module>")
+        for owner in tree.body
+        for node in ast.walk(owner)
+        if isinstance(node, ast.Call)
+        and (
+            isinstance(node.func, ast.Name)
+            and node.func.id in names
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Origin"
+            and ast.unparse(node.func.value) in modules
+        )
+    }
+
+
+def test_only_the_constructor_builds_a_turns_own_origin() -> None:
+    paths = (
+        *((ROOT, path) for path in sorted(ROOT.rglob("*.py"))),
+        *(
+            (ROOT.parents[2] / "adapters", path)
+            for path in sorted((ROOT.parents[2] / "adapters").rglob("*.py"))
+            if "tests" not in path.parts
+        ),
+    )
+    found = {
+        (path.relative_to(base).as_posix(), owner)
+        for base, path in paths
+        for owner in origin_builders(ast.parse(path.read_text()))
+    }
+    assert found == ORIGIN_BUILDERS.keys(), (
+        "build a turn's own origin with `origin_now(admission, space)`, which names its hold"
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from daimon.core.who_answers import Origin\ndef reader(a):\n    return Origin(a.id, None, None)",
+        "from daimon.core.who_answers import Origin as O\ndef reader(a):\n    return O(a.id, None, None)",
+        "from daimon.core import who_answers\ndef reader(a):\n    return who_answers.Origin(a.id)",
+        "import daimon.core.who_answers\ndef reader(a):\n"
+        "    return daimon.core.who_answers.Origin(a.id)",
+    ],
+)
+def test_a_reader_that_builds_its_own_side_by_hand_is_found(source: str) -> None:
+    assert origin_builders(ast.parse(source)) == {"reader"}
 
 
 def test_binding_origin_has_one_reader_for_every_provider() -> None:

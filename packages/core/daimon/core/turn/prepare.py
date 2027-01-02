@@ -109,6 +109,7 @@ from daimon.core.turn.admission import (
     is_direct_mention_admission,
     reauthorize,
     require_prepared_settings,
+    require_same_hold,
     restrict_inherited_memory,
     room_call,
 )
@@ -124,6 +125,7 @@ from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
 from daimon.core.turn.finalizers import finalize
+from daimon.core.turn.origin_now import credential_hold, origin_now
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
 from daimon.core.turn.posture import UsageRecorder
 from daimon.core.turn.runtimes import (
@@ -134,7 +136,6 @@ from daimon.core.turn.runtimes import (
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
-from daimon.core.who_answers import Origin
 from daimon.core.workflows.step_session_terms import StepSessionTerms
 from mux.contracts.ids import ResourceRef, Revision, Scope
 from mux.contracts.ports import ManagedAgents
@@ -749,7 +750,10 @@ async def create_ma_session(
     if _admitted_profile(admission) != "anthropic.managed_agents":
         raise AdmissionDenied(reason="backend_unsupported")
 
-    admission = await reauthorize(deps, admission)
+    # What the session may carry was decided under this admission's hold; its credential and
+    # its record are made with the same one, or the turn is prepared again.
+    decided = admission
+    admission = require_same_hold(decided, await reauthorize(deps, admission))
     seal: set[str] = set(admission.origin_seal_ids)
     if predecessor_session_id is not None and admission.origin_channel_id is not None:
         async with deps.sessionmaker() as db:
@@ -770,7 +774,7 @@ async def create_ma_session(
     if predecessor_session_id is not None:
         # The predecessor lookup above awaits MA: decide again after it, so a
         # pin or seal saved during it applies to the successor being built.
-        admission = await reauthorize(deps, admission)
+        admission = require_same_hold(decided, await reauthorize(deps, admission))
         seal |= admission.origin_seal_ids
     admission = await restrict_inherited_memory(deps, admission, frozenset(seal))
     kind = session_kind(deps, admission, tenant_id=tenant_id, platform=platform)
@@ -864,7 +868,7 @@ async def create_ma_session(
             slack_turn_context_id=admission.slack_turn_context_id,
             # A held turn mounts its own channel-bound Daimon credential; a shared
             # thread has no caller account and so no credential to hold.
-            hold=None if admission.shared_owner is not None else admission.hold,
+            hold=credential_hold(admission),
             # Held memory is the place's, shared thread or not.
             memory_hold=admission.hold,
             private_dm_id=admission.private_dm_id,
@@ -964,7 +968,7 @@ async def create_ma_session(
             sent_system=identity.system(admission.agent.system, platform),
             github_mode=github_mode,
             personal_memory_store_ids=(),
-            mcp_hold=None if admission.shared_owner is not None else hold_key(admission.hold),
+            mcp_hold=hold_key(credential_hold(admission)),
             memory_scope=memory_scope(admission.hold),
             identity_features=identity.stored(),
             model_effort=admission.model_effort,
@@ -1843,7 +1847,7 @@ async def bind_session_impl(
         )
 
         async def find_carry_over(
-            space_binding: str | None,
+            space_binding: str | None, admission: Admission
         ) -> tuple[Callable[[str], Awaitable[ContinuityOutcome]], str | None] | None:
             # A thread moved here from another provider starts with its conversation.
             from daimon.core.stores.mux_state import PostgresStateStore
@@ -1856,10 +1860,10 @@ async def bind_session_impl(
             from mux.contracts.ids import ThreadRef
             from mux.state.lease import Slot
 
-            channel = carry_over_channel(current, tenant_id=tenant_id, platform=platform)
+            channel = carry_over_channel(admission, tenant_id=tenant_id, platform=platform)
             if channel is None or not deps.channel_backends or not reuse_existing:
                 return None
-            carrying = replace(request, admission=current, space_binding=space_binding)
+            carrying = replace(request, admission=admission, space_binding=space_binding)
             store = deps.state_store or PostgresStateStore(deps.sessionmaker)
             slot = Slot(
                 thread=ThreadRef(channel=channel, thread_id=thread_id),
@@ -1873,10 +1877,10 @@ async def bind_session_impl(
                 predecessor, tenant_id=tenant_id, sessions=deps.sessionmaker
             )
             answer_changed = carrying.continuity.changed_agent(
-                source, Origin(agent=current.agent.id, space=space_binding)
+                source, origin_now(admission, space_binding)
             )
             if not carrying.continuity.permits(
-                predecessor, source, Origin(agent=current.agent.id, space=space_binding)
+                predecessor, source, origin_now(admission, space_binding)
             ):
 
                 async def clean(_session_id: str) -> ContinuityOutcome:
@@ -1884,7 +1888,7 @@ async def bind_session_impl(
                         async with deps.sessionmaker.begin() as db:
                             await record_changed_answer_notices(
                                 db,
-                                current,
+                                admission,
                                 tenant_id=tenant_id,
                                 platform=platform,
                                 thread_id=thread_id,
@@ -1904,8 +1908,8 @@ async def bind_session_impl(
                     slot=slot,
                     predecessor=predecessor,
                     session_id=session_id,
-                    model_id=current.agent.model.id,
-                    agent_name=current.agent.name,
+                    model_id=admission.agent.model.id,
+                    agent_name=admission.agent.name,
                 )
                 return carried.continuity
 

@@ -30,7 +30,7 @@ from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.admission import reauthorize, require_prepared_settings
-from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.binding_origin import HOLD_REF, binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
@@ -46,6 +46,7 @@ from daimon.core.turn.openai_state import (
     OpenAIUsageRevisions,
     invocation_baseline,
 )
+from daimon.core.turn.origin_now import credential_hold_record, origin_now
 from daimon.core.turn.persistence import UncertainSend, current_persistence
 from daimon.core.turn.prepare import (
     CONTINUED,
@@ -75,7 +76,6 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -311,6 +311,8 @@ async def _create(
     # digest conflict, not a fresh operation which might create a second session.
     # A released slot's era suffix keeps an earlier era's creation from replaying,
     # as a replacement's does (`replace_binding`, which already holds the lease).
+    # The credential hold is part of the key: a session carries the credential and the
+    # files it was created with, so one made under another hold is never returned here.
     if replacing is None:
         _, era = adopted_identity(await store.get_binding(slot, include_released=True), "")
     else:
@@ -321,7 +323,11 @@ async def _create(
     key = await _create_key(
         store,
         request.scope,
-        "openai:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json())) + era,
+        "openai:prepare:"
+        + str(
+            uuid5(NAMESPACE_URL, slot.model_dump_json() + credential_hold_record(request.admission))
+        )
+        + era,
     )
     digest = request_digest(
         {
@@ -678,6 +684,7 @@ async def _prepare_with_runtime(
                 **native.binding.native_refs,
                 "agent": spec.agent.id,
                 "answers": current.agent.id,
+                HOLD_REF: credential_hold_record(current),
                 "account_scope": runtime.account_scope_id,
                 "model": revision.model or "",
                 "plan_digest": plan_digest,
@@ -722,7 +729,7 @@ async def _prepare_with_runtime(
         env_sha256=env.sha256 if env is not None else "",
         space_binding=request.space_binding,
     )
-    now_origin = Origin(agent=current.agent.id, space=request.space_binding)
+    now_origin = origin_now(current, request.space_binding)
     answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
@@ -807,7 +814,7 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            now_origin=Origin(agent=current.agent.id, space=request.space_binding),
+            now_origin=origin_now(current, request.space_binding),
             continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,

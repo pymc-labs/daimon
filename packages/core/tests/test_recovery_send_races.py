@@ -13,7 +13,9 @@ from anthropic import AsyncAnthropic
 from daimon.core import handoff_context
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
+from daimon.core.mcp_hold import hold_key
 from daimon.core.session_preparation_gate import PreparationGate
+from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import mux_state
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
@@ -25,6 +27,7 @@ from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
     get_thread_session_by_id,
     mark_turn_active,
+    read_session_seals,
     record_snapshot,
 )
 from daimon.core.turn import prepare as prep_mod
@@ -35,6 +38,8 @@ from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPr
 from daimon.core.turn.persistence import BindingSuperseded
 from daimon.core.turn.run import _replace_dead_session, _replace_dead_session_locked
 from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn_hold import TurnHold
+from daimon.core.who_answers import NO_HOLD
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -44,9 +49,16 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
 
-from .test_action_time_races import _SPACE_ROOM, _mark_shared, give_writable_store, setup
+from .test_action_time_races import (
+    _SPACE_ROOM,
+    _mark_foreign,
+    _mark_shared,
+    give_writable_store,
+    setup,
+)
 from .test_session_compat import make_snapshot
 from .test_session_preparation import (
     _NOW,
@@ -159,6 +171,10 @@ async def test_recovery_adopts_an_already_sealed_replacement_unless_it_holds_a_s
     assert recovered.admission.memory_read_only
 
 
+#: What the dead session's row recorded: a session made with the ordinary credential.
+_RECORDED = make_snapshot()
+
+
 async def _dead_session_turn(
     db_session,
     db_committing_engine,
@@ -171,6 +187,8 @@ async def _dead_session_turn(
     channel: str = "vault",
     archived: bool = False,
     recorded_agent_id: str | None = "ag_1",
+    snapshot: SessionSnapshot | None = _RECORDED,
+    logs_read: list[str] | None = None,
 ):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -185,6 +203,14 @@ async def _dead_session_turn(
         ma_session_id="sess_old",
         ma_agent_id=recorded_agent_id,
     )
+    if snapshot is not None:
+        await record_snapshot(
+            db_session,
+            id=row.id,
+            snapshot=snapshot,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
     await db_session.commit()
     bodies, batches = [], []
     router = _router(
@@ -194,6 +220,7 @@ async def _dead_session_turn(
         sent_batches=batches,
         events_by_session={"sess_old": _archived_session_log()} if replay else None,
         refused_session_ids=frozenset({"sess_old"} if refused else ()),
+        logs_read=logs_read,
     )
     deps = _deps(sessionmaker=db_session_factory, router=router)
     agent = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
@@ -272,6 +299,208 @@ async def test_recovery_uses_the_turns_responder_only_when_its_old_row_is_unstam
         assert "MARKER-K7VD22" in recovered.previous_session
 
 
+_MEMBER = TurnHold("discord", "room", client=False)
+_CLIENT = TurnHold("discord", "room", client=True)
+
+
+@pytest.mark.parametrize("recorded_agent_id", ["ag_1", None], ids=["stamped", "unstamped"])
+@pytest.mark.parametrize(
+    ("made_under", "now_under", "carries"),
+    [
+        pytest.param({"mcp_hold": "discord:room:member"}, _MEMBER, True, id="same-hold"),
+        pytest.param({}, None, True, id="no-hold"),
+        pytest.param({"mcp_hold": "discord:room:member"}, _CLIENT, False, id="member-client"),
+        pytest.param({"mcp_hold": "discord:room:client"}, _MEMBER, False, id="client-member"),
+        pytest.param({}, _MEMBER, False, id="none-member"),
+        pytest.param({"mcp_hold": "discord:room:member"}, None, False, id="member-none"),
+        pytest.param(None, None, False, id="not-recorded"),
+    ],
+)
+async def test_recovery_replays_only_under_the_hold_the_dead_session_was_made_under(
+    db_session, db_committing_engine, made_under, now_under, carries, recorded_agent_id
+) -> None:
+    thread_id = "thread-recovery-hold"
+    tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id=thread_id,
+        vault=False,
+        replay=True,
+        recorded_agent_id=recorded_agent_id,
+        snapshot=None if made_under is None else make_snapshot(**made_under),
+    )
+    recovered = await _replace_dead_session_locked(
+        deps,
+        replace(prepared, admission=replace(prepared.admission, hold=now_under)),
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id=thread_id,
+        dead_session_id="sess_old",
+        dead_mapping_id=prepared.mapping_id,
+    )
+    assert recovered.clean_start is not carries
+    assert (recovered.previous_session is not None) is carries
+    assert recovered.transfer_kind == ("transcript" if carries else None)
+    async with factory() as db:
+        row = await get_thread_session_by_id(db, id=recovered.mapping_id)
+    assert row is not None and row.effective_config is not None
+    assert row.effective_config.mcp_hold == hold_key(now_under), "the successor records its own"
+
+
+@pytest.mark.parametrize("made_under", [None, "discord:room:client"], ids=["unknown", "different"])
+async def test_recovery_says_the_same_for_an_unknown_hold_as_for_a_different_one(
+    db_session, db_committing_engine, made_under
+) -> None:
+    from daimon.core.stores.domain import Role
+    from daimon.core.turn_origin import turn_origin
+
+    thread_id = "thread-recovery-told"
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id=thread_id,
+        vault=True,
+        replay=True,
+        channel=_SPACE_ROOM,
+        snapshot=None if made_under is None else make_snapshot(mcp_hold=made_under),
+    )
+    async with turn_origin(
+        factory,
+        tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id=_SPACE_ROOM,
+        thread_id=thread_id,
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name=prepared.admission.agent.name,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ):
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id=thread_id,
+            user_message="Earlier conversation context. Please go on",
+            request_text="Please go on",
+        )
+    assert outcome.recovered and outcome.continuity.clean_start
+    assert outcome.continuity.transfer_kind is None
+    (sent,) = _texts(batches, "sess_1")
+    assert sent.startswith("<turn_controls>")
+    assert (
+        '"session_state": {"state": "replaced", "applied": [], "lost": ["earlier conversation", '
+        '"tool results", "files", "pending retry text", "hand-off summary", "carried context"]}'
+    ) in sent
+    assert sent.endswith("carried context were left behind.\n</turn_controls>\nPlease go on")
+
+
+@pytest.mark.parametrize("change", ["hold", "seal", "pin"])
+async def test_recovery_decides_again_after_waiting_for_the_preparation_lock(
+    db_session, db_committing_engine, change
+) -> None:
+    """The change is committed while recovery asks for the lock, after it decided the turn. A
+    requester marked foreign starts clean: the member's log is not read, and the message, its
+    controls and the session's record are all the guest's. A seal is stamped on a successor
+    that still hears the conversation; a pin refuses."""
+    from daimon.core.stores.domain import Role
+    from daimon.core.turn_origin import turn_origin
+
+    thread_id = "thread-recovery-waits"
+    logs_read: list[str] = []
+    tenant, factory, deps, prepared, bodies, batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id=thread_id,
+        vault=True,
+        replay=True,
+        logs_read=logs_read,
+    )
+    grant = replace(
+        prepared.admission.grant,
+        platform="discord",
+        subject=build_subject(is_admin=True, platform_user_id="user-1"),
+    )
+    prepared = replace(
+        prepared, admission=replace(prepared.admission, grant=grant, effective_is_admin=True)
+    )
+    changed: list[str] = []
+
+    async def commit_change() -> None:
+        if change == "hold":
+            await _mark_foreign(factory, tenant)
+            return
+        policy = (
+            TenantAccessPolicy(agent_channel_pins={"daimon": ("elsewhere",)})
+            if change == "pin"
+            else TenantAccessPolicy(sealed_channel_ids=("vault",))
+        )
+        async with factory.begin() as db:
+            await seed_access_policy(db, tenant_id=tenant.id, policy=policy)
+
+    def asks_for_the_lock(_conn, _cursor, statement, parameters, *_rest):
+        if (
+            not changed
+            and "try_advisory" in statement
+            and "session_preparation:" in str(parameters)
+        ):
+            changed.append(change)
+            await_only(commit_change())  # commits on its own connection
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", asks_for_the_lock)
+    try:
+        async with turn_origin(
+            factory,
+            tenant_id=tenant.id,
+            account_id=prepared.admission.account_id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id=thread_id,
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name=prepared.admission.agent.name,
+            role=Role.ADMIN,
+            sender_foreign=False,
+            shared_channel=False,
+        ):
+            running = run_prepared(
+                deps,
+                prepared,
+                tenant_id=tenant.id,
+                thread_id=thread_id,
+                user_message="Earlier conversation context. Please go on",
+                request_text="Please go on",
+            )
+            if change == "pin":
+                with pytest.raises(AdmissionDenied):
+                    await running
+                assert changed and not bodies and not batches and not logs_read
+                return
+            outcome = await running
+    finally:
+        event.remove(engine, "before_cursor_execute", asks_for_the_lock)
+
+    assert changed == [change] and len(bodies) == 1
+    assert outcome.recovered and outcome.state.error is None
+    async with factory() as db:
+        row = await get_thread_session_by_id(db, id=outcome.mapping_id)
+        sealed = await read_session_seals(db, tenant_id=tenant.id, ma_session_id="sess_1")
+    (sent,) = _texts(batches, "sess_1")
+    if change == "seal":
+        assert "vault" in sealed and row.effective_config.mcp_hold is None
+        assert not outcome.continuity.clean_start and "sess_old" in logs_read
+        assert "MARKER-K7VD22" in sent
+        return
+    assert row.effective_config.mcp_hold == "discord:vault:client"
+    assert outcome.continuity.clean_start
+    assert "sess_old" not in logs_read, "the member's log is not read"
+    assert sent.startswith("<turn_controls>") and sent.endswith("\nPlease go on")
+    assert "MARKER-K7VD22" not in sent and "Earlier conversation context" not in sent
+    assert '"effective_role": "user"' in sent
+    assert '"private_chat": "none: this person is from another server"' in sent
+
+
 @pytest.mark.parametrize(
     ("current", "carries", "binding", "recorded_agent_id"),
     [
@@ -312,6 +541,7 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
             system_blocks=(),
             agent_id=prepared.admission.agent.id,
             space_binding="north",
+            credential_hold=NO_HOLD,
         )
     prepared = await _in_space(factory, tenant, prepared, current)
     prepared = replace(prepared, snapshot=old, space_binding="north")

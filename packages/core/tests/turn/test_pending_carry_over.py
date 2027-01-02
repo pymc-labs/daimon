@@ -24,6 +24,8 @@ from daimon.core.turn.agent_notices import loadable_skills_notice
 from daimon.core.turn.driver import SEND_ATTEMPTED, SEND_CLAIM
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import TurnState
+from daimon.core.turn_hold import TurnHold
+from daimon.core.who_answers import NO_HOLD, HoldRecord
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.turn_fakes import (
     FakeAnthropic,
@@ -44,6 +46,8 @@ _SNAPSHOT: dict[str, Any] = {
     **dict.fromkeys(("repo_url", "repo_branch", "memory_store_id", "vault_id", "env_sha256")),
     "agent_version": 1,
 }
+_MEMBER = TurnHold("discord", "room", False)
+_CLIENT = TurnHold("discord", "room", True)
 REPLACED = ContinuityOutcome(
     state="replaced", user_prefix="EARLIER CONVERSATION\n\n", system_blocks=SYSTEM
 )
@@ -81,6 +85,7 @@ async def _turn(
     profile: str | None = None,
     agent_id: str = "agt",
     space_binding: str | None = None,
+    hold: TurnHold | None = None,
 ) -> ContinuityOutcome:
     """Run one turn; return the continuity the driver was handed."""
     handed: list[ContinuityOutcome] = []
@@ -134,6 +139,8 @@ async def _turn(
             account_id=account_id,
             agent=SimpleNamespace(id=agent_id, name="daimon"),
             backend_footer_profile=None,
+            shared_owner=None,
+            hold=hold,
             features=None,
             backend_revision=(
                 None
@@ -365,6 +372,36 @@ async def test_a_second_replacement_before_the_first_send_keeps_the_conversation
     assert await _kept(db_session_factory, tenant.id, "sess_r2") is None, "sent, so dropped"
 
 
+async def test_a_hold_change_discards_an_unsent_predecessors_framing(
+    monkeypatch: pytest.MonkeyPatch, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The row the first turn itself kept names its hold: the same one takes it over, another
+    drops it."""
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    common: dict[str, Any] = {
+        "tenant_id": tenant.id, "account_id": account.id, "origin": "chat", "sends": False
+    }  # fmt: skip
+    for after, text in ((_MEMBER, REPLACED.user_prefix), (_CLIENT, "")):
+        kind = "same" if after is _MEMBER else "other"
+        await _turn(
+            monkeypatch, db_session_factory, continuity=REPLACED, session_id=kind, hold=_MEMBER,
+            **common,
+        )  # fmt: skip
+        assert await _kept(db_session_factory, tenant.id, kind) == REPLACED.user_prefix
+        handed = await _turn(
+            monkeypatch,
+            db_session_factory,
+            continuity=ContinuityOutcome(state="replaced", predecessor_session_id=kind),
+            session_id=f"{kind}-next",
+            hold=after,
+            **common,
+        )
+        assert handed.user_prefix == text, kind
+        assert await _kept(db_session_factory, tenant.id, kind) is None
+
+
 @pytest.mark.parametrize("profile", [None, "openai.persistent_workspace"])
 @pytest.mark.parametrize("reasons", [(), ("agent_identity",), ("budget_channel",)])
 async def test_a_responder_change_discards_an_unsent_predecessors_framing(
@@ -416,13 +453,19 @@ async def test_a_responder_change_discards_an_unsent_predecessors_framing(
 
 
 @pytest.mark.parametrize(
-    ("recorded_agent", "source_space", "now_space", "carries"),
+    ("recorded_agent", "source_space", "source_hold", "now_space", "now_hold", "carries"),
     [
-        (None, None, None, False),
-        ("other-agent", None, None, False),
-        ("agt", None, None, True),
-        ("agt", "north", None, True),
-        ("agt", "north", "south", False),
+        (None, None, NO_HOLD, None, None, False),
+        ("other-agent", None, NO_HOLD, None, None, False),
+        ("agt", None, NO_HOLD, None, None, True),
+        ("agt", "north", NO_HOLD, None, None, True),
+        ("agt", "north", NO_HOLD, "south", None, False),
+        ("agt", None, "discord:room:member", None, _MEMBER, True),
+        ("agt", None, "discord:room:member", None, _CLIENT, False),
+        ("agt", None, "discord:room:client", None, _MEMBER, False),
+        ("agt", None, NO_HOLD, None, _MEMBER, False),
+        ("agt", None, "discord:room:member", None, None, False),
+        ("agt", None, None, None, None, False),
     ],
 )
 async def test_pending_predecessor_uses_its_own_recorded_origin(
@@ -430,7 +473,9 @@ async def test_pending_predecessor_uses_its_own_recorded_origin(
     db_session_factory: async_sessionmaker[AsyncSession],
     recorded_agent: str | None,
     source_space: str | None,
+    source_hold: HoldRecord | None,
     now_space: str | None,
+    now_hold: TurnHold | None,
     carries: bool,
 ) -> None:
     async with db_session_factory.begin() as db:
@@ -442,6 +487,7 @@ async def test_pending_predecessor_uses_its_own_recorded_origin(
             account_id=None,
             agent_id=recorded_agent,
             space_binding=source_space,
+            credential_hold=source_hold,
             user_prefix="PRIVATE FRAMING",
             system_blocks=SYSTEM,
         )
@@ -454,6 +500,7 @@ async def test_pending_predecessor_uses_its_own_recorded_origin(
         continuity=ContinuityOutcome(state="replaced", predecessor_session_id="predecessor"),
         sends=False,
         space_binding=now_space,
+        hold=now_hold,
     )
     assert ("PRIVATE FRAMING" in handed.user_prefix) is carries
     assert bool(handed.system_blocks) is carries
@@ -475,6 +522,7 @@ async def test_rekeyed_responder_keeps_its_unsent_framing(
             account_id=None,
             agent_id="before",
             space_binding="north",
+            credential_hold=NO_HOLD,
             user_prefix="PRIVATE FRAMING",
             system_blocks=SYSTEM,
         )

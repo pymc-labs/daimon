@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from daimon.core.channel_backend import BackendUnsupported, check_backend
@@ -41,6 +41,7 @@ from daimon.core.turn.prepare import (
 )
 from daimon.core.turn.provider_env import EnvFile
 from daimon.core.turn.run import run_prepared_turn, run_prepared_turn_impl
+from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -59,7 +60,7 @@ from mux.testing.drivers.gemini.fake import MemoryStorage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._observed_store import ObservedStore
+from ._observed_store import LostBeforeBinding, ObservedStore, WorkerLost
 from ._room_grant import with_room_grant
 from .test_gemini_codec import TrackedTransport, interaction
 
@@ -530,6 +531,94 @@ async def test_the_next_slack_dm_message_keeps_the_conversation_unless_the_space
         assert second.continuity.user_prefix == "" and second.continuity.system_blocks == ()
     else:
         assert "saved it as chart.png" in second.continuity.user_prefix
+
+
+async def test_a_hold_change_replaces_the_gemini_conversation_and_carries_nothing(
+    host: Host,
+) -> None:
+    """The same hold continues it; another, or one its binding never recorded, starts over."""
+    ordinary = host.admission
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+
+    def under(client: bool) -> None:
+        host.admission = replace(ordinary, hold=TurnHold("slack", "C-SYN-1", client))
+
+    async def reseed() -> str:
+        return "draw a chart"
+
+    under(False)
+    host.transport.responses.append(interaction("one", text="saved it as chart.png"))
+    first = await prepare(host)
+    outcome = await run_prepared_turn_impl(
+        host.deps,
+        first,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="user",
+        user_message="draw a chart",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        operation_key="offline-host:hold",
+    )
+    assert outcome.state.error is None
+    assert (await prepare(host)).reused
+
+    under(True)
+    crossed = await prepare(host)
+    assert not crossed.reused and crossed.continuity.applied == ("credential_hold",)
+    assert crossed.continuity.clean_start
+    assert crossed.continuity.user_prefix == "" and crossed.continuity.system_blocks == ()
+    bound = await store.get_binding(slot)
+    assert bound is not None and bound.native_refs["credential_hold"] == "slack:C-SYN-1:client"
+
+    refs = {k: v for k, v in bound.native_refs.items() if k != "credential_hold"}
+    unrecorded = bound.model_copy(update={"native_refs": refs, "generation": bound.generation + 1})
+    await store.put_binding(unrecorded, expected_generation=bound.generation)
+    once = await prepare(host)
+    assert not once.reused and once.continuity.clean_start
+    assert once.continuity.applied == ("credential_hold",)
+    assert (await prepare(host)).reused, "the new binding records its hold"
+
+
+@pytest.mark.parametrize("then", ["same", "other"])
+async def test_a_gemini_session_made_but_never_bound_is_kept_for_its_own_hold(
+    host: Host, then: str
+) -> None:
+    """The worker was lost before the binding. The same hold's next turn takes the session it
+    made; another hold's makes its own."""
+    ordinary, store = host.admission, host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+
+    def under(client: bool) -> Admission:
+        return replace(ordinary, hold=TurnHold("slack", "C-SYN-1", client))
+
+    async def made() -> set[str]:
+        async with host.journal.storage.read() as records:
+            return set(records.sessions)
+
+    lost = LostBeforeBinding(store)
+    journal = replace(host.journal, state_store=lost)  # pyright: ignore[reportArgumentType]
+    runtime = replace(host.deps.turn_runtimes[PROFILE], journal=journal)
+    deps = replace(
+        host.deps,
+        state_store=lost,  # pyright: ignore[reportArgumentType]
+        turn_runtimes={PROFILE: runtime},
+    )
+    with pytest.raises(WorkerLost):
+        await prepare(replace(host, deps=deps, journal=journal), under(False))
+    (first,) = await made()
+
+    prepared = await prepare(host, under(then == "other"))
+    assert (prepared.ma_session_id == first) is (then == "same")
+    assert await made() == {first, prepared.ma_session_id}
+    bound = await store.get_binding(slot)
+    assert bound is not None and bound.native_refs["session"] == prepared.ma_session_id
+    standing = "member" if then == "same" else "client"
+    assert bound.native_refs["credential_hold"] == f"slack:C-SYN-1:{standing}"
 
 
 @pytest.mark.parametrize("failure", ["runtime", "deployment", "tenant", "revision"])
@@ -1412,3 +1501,42 @@ async def test_capacity_or_network_failures_keep_the_session(
     host.transport.reads["one"] = []
     again = await prepare(host)
     assert again.reused and again.session_ref == first.session_ref
+
+
+async def test_a_hold_that_changes_while_a_gemini_turn_is_prepared_refuses_it(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The requester is marked foreign once the conversation is bound, before the last check."""
+    from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
+    from daimon.core.turn.errors import SessionBusyError
+
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline")
+
+    class MarksForeignOnBinding(ObservedStore):
+        async def put_binding(self, *args: Any, **kwargs: Any) -> Any:
+            bound = await super().put_binding(*args, **kwargs)
+            async with host.deps.sessionmaker.begin() as db:
+                principal = await get_or_create_platform_principal(
+                    db, tenant_id=TENANT, platform="slack", external_id="requester"
+                )
+                await mark_principal_foreign(db, principal_id=principal.id, home_id="elsewhere")
+            return bound
+
+    observed = MarksForeignOnBinding(host.journal.state_store)
+    runtime = host.deps.turn_runtimes[PROFILE]
+    journal = replace(host.journal, state_store=observed)  # pyright: ignore[reportArgumentType]
+    deps = replace(
+        host.deps,
+        state_store=observed,  # pyright: ignore[reportArgumentType]
+        turn_runtimes={PROFILE: replace(runtime, journal=journal)},
+    )
+    admission = with_room_grant(
+        host.admission, tenant_id=TENANT, channel_id=CHANNEL.channel_id, thread_id="thread"
+    )
+    assert admission.grant is not None and admission.hold is None
+    grant = replace(admission.grant, platform="slack", human_invocation=True)
+    with pytest.raises(SessionBusyError) as refused:
+        await prepare(replace(host, deps=deps, journal=journal), replace(admission, grant=grant))
+    assert observed.binding_writes == 1, "the first check passed; the last one refused"
+    assert refused.value.pending_reasons == ("seal",)
+    assert not host.transport.requests

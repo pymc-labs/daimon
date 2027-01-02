@@ -42,7 +42,7 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.thread_release import settle_release
 from daimon.core.turn.admission import reauthorize, require_prepared_settings
-from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.binding_origin import HOLD_REF, binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
@@ -55,6 +55,7 @@ from daimon.core.turn.hosted_io import SelfHostedTurnIO
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnCodecRequest, TurnIO
 from daimon.core.turn.isolated_chat import isolated_chat
+from daimon.core.turn.origin_now import credential_hold_record, origin_now
 from daimon.core.turn.persistence import current_persistence
 from daimon.core.turn.prepare import (
     CONTINUED,
@@ -85,7 +86,6 @@ from daimon.core.turn.selfhosted_state import (
 )
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -565,6 +565,7 @@ async def _advance_binding(
                     "model": runtime.model,
                     "plan_digest": digest,
                     ANSWERS_REF: request.admission.agent.id,
+                    HOLD_REF: credential_hold_record(request.admission),
                 },
             }
         )
@@ -757,7 +758,20 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     request = replace(request, space_binding=space_label.value)
     continuity = CONTINUED
     environment_id = spec.environment.id
-    create_key = "selfhosted:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json() + digest))
+    # The credential hold names the session too: working files restored under one hold sit in a
+    # session no other hold's turn is given. It is not in `digest`, which an open conversation's
+    # binding records: a changed hold replaces that one by its own rule (`select_replacement`).
+    create_key = "selfhosted:prepare:" + str(
+        uuid5(NAMESPACE_URL, slot.model_dump_json() + digest + credential_hold_record(current))
+    )
+
+    async def decide_again() -> None:
+        """Refuse a turn whose admission changed since this conversation was planned. Asked
+        after each wait, before old files are exported and before a binding is published."""
+        final = await reauthorize(request.deps, current)
+        require_prepared_settings(current, final, attended=False)
+        if final != current:
+            raise AdmissionDenied(reason="backend_unsupported")
 
     def session_ref(bound: ProviderBinding) -> ResourceRef:
         return ResourceRef(
@@ -789,6 +803,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "model": runtime.model,
                 "plan_digest": digest,
                 ANSWERS_REF: current.agent.id,
+                HOLD_REF: credential_hold_record(current),
                 **(
                     {"space_binding": request.space_binding}
                     if request.space_binding is not None
@@ -819,6 +834,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             era: str, resources: tuple[ResourceBinding, ...], lease: Lease
         ) -> ProviderBinding:
             native, published = await created(era)
+            await decide_again()
             successors.append(native)
             return published
 
@@ -826,6 +842,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             # The successor is the session `created(era)` names: restore creates it first.
             if session.backend is None or session.ref is None:
                 return WorkspaceCarry(in_place=False)
+            await decide_again()
             sessions = session.backend.sessions
             try:
                 export = await sessions.export(
@@ -875,7 +892,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            now_origin=Origin(agent=current.agent.id, space=request.space_binding),
+            now_origin=origin_now(current, request.space_binding),
             continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,
@@ -895,7 +912,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             ),
         )
 
-    now_origin = Origin(agent=current.agent.id, space=request.space_binding)
+    now_origin = origin_now(current, request.space_binding)
     answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
@@ -938,6 +955,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
+        await decide_again()
         binding = await store.put_binding(published, expected_generation=0)
     elif isinstance(decision, ReplaceSession):
         replacement = await replaced(binding, decision.reasons)

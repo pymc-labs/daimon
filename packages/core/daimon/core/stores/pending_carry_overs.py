@@ -10,6 +10,7 @@ from typing import cast
 from anthropic.types.beta import BetaManagedAgentsSystemContentBlockParam
 from daimon.core._models import PendingCarryOver
 from daimon.core.stores.domain import PendingCarryOverRow
+from daimon.core.who_answers import HoldRecord, Origin, read_hold_record
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
@@ -24,6 +25,7 @@ async def record_pending_carry_over(
     account_id: uuid.UUID | None,
     agent_id: str | None = None,
     space_binding: str | None = None,
+    credential_hold: HoldRecord | None = None,
     user_prefix: str,
     system_blocks: Sequence[BetaManagedAgentsSystemContentBlockParam],
 ) -> None:
@@ -36,6 +38,7 @@ async def record_pending_carry_over(
             account_id=account_id,
             agent_id=agent_id,
             space_binding=space_binding,
+            credential_hold=credential_hold,
             user_prefix=user_prefix,
             system_blocks=[dict(block) for block in system_blocks],
         )
@@ -53,6 +56,15 @@ async def get_pending_carry_over(
         )
     )
     return PendingCarryOverRow.model_validate(row) if row is not None else None
+
+
+def pending_carry_over_origin(row: PendingCarryOverRow) -> Origin:
+    """Where a kept framing's conversation was made."""
+    return Origin(
+        agent=row.agent_id,
+        space=row.space_binding,
+        hold=read_hold_record(row.credential_hold),
+    )
 
 
 async def delete_pending_carry_over(

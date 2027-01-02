@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import get_args
+from types import SimpleNamespace
+from typing import Any, get_args
+from uuid import uuid4
 
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue, TenantConfig
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.dm_debounce import DmAnswerIdentity, current_dm_answer_name
+from daimon.core.mcp_hold import hold_key
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spaces import SpaceSpec, from_yaml_spaces
 from daimon.core.stores.answering import current_answer_name, resolve_asking_person
@@ -18,14 +21,19 @@ from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import require_known_answer
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import _REFUSALS
+from daimon.core.turn.origin_now import credential_hold, origin_now
+from daimon.core.turn_hold import TurnHold
 from daimon.core.who_answers import (
+    NO_HOLD,
     Answers,
+    HoldRecord,
     NoAnswer,
     NoAnswerReason,
     Origin,
     Person,
     Place,
     Setup,
+    hold_record,
     may_carry,
     who_answers,
 )
@@ -180,20 +188,76 @@ def test_no_space_rule_preserves_room_default() -> None:
 @pytest.mark.parametrize(
     ("source", "now", "allowed"),
     [
-        (None, Origin("agent-a", None), False),
-        (Origin(None, None), Origin("agent-a", None), False),
-        (Origin("agent-a", None), Origin("agent-a", None), True),
-        (Origin("agent-a", "north"), Origin("agent-a", None), True),
-        (Origin("agent-a", None), Origin("agent-a", "north"), True),
-        (Origin("agent-a", "north"), Origin("agent-a", "south"), False),
-        (Origin("agent-a", "north"), Origin("agent-b", "north"), False),
-        (Origin("agent-a", None, False), Origin("agent-a", None, True), False),
+        (None, Origin("agent-a", None, NO_HOLD), False),
+        (Origin(None, None, NO_HOLD), Origin("agent-a", None, NO_HOLD), False),
+        (Origin("agent-a", None, NO_HOLD), Origin("agent-a", None, NO_HOLD), True),
+        (Origin("agent-a", "north", NO_HOLD), Origin("agent-a", None, NO_HOLD), True),
+        (Origin("agent-a", None, NO_HOLD), Origin("agent-a", "north", NO_HOLD), True),
+        (Origin("agent-a", "north", NO_HOLD), Origin("agent-a", "south", NO_HOLD), False),
+        (Origin("agent-a", "north", NO_HOLD), Origin("agent-b", "north", NO_HOLD), False),
+        (Origin("agent-a", None, NO_HOLD, False), Origin("agent-a", None, NO_HOLD, True), False),
     ],
 )
 def test_carried_work_requires_a_recorded_matching_responder_and_known_space_boundary(
     source: Origin | None, now: Origin, allowed: bool
 ) -> None:
     assert may_carry(source, now) is allowed
+
+
+_HOLDS = {
+    "none": None,
+    "member": TurnHold("discord", "room", False),
+    "client": TurnHold("discord", "room", True),
+    "member in another room": TurnHold("discord", "elsewhere", False),
+    "relay": TurnHold("discord", "room", False, relay=True),
+}
+
+
+@pytest.mark.parametrize("now", _HOLDS)
+@pytest.mark.parametrize("source", [*_HOLDS, "not recorded"])
+def test_carried_work_stays_under_the_hold_it_was_made_under(source: str, now: str) -> None:
+    def origin(name: str) -> Origin:
+        recorded = None if name == "not recorded" else hold_record(hold_key(_HOLDS[name]))
+        return Origin("agent-a", "north", recorded)
+
+    assert may_carry(origin(source), origin(now)) is (source == now)
+    if source == "not recorded":
+        assert not may_carry(origin(source), origin(source)), "an unknown hold matches nothing"
+
+
+_ANY_HOLD = _HOLDS["client"]
+
+
+@pytest.mark.parametrize(
+    ("profile", "chosen_by", "shared", "expected"),
+    [
+        (None, None, False, _ANY_HOLD),
+        ("openai.persistent_workspace", "channel", False, _ANY_HOLD),
+        ("gemini.inline_reuse", "channel", False, _ANY_HOLD),
+        ("selfhosted.loop", "channel", False, _ANY_HOLD),
+        # A shared thread: only where each asker brings a credential is there a hold.
+        (None, None, True, None),
+        ("anthropic.managed_agents", "agent", True, None),
+        ("openai.persistent_workspace", "channel", True, None),
+        ("openai.persistent_workspace", "agent", True, _ANY_HOLD),
+        ("gemini.inline_reuse", "channel", True, None),
+        ("selfhosted.loop", "channel", True, _ANY_HOLD),
+        ("selfhosted.loop", "agent", True, _ANY_HOLD),
+    ],
+)
+def test_a_turns_origin_names_the_hold_of_the_credential_it_is_given(
+    profile: str | None, chosen_by: str | None, shared: bool, expected: TurnHold | None
+) -> None:
+    admission: Any = SimpleNamespace(
+        agent=SimpleNamespace(id="agent-a"),
+        hold=_ANY_HOLD,
+        shared_owner=uuid4() if shared else None,
+        backend_revision=None if profile is None else SimpleNamespace(profile=profile),
+        backend_revision_origin=chosen_by,
+    )
+    assert credential_hold(admission) == expected
+    recorded = NO_HOLD if expected is None else "discord:room:client"
+    assert origin_now(admission, "north") == Origin("agent-a", "north", HoldRecord(recorded))
 
 
 async def test_applied_space_routes_an_outside_person_in_a_room_and_thread(

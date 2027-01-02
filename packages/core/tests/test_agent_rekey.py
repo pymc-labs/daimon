@@ -61,7 +61,7 @@ from daimon.core.thread_models import apply_thread_model
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.persistence import BindingSuperseded, TurnPersistence
-from daimon.core.who_answers import Origin
+from daimon.core.who_answers import NO_HOLD, Origin
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
@@ -160,7 +160,11 @@ async def test_conversion_moves_live_and_released_binding_responders(
             thread=thread,
             provider="openai",
             profile="openai.persistent_workspace",
-            native_refs={"session": f"session-{thread_id}", "answers": "agent-old"},
+            native_refs={
+                "session": f"session-{thread_id}",
+                "answers": "agent-old",
+                "credential_hold": NO_HOLD,
+            },
             generation=1,
             config_revision=1,
             legacy_account_id="account",
@@ -186,13 +190,13 @@ async def test_conversion_moves_live_and_released_binding_responders(
     assert decision.permits(
         live,
         await binding_origin(live),
-        Origin("agent-new", None),
+        Origin("agent-new", None, NO_HOLD),
     ), "a converted agent may continue its live binding"
     prior = released.model_copy(update={"native_refs": previous_refs(released)})
     assert decision.permits(
         prior,
         await binding_origin(prior),
-        Origin("agent-new", None),
+        Origin("agent-new", None, NO_HOLD),
     ), "a converted agent may adopt its released binding"
     waiter = TurnPersistence(
         store,

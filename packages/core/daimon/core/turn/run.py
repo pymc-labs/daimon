@@ -99,11 +99,12 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
-from daimon.core.stores.domain import TaskContinuationRow, TransferKind
+from daimon.core.stores.domain import TaskContinuationRow, TransferKind, TurnOriginRow
 from daimon.core.stores.gemini_runtime_state import complete
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
+    pending_carry_over_origin,
     record_pending_carry_over,
 )
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
@@ -203,6 +204,7 @@ from daimon.core.turn.lifecycle import (
 )
 from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_permission
 from daimon.core.turn.mutation_gate import SharedGate, initial_send_prefix
+from daimon.core.turn.origin_now import credential_hold, origin_now
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
     LastCheck,
@@ -233,7 +235,6 @@ from daimon.core.turn.prepare import (
     insert_mapping,
     private_receiver_listing,
     private_routine_receiver,
-    room_space_for_turn,
     stamp_session_seal,
 )
 from daimon.core.turn.progress_plans import progress_plans_prefix
@@ -288,7 +289,7 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
-from daimon.core.who_answers import Origin, may_carry
+from daimon.core.who_answers import Origin, hold_record, may_carry
 from daimon_door import may_run_under_sitting
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
@@ -1190,6 +1191,29 @@ async def _move_turn_marker(
     )
 
 
+def _origin_under(origin: TurnOriginRow, admission: Admission) -> TurnOriginRow:
+    """The turn's origin as its controls name it under `admission`: who asks and the room, as
+    decided again for a recovery. Only ever held more tightly than when the turn began."""
+    return origin.model_copy(
+        update={
+            "sender_foreign": origin.sender_foreign
+            or (admission.hold is not None and admission.hold.client),
+            "shared_channel": origin.shared_channel or admission.shared_channel,
+        }
+    )
+
+
+def _in_flight_origin(
+    prepared: PreparedTurn, dead: SessionSnapshot | None, space: str | None
+) -> Origin:
+    """The origin of a dead session whose row names no responder: the turn it was running."""
+    return Origin(
+        agent=prepared.admission.agent.id,
+        space=space,
+        hold=hold_record(dead.mcp_hold) if dead is not None else None,
+    )
+
+
 async def _replace_dead_session_locked(
     deps: TurnDeps,
     prepared: PreparedTurn,
@@ -1296,20 +1320,17 @@ async def _replace_dead_session_locked(
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
                 adopted_origin = (
-                    dead_origin or Origin(agent=prepared.admission.agent.id, space=recorded_space)
+                    dead_origin or _in_flight_origin(prepared, dead_snapshot, recorded_space)
                     if dead_row is not None and dead_row.ma_session_id == dead_session_id
                     else None
                 )
                 clean_start = not may_carry(
                     adopted_origin,
-                    Origin(
-                        agent=current.agent.id,
-                        space=live_space if live_space is not None else current_space,
-                    ),
+                    origin_now(current, live_space if live_space is not None else current_space),
                 )
                 scope = memory_scope(current.hold)
                 # A shared thread's session mounts no caller credential, so no hold.
-                hold = hold_key(current.hold) if current.shared_owner is None else None
+                hold = hold_key(credential_hold(current))
                 pending: tuple[str, ...] | None = None
                 if current.origin_seal_ids != admission.origin_seal_ids:
                     pending = ("seal",)
@@ -1366,7 +1387,11 @@ async def _replace_dead_session_locked(
             recorded_space = (
                 dead_snapshot.space_binding if dead_snapshot is not None else prepared.space_binding
             )
-            current_space = await room_space_for_turn(
+            # Decided again after the lock wait, as an adoption is: what may be replayed, and
+            # the credential and record of the successor, all follow this one admission. A
+            # hold that changed while waiting starts clean under the new hold; a seal added
+            # meanwhile is stamped on the successor; a pin raises `AdmissionDenied`.
+            admission, current_space = await decide_in_room(
                 deps,
                 admission,
                 tenant_id=tenant_id,
@@ -1380,13 +1405,11 @@ async def _replace_dead_session_locked(
             # Older rows did not record that responder; the in-flight turn is evidence
             # for this recovery only. A recorded different responder still wins.
             recovery_origin = dead_origin or (
-                Origin(agent=prepared.admission.agent.id, space=recorded_space)
+                _in_flight_origin(prepared, dead_snapshot, recorded_space)
                 if dead_row is not None and dead_row.ma_session_id == dead_session_id
                 else None
             )
-            clean_start = not may_carry(
-                recovery_origin, Origin(agent=admission.agent.id, space=current_space)
-            )
+            clean_start = not may_carry(recovery_origin, origin_now(admission, current_space))
             successor_space = label.value
             from_agent_name = (
                 dead_snapshot.agent_name if dead_snapshot is not None else admission.agent.name
@@ -1561,6 +1584,7 @@ async def _with_pending_carry_over(
     if not framed and not prepared.reused:
         return prepared, False
     session_id = prepared.ma_session_id
+    now_origin = origin_now(prepared.admission, prepared.space_binding)
     try:
         async with deps.sessionmaker.begin() as db:
             held = continuity.predecessor_session_id if replaced else session_id
@@ -1572,10 +1596,7 @@ async def _with_pending_carry_over(
             if (
                 kept is not None
                 and replaced
-                and not may_carry(
-                    Origin(agent=kept.agent_id, space=kept.space_binding),
-                    Origin(agent=prepared.admission.agent.id, space=prepared.space_binding),
-                )
+                and not may_carry(pending_carry_over_origin(kept), now_origin)
             ):
                 if held is not None:
                     await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
@@ -1604,6 +1625,7 @@ async def _with_pending_carry_over(
                     account_id=prepared.admission.account_id,
                     agent_id=prepared.admission.agent.id,
                     space_binding=prepared.space_binding,
+                    credential_hold=now_origin.hold,
                     user_prefix=merged.user_prefix,
                     system_blocks=merged.system_blocks,
                 )
@@ -1661,6 +1683,7 @@ async def _keep_recovery_notice(
                 account_id=account_id,
                 agent_id=origin.agent,
                 space_binding=origin.space,
+                credential_hold=origin.hold,
                 user_prefix=notice,
                 system_blocks=(),
             )
@@ -4026,9 +4049,9 @@ async def run_prepared_turn_impl(
                     tenant_id=tenant_id,
                     session_id=new_session_id,
                     account_id=(recovery.admission or prepared.admission).account_id,
-                    origin=Origin(
-                        agent=(recovery.admission or prepared.admission).agent.id,
-                        space=(
+                    origin=origin_now(
+                        recovery.admission or prepared.admission,
+                        (
                             recovery.snapshot.space_binding
                             if recovery.snapshot is not None
                             else prepared.space_binding
@@ -4158,8 +4181,10 @@ async def run_prepared_turn_impl(
                         ):
                             controls = (
                                 render_turn_origin(
-                                    current_origin,
-                                    effective_is_admin=recovery_admission.is_admin,
+                                    _origin_under(current_origin, recovery_admission),
+                                    # A held turn has no admin standing (`admit`).
+                                    effective_is_admin=recovery_admission.is_admin
+                                    and recovery_admission.hold is None,
                                     features=recovery_admission.features,
                                     session_state=told_state,
                                     private=dm_private_run.get(),

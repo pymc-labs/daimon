@@ -273,6 +273,7 @@ class TemplateMCPCredential:
         from daimon.core.mcp_hold import held_catalogue, step_tools_for
         from daimon.core.mcp_oauth.discovery import list_mcp_tools
         from daimon.core.stores.accounts import get_account_with_tenant
+        from daimon.core.turn.origin_now import credential_hold
         from daimon.core.turn.prepare import hosted_dm_fire_receiver, session_kind
 
         request, scope = self._request, self._scope
@@ -383,7 +384,7 @@ class TemplateMCPCredential:
                     ttl_days=ttl_s / 86400,  # pyright: ignore[reportArgumentType]
                     chat_execution=True,
                     surface="provider_turn",
-                    hold=admission.hold,
+                    hold=credential_hold(admission),
                     slack_turn_context_id=admission.slack_turn_context_id,
                     seal_ids=admission.origin_seal_ids,
                     host_builtins=grant is None and host_builtins_allowed(),

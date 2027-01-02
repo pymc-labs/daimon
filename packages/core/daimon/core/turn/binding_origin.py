@@ -1,15 +1,19 @@
-"""The recorded responder and Space of a provider binding's session."""
+"""The recorded responder, Space and credential hold of a provider binding's session."""
 
 from __future__ import annotations
 
 import uuid
 
 from daimon.core.stores.thread_sessions import claude_session_origin
-from daimon.core.who_answers import Origin
+from daimon.core.who_answers import Origin, read_hold_record
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import MANAGED_AGENTS
 from mux.state.store import SESSION_REF
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+HOLD_REF = "credential_hold"
+"""The `native_refs` key of the hold a hosted conversation's credential was minted with. A
+binding without one starts over: its hold is not known (`who_answers.HoldRecord`)."""
 
 
 async def binding_origin(
@@ -28,6 +32,7 @@ async def binding_origin(
         return Origin(
             agent=binding.native_refs.get("answers"),
             space=binding.native_refs.get("space_binding"),
+            hold=read_hold_record(binding.native_refs.get(HOLD_REF)),
         )
     session_id = binding.native_refs.get(SESSION_REF)
     if session_id is None:

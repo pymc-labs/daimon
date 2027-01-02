@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal, NewType
 
 from daimon.core.agent_names import normalize_agent_name
 
@@ -136,13 +136,44 @@ def starts_over(
     )
 
 
+HoldRecord = NewType("HoldRecord", str)
+"""The hold carried work was made under, as it is stored: a hold key or `NO_HOLD`.
+
+"No hold" is a value of its own, so an absent one (None) can only mean "not recorded". The
+type is its own, so a snapshot's `mcp_hold`, where None means no hold, cannot stand in for it.
+"""
+
+NO_HOLD: Final = HoldRecord("none")
+"""Never a hold key: those name a platform, a channel and a person, joined by colons."""
+
+
+def hold_record(key: str | None) -> HoldRecord:
+    """The record of a known hold: its `mcp_hold.hold_key`, None for no hold."""
+    return NO_HOLD if key is None else HoldRecord(key)
+
+
+def read_hold_record(stored: str | None) -> HoldRecord | None:
+    """A record read back from where it was stored; None when none was stored."""
+    return None if stored is None else HoldRecord(stored)
+
+
 @dataclass(frozen=True)
 class Origin:
-    """The responder and Space recorded where carried work was made."""
+    """The responder, Space and credential hold recorded where carried work was made.
+
+    `hold` is None when it was not recorded, which matches no hold, not even `NO_HOLD`.
+    A turn's own side is built by `turn.origin_now.origin_now` only.
+    """
 
     agent: str | None
     space: str | None
+    hold: HoldRecord | None
     outside: bool | None = None
+
+
+def same_hold(source: Origin | None, now: Origin) -> bool:
+    """Whether earlier work is known to be made under the hold this turn runs under."""
+    return source is not None and source.hold is not None and source.hold == now.hold
 
 
 def may_carry(source: Origin | None, now: Origin) -> bool:
@@ -152,6 +183,7 @@ def may_carry(source: Origin | None, now: Origin) -> bool:
     return (
         source is not None
         and source.agent is not None
+        and same_hold(source, now)
         and not starts_over(
             source.agent, now.agent, was_outside=source.outside, outside=now.outside
         )

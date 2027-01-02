@@ -2383,6 +2383,7 @@ class PendingCarryOverRow(BaseModel):
 
     agent_id: str | None
     space_binding: str | None
+    credential_hold: str | None
     user_prefix: str
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...]
 

@@ -39,7 +39,7 @@ from mux.state.operations import request_digest
 from openai import AsyncOpenAI
 from structlog.testing import capture_logs
 
-from ._observed_store import ObservedStore
+from ._observed_store import LostBeforeBinding, ObservedStore, WorkerLost
 from ._room_grant import with_room_grant
 from .test_provider_dispatch import (
     ACCOUNT,
@@ -108,6 +108,8 @@ def openai_native_spend_cap(monkeypatch: pytest.MonkeyPatch) -> None:
 class Wire:
     def __init__(self, *, session_id: str | None = None) -> None:
         self.session_id = SESSION_ID if session_id is None else session_id
+        # The id of the next session made, when it is another than the one there is.
+        self.next_session_id: str | None = None
         self.requests: list[httpx.Request] = []
         self.turns: list[dict] = []
         self.items: list[dict] = []
@@ -228,6 +230,7 @@ class Wire:
                     },
                 )
             self.deleted = False
+            self.session_id = self.next_session_id or self.session_id
             return httpx.Response(200, json=self.session())
         assert path.startswith("/agents/sessions/" + self.session_id)
         if "/artifacts" in path:
@@ -685,6 +688,94 @@ async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_change
         assert len(wire.files) == len(files) == 1, f"the new session has the file: {files}"
         assert "chart.png" in second.continuity.user_prefix
         assert "draw a chart" in second.continuity.user_prefix
+
+
+async def test_a_hold_change_replaces_the_openai_conversation_and_carries_nothing(composed):
+    """The same hold continues it; another, or one its binding never recorded, starts over."""
+    request, wire, store, _, _ = composed
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
+
+    def under(client: bool) -> ProviderPreparationRequest:
+        hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=client)
+        return replace(request, admission=replace(request.admission, hold=hold))
+
+    await run_host_turn(under(False), await prepare_openai(under(False)), "draw a chart")
+    wire.artifacts["chart"] = b"plot"
+    wire.upload_size = 4
+    assert (await prepare_openai(under(False))).reused
+
+    crossed = await prepare_openai(under(True))
+    assert not crossed.reused and crossed.continuity.applied == ("credential_hold",)
+    assert crossed.continuity.clean_start and crossed.continuity.user_prefix == ""
+    creates = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
+    assert not wire.files and not json.loads(creates[-1].content)["environment"].get("files")
+    bound = await store.get_binding(slot)
+    assert bound is not None and bound.native_refs["credential_hold"] == "slack:C-SYN-1:client"
+
+    refs = {k: v for k, v in bound.native_refs.items() if k != "credential_hold"}
+    unrecorded = bound.model_copy(update={"native_refs": refs, "generation": bound.generation + 1})
+    await store.put_binding(unrecorded, expected_generation=bound.generation)
+    once = await prepare_openai(under(True))
+    assert not once.reused and once.continuity.clean_start
+    assert once.continuity.applied == ("credential_hold",)
+    assert (await prepare_openai(under(True))).reused, "the new binding records its hold"
+
+
+@pytest.mark.parametrize(
+    ("files", "then"),
+    [(False, "same"), (False, "other"), (True, "other")],
+    ids=["same-hold", "other-hold", "other-hold-after-files"],
+)
+async def test_a_session_made_but_never_bound_is_kept_for_its_own_hold(composed, files, then):
+    """OpenAI made the session and the worker was lost before the binding. The same hold's next
+    turn takes that session; another hold's makes its own, and never meets the first one's."""
+    request, wire, store, _, _ = composed
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
+
+    def under(client: bool) -> ProviderPreparationRequest:
+        hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=client)
+        return replace(request, admission=replace(request.admission, hold=hold))
+
+    def posted() -> list[dict]:
+        return [
+            json.loads(r.content)["environment"]
+            for r in wire.requests
+            if r.method == "POST" and r.url.path.endswith("/agents/sessions")
+        ]
+
+    lost = under(False)
+    if files:
+        # A Slack DM asks for a new session on every message, and its files come along.
+        await run_host_turn(lost, await prepare_openai(lost), "draw a chart")
+        wire.artifacts["chart"] = b"plot"
+        wire.upload_size = 4
+        lost = replace(lost, reuse_existing=False)
+    before = await store.get_binding(slot)
+    crashing = replace(lost, deps=replace(lost.deps, state_store=LostBeforeBinding(store)))
+    with pytest.raises(WorkerLost):
+        await prepare_openai(crashing)
+    assert await store.get_binding(slot) == before
+    made = posted()
+    assert len(made) == 1 + files and bool(made[-1].get("files")) is files
+
+    if then == "same":
+        prepared = await prepare_openai(under(False))
+        assert prepared.ma_session_id == SESSION_ID and posted() == made
+        expected = "slack:C-SYN-1:member"
+    else:
+        wire.next_session_id = "the-other-holds-session"
+        prepared = await prepare_openai(under(True))
+        assert prepared.ma_session_id == "the-other-holds-session"
+        assert len(posted()) == len(made) + 1 and not posted()[-1].get("files")
+        assert not prepared.continuity.user_prefix and not prepared.continuity.files
+        expected = "slack:C-SYN-1:client"
+    bound = await store.get_binding(slot)
+    assert bound is not None and bound.native_refs["session"] == prepared.ma_session_id
+    assert bound.native_refs["credential_hold"] == expected
 
 
 async def test_openai_successor_inherits_space_when_room_facts_are_unknown(composed):
@@ -1796,20 +1887,27 @@ async def test_delegation_drift_after_preparation_refuses_before_input(composed)
 
 
 @pytest.mark.parametrize("composed", ["postgres"], indirect=True)
-async def test_reauthorization_change_before_create_cannot_post(composed, monkeypatch):
+@pytest.mark.parametrize(
+    "change",
+    [{"source_sealed": True}, {"hold": TurnHold("slack", "C-SYN-1", client=True)}],
+    ids=["seal", "hold"],
+)
+async def test_reauthorization_change_before_create_cannot_post(composed, monkeypatch, change):
     request, wire, _, _, _ = composed
     calls = 0
 
     async def reauthorize(deps, admitted):
         nonlocal calls
         calls += 1
-        return admitted if calls == 1 else replace(admitted, source_sealed=True)
+        return admitted if calls == 1 else replace(admitted, **change)
 
     monkeypatch.setattr(openai_host, "reauthorize", reauthorize)
-    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
 
-    with pytest.raises(AdmissionDenied):
+    with pytest.raises(SessionBusyError if "hold" in change else AdmissionDenied) as refused:
         await prepare_openai(request)
+    if "hold" in change:
+        assert refused.value.pending_reasons == ("seal",)
     assert wire.requests == []
 
 
@@ -2094,8 +2192,13 @@ async def prechange_controls(composed, request):
     return application, wire, store, runtime, spec, slot, digest, key
 
 
-@pytest.mark.parametrize("answer_source", ["space", "place"])
-async def test_prechange_binding_follows_the_answer_source(prechange_controls, answer_source):
+@pytest.mark.parametrize(
+    ("answer_source", "hold", "continues"),
+    [("space", "none", False), ("place", "none", True), ("place", None, False)],
+)
+async def test_prechange_binding_follows_the_answer_source_and_its_recorded_hold(
+    prechange_controls, answer_source, hold, continues
+):
     from daimon.core.stores.mux_state import PostgresStateStore
 
     application, wire, store, runtime, _, slot, digest, _ = prechange_controls
@@ -2112,6 +2215,7 @@ async def test_prechange_binding_follows_the_answer_source(prechange_controls, a
             "account_scope": "project",
             "model": "gpt-6-luna",
             "plan_digest": digest,
+            **({"credential_hold": hold} if hold is not None else {}),
         },
         generation=1,
         config_revision=REVISION.local,
@@ -2123,26 +2227,32 @@ async def test_prechange_binding_follows_the_answer_source(prechange_controls, a
         store = PostgresStateStore(application.deps.sessionmaker)
         application = replace(application, deps=replace(application.deps, state_store=store))
     prepared = await prepare_openai(application)
-    assert prepared.reused is (answer_source == "place")
-    assert prepared.continuity.clean_start is (answer_source == "space")
+    assert prepared.reused is continues
+    assert prepared.continuity.clean_start is not continues
     assert not prepared.continuity.user_prefix and not prepared.continuity.files
     retained = await store.get_binding(slot)
     assert retained is not None
-    if answer_source == "space":
+    if not continues:
         assert retained.generation == binding.generation + 1
         assert retained.native_refs["answers"] == application.admission.agent.id
+        assert retained.native_refs["credential_hold"] == "none"
         assert any(request.method == "POST" for request in wire.requests)
     else:
         assert retained == binding
         assert not any(request.method == "POST" for request in wire.requests)
 
 
+@pytest.mark.parametrize("names_its_hold", [True, False])
 async def test_prechange_processed_creation_receipt_recovers_same_key_and_session(
-    prechange_controls,
+    prechange_controls, names_its_hold
 ):
+    """A receipt from before keys named the hold was made under one nobody recorded: it stays
+    where it is, and the turn makes a session of its own."""
     from daimon.core.stores.mux_state import PostgresStateStore
 
     application, wire, store, runtime, spec, slot, digest, key = prechange_controls
+    if names_its_hold:
+        key = "openai:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json() + "none"))
     await store.begin_operation(
         SCOPE, key=key, request_digest=digest, operation_id=key, slot=slot, now=application.now()
     )
@@ -2171,10 +2281,17 @@ async def test_prechange_processed_creation_receipt_recovers_same_key_and_sessio
         store = PostgresStateStore(application.deps.sessionmaker)
         application = replace(application, deps=replace(application.deps, state_store=store))
     before = len(wire.requests)
+    if not names_its_hold:
+        wire.next_session_id = "made-under-a-known-hold"
     prepared = await prepare_openai(application)
-    assert not prepared.reused and prepared.session_ref == native.ref
     recovered = await store.get_operation(SCOPE, key)
     assert recovered == receipt
+    if not names_its_hold:
+        assert prepared.ma_session_id == "made-under-a-known-hold"
+        sent = [r.headers["Idempotency-Key"] for r in wire.requests if r.method == "POST"]
+        assert len(sent) == 2 and sent[0] == key != sent[1]
+        return
+    assert not prepared.reused and prepared.session_ref == native.ref
     assert recovered.operation.request_digest == digest and recovered.operation.key == key
     binding = await store.get_binding(slot)
     assert binding.native_refs["plan_digest"] == digest

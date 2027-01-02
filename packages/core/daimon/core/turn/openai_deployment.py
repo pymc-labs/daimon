@@ -320,6 +320,7 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
     # A template's carried skills: uploading them, and the copies its session attaches.
     copying = False
     copied: set[str] = set()
+    from daimon.core.turn.origin_now import mounts_caller_credential
     from daimon.core.turn.template_mcp import (
         TemplateMCPCredential,
         needs_turn_credential,
@@ -605,10 +606,7 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
         guard = SpendGuard(limit_cents=spend_limit, price=price, notify=spend_cap_notifier(request))
     # A shared thread on a channel's own deployment has no caller to mint for; an
     # agent's own copy mints each asker's credential, which hides personal sign-ins.
-    shared = (
-        request.admission.shared_owner is not None
-        and request.admission.backend_revision_origin != "agent"
-    )
+    shared = not mounts_caller_credential(request.admission)
     runtime = OpenAIHostRuntime(
         transport_factory=transport,
         provider_key=provider_key,

@@ -636,6 +636,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
 
     mcp_template = plan.template_capabilities == "mcp"
     from daimon.core.mcp_auth import GEMINI_PINNED_MCP_LABEL, NO_CONFIRMATION_LABEL
+    from daimon.core.turn.origin_now import mounts_caller_credential
     from daimon.core.turn.template_mcp import (
         TemplateMCPCredential,
         needs_turn_credential,
@@ -674,7 +675,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
             else None,
             # A shared thread has no caller to mint for: its session carries no MCP.
             mcp_secrets=None
-            if shared is not None
+            if not mounts_caller_credential(request.admission)
             else resolve_mcp
             if plan.source_capabilities is not None
             else template_mcp.resolve

@@ -89,6 +89,7 @@ from daimon.core.stores.agent_memory_stores import (
 )
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, ThreadSessionRow
+from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.pending_carry_overs import (
     get_pending_carry_over,
@@ -2004,7 +2005,7 @@ def _carry_finder(
         now=lambda: datetime.now(UTC) + timedelta(hours=1),
     )
 
-    async def find(space_binding: str | None) -> Any:
+    async def find(space_binding: str | None, _admission: object) -> Any:
         request.space_binding = space_binding
         found = await thread_predecessor(cast(Any, request), store, slot)
         if found is None:
@@ -3467,7 +3468,10 @@ async def test_a_turn_never_runs_on_an_unknown_session_it_replaces(
     assert isinstance(second, PreparedTurn)
     assert not second.reused and second.ma_session_id != first.ma_session_id
     assert second.continuity == ContinuityOutcome(
-        state="replaced", applied=reasons, predecessor_session_id=first.ma_session_id
+        state="replaced",
+        applied=reasons,
+        predecessor_session_id=first.ma_session_id,
+        clean_start=True,
     ), "no transcript, files or prefix; only the id of the replaced session"
     assert second.snapshot is not None and second.snapshot.mcp_hold == mcp_hold
     old = await get_thread_session_by_id(db_session, id=first.mapping_id)
@@ -7259,12 +7263,17 @@ async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_
         await deps.anthropic.close()
 
 
-@pytest.mark.parametrize("reuse_existing", [True, False])
+@pytest.mark.parametrize(
+    ("reuse_existing", "tightens"),
+    [(True, False), (False, False), (True, True)],
+    ids=["continued", "new", "guest-by-the-lock"],
+)
 async def test_claude_carries_from_another_provider_only_into_a_continued_thread(
-    committing_sessionmaker, monkeypatch, reuse_existing
+    committing_sessionmaker, monkeypatch, reuse_existing, tightens
 ) -> None:
     """The thread left OpenAI. The next Claude session takes its conversation over when
-    the turn may continue the thread's session."""
+    the turn may continue the thread's session, under the hold the session is created with."""
+    from daimon.core import session_preparation
     from daimon.core.stores.mux_state import PostgresStateStore
     from daimon.core.turn.carry_over import carry_over_channel
     from daimon.core.turn.prepare import bind_session
@@ -7292,6 +7301,7 @@ async def test_claude_carries_from_another_provider_only_into_a_continued_thread
             "session": "old-session",
             "account_scope": "scope-1",
             "answers": admission.agent.id,
+            "credential_hold": "none",
         },
         generation=1,
         config_revision=0,
@@ -7299,6 +7309,18 @@ async def test_claude_carries_from_another_provider_only_into_a_continued_thread
     )
     await store.put_binding(old, expected_generation=0)
     await store.put_binding(released_successor(old, released_at=_NOW), expected_generation=1)
+    decide = session_preparation.reauthorize
+
+    async def under_the_lock(*args: Any) -> Any:
+        if tightens:
+            async with committing_sessionmaker.begin() as db:
+                principal = await get_or_create_platform_principal(
+                    db, tenant_id=tenant_id, platform="discord", external_id=_RECEIVER_USER
+                )
+                await mark_principal_foreign(db, principal_id=principal.id, home_id="elsewhere")
+        return await decide(*args)
+
+    monkeypatch.setattr(session_preparation, "reauthorize", under_the_lock)
     try:
         prepared = await bind_session(
             deps,
@@ -7314,8 +7336,12 @@ async def test_claude_carries_from_another_provider_only_into_a_continued_thread
     finally:
         await deps.anthropic.close()
     assert not prepared.reused
+    if tightens:
+        assert prepared.snapshot is not None
+        assert prepared.snapshot.mcp_hold == f"discord:{_RECEIVER_ROOM}:client"
+    assert prepared.continuity.clean_start is tightens
     assert (prepared.continuity == ContinuityOutcome()) is not reuse_existing, prepared.continuity
-    assert ("was lost" in prepared.continuity.user_prefix) is reuse_existing
+    assert ("was lost" in prepared.continuity.user_prefix) is (reuse_existing and not tightens)
 
 
 async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(

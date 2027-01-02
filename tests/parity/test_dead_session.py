@@ -19,15 +19,19 @@ Each scenario runs twice: once for a row with no record of what its session
 was running, and once for a row that recorded it, vault included, on a
 deployment with Daimon's own MCP server. The bind refreshes that vault before
 the turn, and with the session gone the vault is gone too; the turn must still
-reach the same recovery instead of failing at the bind.
+reach the same recovery instead of failing at the bind. Only the recorded one names
+the credential hold its work was made under, so only it is read for its successor;
+the other starts over from the person's own message.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
+import httpx
 import pytest
 from daimon.core.config import McpSettings
 from daimon.core.session_snapshot import (
@@ -71,7 +75,15 @@ _MCP_PUBLIC_URL = "https://mcp.example.com/mcp"
 _MCP = McpSettings.model_validate({"public_url": _MCP_PUBLIC_URL, "jwt_secret": "x" * 32})
 
 
-def _build_dead_session_router(tenant_id_str: str) -> MARouter:
+_LOST = (
+    '"session_state": {"state": "replaced", "applied": [], "lost": ["earlier conversation", '
+    '"tool results", "files", "pending retry text", "hand-off summary", "carried context"]}'
+)
+
+
+def _build_dead_session_router(
+    tenant_id_str: str, *, log_reads: list[str], sent: list[dict[str, Any]]
+) -> MARouter:
     """The shared turn router with its event routes scoped to the recreated
     session, plus the OLD (already-dead) session: its SSE stream open 404s
     (the confirmed dead-session signal -- `run_turn` opens the stream before
@@ -81,7 +93,14 @@ def _build_dead_session_router(tenant_id_str: str) -> MARouter:
         tenant_id_str,
         session_id=_RECOVERED_SESSION_ID,
         usage_event_id="evt_parity_recover_usage",
+        sent_event_bodies=sent,
     )
+
+    def _gone_log(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        log_reads.append(request.url.path)
+        return not_found_response("session gone")
+
+    router.add("GET", rf"/v1/sessions/{_DEAD_SESSION_ID}/events", _gone_log)
     router.add(
         "GET",
         rf"/v1/sessions/{_DEAD_SESSION_ID}/events/stream",
@@ -166,6 +185,31 @@ def _assert_recovered(logs: list[dict[str, object]], live_row: ThreadSessionRow 
     )
 
 
+def _assert_told(
+    recorded: bool,
+    live_row: ThreadSessionRow | None,
+    *,
+    log_reads: list[str],
+    sent: list[dict[str, Any]],
+    own_message: str,
+) -> None:
+    """What the successor was given: the thread and its loss, or a start over."""
+    assert live_row is not None
+    (body,) = sent
+    (event,) = body["events"]
+    (block,) = event["content"]
+    text = block["text"]
+    if recorded:
+        assert live_row.transfer_kind == "history", "the thread crossed; the old log was gone"
+        assert "The workspace this conversation was running in was lost" in text
+        return
+    assert log_reads == [], "a session whose hold is unknown is not read"
+    assert live_row.transfer_kind is None
+    assert "The workspace this conversation was running in was lost" not in text
+    assert text.startswith("<turn_controls>") and _LOST in text
+    assert text.rpartition("</turn_controls>\n")[2] == own_message
+
+
 @pytest.mark.parametrize("recorded", [False, True], ids=["no_snapshot", "snapshot_with_vault"])
 @pytest.mark.parametrize("platform", ["discord", "teams"])
 async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
@@ -202,7 +246,9 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
         recorded=recorded,
     )
 
-    router = _build_dead_session_router(str(tenant.id))
+    log_reads: list[str] = []
+    sent: list[dict[str, Any]] = []
+    router = _build_dead_session_router(str(tenant.id), log_reads=log_reads, sent=sent)
     driver = DiscordDriver() if platform == "discord" else TeamsDriver()
     with capture_logs() as logs:
         posted = await driver.dispatch_turn(
@@ -244,6 +290,16 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
         "the new live row must NOT reuse the dead session id"
     )
     _assert_recovered(logs, live_row)
+    _assert_told(
+        recorded,
+        live_row,
+        log_reads=log_reads,
+        sent=sent,
+        own_message={
+            "discord": "<@999> hello after recovery",
+            "teams": "hello after recovery",
+        }[platform],
+    )
 
     # The turn produced a final assistant message (already asserted via `posted`
     # above, since the driver only records message.channel.send / thread.send /
@@ -305,7 +361,9 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session_s
         recorded=recorded,
     )
 
-    router = _build_dead_session_router(str(tenant.id))
+    log_reads: list[str] = []
+    sent: list[dict[str, Any]] = []
+    router = _build_dead_session_router(str(tenant.id), log_reads=log_reads, sent=sent)
     driver = SlackDriver()
     with capture_logs() as logs:
         posted = await driver.dispatch_turn(
@@ -347,6 +405,13 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session_s
         "the new live row must NOT reuse the dead session id"
     )
     _assert_recovered(logs, live_row)
+    _assert_told(
+        recorded,
+        live_row,
+        log_reads=log_reads,
+        sent=sent,
+        own_message="<@U_BOT> hello after recovery",
+    )
 
     # usage_events must bill the NEW session id, never the dead one -- this is
     # the exact assertion that would have caught Slack's permanent dead-session

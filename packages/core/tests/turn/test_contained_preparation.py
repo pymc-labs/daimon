@@ -2139,15 +2139,16 @@ async def test_an_ordinary_turn_is_prepared_and_sent_as_without_a_check(template
         ],
     }
     # Each creation of a conversation has one key, and after a release another: a changed form
-    # would make a second session where a worker that was lost had made the first.
+    # would make a second session where a worker that was lost had made the first. The key names
+    # the hold it was created under, here none.
     place = (
         f'{{"thread":{{"channel":{{"tenant_id":"{ordinary.tenant_id}","platform":"slack",'
         f'"channel_id":"channel"}},"thread_id":"thread"}},'
         f'"account_id":"{ordinary.admission.account_id}"}}'
     )
     conversation = uuid.uuid5(uuid.NAMESPACE_URL, "gemini.host:" + place)
-    first = {f"{conversation}:environment", f"{conversation}:session"}
+    first = {f"{conversation}:hold:none:environment", f"{conversation}:hold:none:session"}
     assert await _creation_keys(prepared, conversation) == first
     await _release(ordinary)
-    again = {f"{conversation}:g2:environment", f"{conversation}:g2:session"}
+    again = {f"{conversation}:g2:hold:none:environment", f"{conversation}:g2:hold:none:session"}
     assert await _creation_keys(await bound(ordinary), conversation) == first | again

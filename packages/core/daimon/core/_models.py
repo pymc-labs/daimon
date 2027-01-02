@@ -7892,6 +7892,9 @@ class PendingCarryOver(Base):
     )
     agent_id: Mapped[str | None]
     space_binding: Mapped[str | None]
+    # The hold of the credential it was made under (`who_answers.HoldRecord`): "none" for no
+    # hold, NULL when it was not recorded.
+    credential_hold: Mapped[str | None]
     user_prefix: Mapped[str]
     system_blocks: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")

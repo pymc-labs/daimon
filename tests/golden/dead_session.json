@@ -91,14 +91,43 @@
         "active_turn_started_at": null,
         "channel_id": null,
         "created_at": "<time:epoch+0s>",
-        "effective_config": null,
+        "effective_config": {
+          "agent_name": "test-agent",
+          "agent_version": 1,
+          "chat_session_id": "chat_dead_before_recovery",
+          "env_file_id": null,
+          "env_resource_id": null,
+          "env_sha256": null,
+          "environment_id": "<id:2>",
+          "github_mode": "app",
+          "ma_agent_id": "<id:1>",
+          "mcp_servers_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "memory_read_only": false,
+          "memory_store_id": null,
+          "model_id": "claude-sonnet-4-6",
+          "model_speed": "standard",
+          "personal_memory_store_id": null,
+          "repo_branch": null,
+          "repo_mount_path": null,
+          "repo_resource_id": null,
+          "repo_resource_ids": {},
+          "repo_token_issued_at": null,
+          "repo_url": null,
+          "repo_urls": [],
+          "schema_version": 1,
+          "skills_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "system_sha256": null,
+          "token_repo_urls": [],
+          "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "vault_id": "<id:19>"
+        },
         "fresh_start_requested_at": null,
         "github_key_restart_notice": false,
         "id": "<id:17>",
-        "identity_fingerprint": null,
+        "identity_fingerprint": "57e62037c0fda17346901c7ccdab6544328b54b210d2ead06542105e2acbb856",
         "ma_agent_id": "<id:1>",
         "ma_session_id": "<id:5>",
-        "mutable_fingerprint": null,
+        "mutable_fingerprint": "4095edf754051cfcb314c64fa5fe8e77959e78aa96ae5dadda8d54d77a735f43",
         "pending_unsaved_work": null,
         "platform": "discord",
         "predecessor_id": null,
@@ -473,6 +502,41 @@
       "platform": "platform_client",
       "result": {
         "message_id": "<id:4>"
+      }
+    },
+    {
+      "operation": "request",
+      "payload": {
+        "body": null,
+        "method": "GET",
+        "path": "/v1/sessions/<id:5>",
+        "protocol_headers": [
+          [
+            "anthropic-beta",
+            "managed-agents-2026-04-01"
+          ],
+          [
+            "anthropic-version",
+            "2023-06-01"
+          ]
+        ],
+        "query": [
+          [
+            "beta",
+            "true"
+          ]
+        ]
+      },
+      "platform": "ma_http",
+      "result": {
+        "body": {
+          "error": {
+            "message": "session gone",
+            "type": "not_found_error"
+          },
+          "type": "error"
+        },
+        "status": 404
       }
     },
     {
