@@ -6,7 +6,6 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from secrets import randbits
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -17,7 +16,7 @@ from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.runtime import hold_worker_owner
 from daimon.core import db
 from daimon.core.config import McpSettings, Settings
-from daimon.core.process_owner import OwnerHeartbeat
+from daimon.core.process_owner import HardExit, OwnerHeartbeat
 from daimon.core.stores.discord_message_admissions import claim_message
 from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
@@ -311,7 +310,7 @@ async def test_sustained_owner_loss_drains_without_cancellation(
     from daimon.adapters.discord.__main__ import drain_on_owner_loss
 
     exit_process = MagicMock()
-    monkeypatch.setattr("daimon.adapters.discord.__main__.os._exit", exit_process)
+    hard_exit = HardExit(exit_process, later=MagicMock())
     budgets = []
 
     def timeout_at(when):
@@ -324,7 +323,7 @@ async def test_sustained_owner_loss_drains_without_cancellation(
     bot = MagicMock()
     bot.runtime.ownership_lost = ownership_lost
     bot._drain_and_close = AsyncMock(side_effect=lambda: stopped.set())
-    watcher = asyncio.create_task(drain_on_owner_loss(bot))
+    watcher = asyncio.create_task(drain_on_owner_loss(bot, hard_exit))
     owner_connection = db_nullpool_engine.connect()
     owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
     owner_engine.connect.side_effect = lambda: owner_connection
@@ -497,29 +496,22 @@ async def test_a_lease_lost_on_reconnect_drains_closes_the_client_and_exits(
         )
     )
     exits = []
-    deadline = MagicMock()
-    schedule_exit = MagicMock(return_value=deadline)
+    limits: list[float] = []
 
     def exit_process(status: int) -> None:
         exits.append((status, bot.draining, bot.is_closed()))
 
-    monkeypatch.setattr(entry, "os", SimpleNamespace(_exit=exit_process))
-    monkeypatch.setattr(
-        entry,
-        "asyncio",
-        SimpleNamespace(
-            **(
-                vars(asyncio)
-                | {"get_running_loop": lambda: SimpleNamespace(call_later=schedule_exit)}
-            )
-        ),
-    )
+    def later(after_s: float, _: object) -> None:
+        assert not bot.draining, "the limit counts from the loss, not from the drain's end"
+        limits.append(after_s)
+
+    hard_exit = HardExit(exit_process, later=later)
     lost = bot.runtime.ownership_lost
     async with hold_worker_owner(
         engine, owner_key=owner_key, ownership_lost=lost, gateway_lock_key=gateway_key
     ) as lease:
         await asyncio.wait_for(lease.acquire(lost), 5)
-        watcher = asyncio.create_task(entry.drain_on_owner_loss(bot))
+        watcher = asyncio.create_task(entry.drain_on_owner_loss(bot, hard_exit))
         try:
             await _terminate_owner(engine, owner_key)
             async with engine.connect() as thief:
@@ -535,8 +527,7 @@ async def test_a_lease_lost_on_reconnect_drains_closes_the_client_and_exits(
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
     assert exits == [(1, True, True)], "status 1, once, after the drain closed the client"
-    schedule_exit.assert_called_once_with(entry.OWNER_HARD_EXIT_S, exit_process, 1)
-    deadline.cancel.assert_called_once()
+    assert limits == [100]
 
 
 async def test_connection_loss_cannot_reclaim_live_pending_message(
@@ -1055,3 +1046,52 @@ async def test_a_loss_during_a_statement_is_seen_right_after_it(
         assert heartbeat.confirmed_at == 1000.0 and heartbeat.lost.is_set()
         assert [sql for sql in sent if asked in sql], "it did ask"
         assert not [sql for sql in sent if "pg_try_advisory_lock" in sql]
+
+
+async def test_a_cancel_during_the_owners_teardown_reaches_its_caller(
+    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, owner_key: int
+) -> None:
+    """The teardown waits for a reconnect that is slow to end, and a second stop comes then."""
+    ending, let_go = asyncio.Event(), asyncio.Event()
+    owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
+    owner_engine.connect.side_effect = db_nullpool_engine.connect
+    reconnecting, over = asyncio.Event(), asyncio.Event()
+
+    async def reconnect() -> AsyncConnection:
+        reconnecting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ending.set()
+            await let_go.wait()
+        raise AssertionError("it is only ever cancelled")
+
+    async def process() -> None:
+        async with hold_worker_owner(
+            owner_engine,
+            owner_key=owner_key,
+            ownership_lost=asyncio.Event(),
+            probe_interval_s=0.01,
+        ):
+            owner_engine.connect.side_effect = reconnect
+            await _terminate_owner(db_nullpool_engine, owner_key)
+            await over.wait()
+
+    running = asyncio.create_task(process())
+    try:
+        with monkeypatch.context() as teardown:
+            async with hang_limit("the teardown"):
+                await reconnecting.wait()
+                teardown.setattr(runtime_module, "OWNER_PROBE_TIMEOUT_S", 0.05)
+                over.set()
+                await ending.wait()
+        running.cancel()
+        await asyncio.sleep(0)
+        let_go.set()
+        async with hang_limit("the process to end"):
+            await asyncio.wait({running})
+    finally:
+        let_go.set()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    assert running.cancelled(), "the second stop was swallowed"

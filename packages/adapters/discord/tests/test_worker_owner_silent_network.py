@@ -19,6 +19,7 @@ from daimon.adapters.discord import __main__ as entrypoint
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.runtime import hold_worker_owner
 from daimon.core import process_owner
+from daimon.core.process_owner import HardExit
 from daimon.core.stores.discord_gateway_lease import GatewayLease, GatewayLeaseUnavailable
 from daimon.testing.database_network import Network, through_a_network
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
@@ -183,6 +184,8 @@ async def test_a_process_cut_off_from_its_database_gives_up_and_exits_in_time(
     async def never_drains() -> None:
         await asyncio.Event().wait()
 
+    later = asyncio.get_running_loop().call_later
+    hard_exit = HardExit(lambda _: exited.set(), later=later)
     async with _process(db_nullpool_engine, **engine_kwargs) as process:
         bot = SimpleNamespace(
             runtime=SimpleNamespace(ownership_lost=process.lost), _drain_and_close=never_drains
@@ -190,11 +193,12 @@ async def test_a_process_cut_off_from_its_database_gives_up_and_exits_in_time(
         async with process.running():  # Its first connection may be slow.
             with monkeypatch.context() as limits:
                 limits.setattr(process_owner, "CUT_TASK_WAIT_S", CUT_TASK_WAIT_S)
-                limits.setattr(entrypoint, "os", SimpleNamespace(_exit=lambda _: exited.set()))
                 limits.setattr(entrypoint, "OWNER_HARD_EXIT_S", HARD_EXIT_S)
                 limits.setattr(runtime_module, "OWNER_PROBE_TIMEOUT_S", PROBE_S)
                 limits.setattr(runtime_module, "OWNER_RETRY_BUDGET_S", BUDGET_S)
-                drain = asyncio.create_task(entrypoint.drain_on_owner_loss(cast(Any, bot)))
+                drain = asyncio.create_task(
+                    entrypoint.drain_on_owner_loss(cast(Any, bot), hard_exit)
+                )
                 try:
                     await goes_silent(process)
                     async with hang_limit("the network to go silent"):

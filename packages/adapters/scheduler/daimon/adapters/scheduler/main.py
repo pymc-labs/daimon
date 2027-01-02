@@ -100,6 +100,7 @@ from daimon.core.owner_notices import (
 )
 from daimon.core.pending_carry_over_sweep import sweep_stale_pending_carry_overs
 from daimon.core.pending_file_sweeper import sweep_pending_file_deletes
+from daimon.core.process_owner import HardExit, close_engine
 from daimon.core.promo_settlement import settle_promo_credit
 from daimon.core.provider_routine import admit_provider_routine, run_provider_routine
 from daimon.core.purge import sweep_privacy_session_deletes
@@ -303,6 +304,9 @@ async def _holds_scheduler_lock(
 
 
 _SCHEDULER_LOCK_CHECK_BUDGET_S = OWNER_PROBE_TIMEOUT_S + OWNER_RETRY_BUDGET_S
+# For the closing steps of a stop: direct messages and agent chats have 60 s each and owner
+# notices 30, one after the other, and the rest is for what closes after them.
+_CLOSE_LIMIT_S = 200.0
 
 
 class _SchedulerLockLost(RuntimeError):
@@ -1800,6 +1804,7 @@ async def _run_loops(
     staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
     lock_loss_event: asyncio.Event | None = None,
     probe_lock: Callable[[], Awaitable[None]] | None = None,
+    passes_ended: Callable[[], object] | None = None,
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
 
@@ -1828,21 +1833,25 @@ async def _run_loops(
     delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
     (`staged.LOOPS`, and the move of agents' servers) runs on its own loop and is cancelled on stop.
+    `passes_ended` is called once no pass may still finish, after a stop or an error: what is left
+    is cancelled, and can hang on a silent network.
     """
     async with (
         _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
         asyncio.TaskGroup() as loops,
     ):
         # Not cancelled on stop: each ends after the pass in flight.
-        for step, event in (
-            (housekeeping, "scheduler.housekeeping_completed"),
-            (github_sessions, "scheduler.github_sessions_completed"),
-        ):
+        finishing = [
             loops.create_task(
                 _repeat_until_stopped(
                     _tick_progress(step, event=event), interval_s=interval_s, stop_event=stop_event
                 )
             )
+            for step, event in (
+                (housekeeping, "scheduler.housekeeping_completed"),
+                (github_sessions, "scheduler.github_sessions_completed"),
+            )
+        ]
         background = [
             loops.create_task(
                 _repeat_until_stopped(privacy_sweep, interval_s=interval_s, stop_event=stop_event)
@@ -1901,15 +1910,20 @@ async def _run_loops(
                     _repeat_until_stopped(usage_sweep, interval_s=interval_s, stop_event=stop_event)
                 )
             )
-        await _repeat_until_stopped(
-            _tick_progress(tick), interval_s=interval_s, stop_event=stop_event
-        )
-        # After a lost lock `_watch_lock_loss` ends the group, and that cancels each of them. A
-        # second cancel here would stop a cancelled query while it closes its connection, and
-        # the pool would never get the connection back.
-        if lock_loss_event is None or not lock_loss_event.is_set():
-            for task in background:
-                task.cancel()
+        try:
+            await _repeat_until_stopped(
+                _tick_progress(tick), interval_s=interval_s, stop_event=stop_event
+            )
+            # After a lost lock `_watch_lock_loss` ends the group, and that cancels each of them.
+            # A second cancel here would stop a cancelled query while it closes its connection,
+            # and the pool would never get the connection back.
+            if lock_loss_event is None or not lock_loss_event.is_set():
+                for task in background:
+                    task.cancel()
+                await asyncio.wait(finishing)
+        finally:  # an error too: the group then cancels every pass
+            if passes_ended is not None:
+                passes_ended()
 
 
 async def run(
@@ -1917,8 +1931,11 @@ async def run(
     *,
     _anthropic_factory: Callable[[Settings], Awaitable[AsyncAnthropic]] | None = None,
     _engine_override: AsyncEngine | None = None,
+    _hard_exit: HardExit | None = None,
 ) -> int:
     """Entrypoint. Returns the process exit code.
+
+    ``_hard_exit`` ends the process when its closing steps hang, or after a lost lock.
 
     ``_anthropic_factory`` is a test seam: integration tests substitute a
     fake ``AsyncAnthropic`` (built via ``httpx.MockTransport`` or the
@@ -1957,15 +1974,10 @@ async def run(
     except RuntimeError as error:
         routine_error = error
 
-    hard_exit: asyncio.TimerHandle | None = None
-
-    def cancel_hard_exit() -> None:
-        if hard_exit is not None:
-            hard_exit.cancel()
-
-    async with contextlib.AsyncExitStack() as stack:
-        # Runs last, so the timer covers every other shutdown step.
-        stack.callback(cancel_hard_exit)
+    hard_exit = _hard_exit or HardExit()
+    # Left before the closing steps begin, and after the passes in flight: those have no limit.
+    # Where loops are cancelled, `_run_loops` begins it before it waits for them.
+    async with contextlib.AsyncExitStack() as stack, hard_exit.leaving():
         engine = _engine_override or build_engine(
             str(settings.database.url),
             pool_size=settings.database.pool_size,
@@ -1975,7 +1987,7 @@ async def run(
             apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         if _engine_override is None:
-            stack.push_async_callback(engine.dispose)
+            stack.push_async_callback(close_engine, engine, "app")
         sm = build_session_factory(
             engine,
             crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
@@ -2005,7 +2017,7 @@ async def run(
                 apply_role_timeouts=settings.database.apply_role_timeouts,
             )
             if lock_engine is not engine:
-                stack.push_async_callback(lock_engine.dispose)
+                stack.push_async_callback(close_engine, lock_engine, "owner")
             lock_conn = await _acquire_advisory_lock(lock_engine, key)
         except Exception as error:
             if error is routine_error or not is_database_io_failure(error):
@@ -2028,8 +2040,7 @@ async def run(
             stop_event.set()
 
         def on_lock_loss() -> None:
-            nonlocal hard_exit
-            hard_exit = event_loop.call_later(OWNER_HARD_EXIT_S, os._exit, 1)
+            hard_exit.begin(OWNER_HARD_EXIT_S)
             if args.once or routine_error is not None:
                 log.error("scheduler.erasure_lock_lost")
             on_signal()
@@ -2463,6 +2474,7 @@ async def run(
                     stop_event=stop_event,
                     lock_loss_event=lock_session.lost,
                     probe_lock=lock_session.probe,
+                    passes_ended=hard_exit.begin,
                     workflow_loops=lambda: _workflow_loops(
                         workflow_engine, stop_event=stop_event, db=engine
                     ),
@@ -2522,7 +2534,7 @@ async def _drain_github_installation_reconciliations(
 
 def run_sync() -> None:
     """Console-script entrypoint. ``daimon-scheduler`` resolves here."""
-    sys.exit(asyncio.run(run()))
+    sys.exit(asyncio.run(run(_hard_exit=HardExit(os._exit, limit_s=_CLOSE_LIMIT_S))))
 
 
 if __name__ == "__main__":

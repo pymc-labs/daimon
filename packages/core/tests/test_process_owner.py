@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from secrets import randbits
@@ -13,7 +15,13 @@ from typing import Any, Literal, cast
 import pytest
 import structlog
 from daimon.core import process_owner
-from daimon.core.process_owner import OwnerHeartbeat, hold_owner_key, stop_on_owner_loss
+from daimon.core.process_owner import (
+    HardExit,
+    OwnerHeartbeat,
+    close_engine,
+    hold_owner_key,
+    stop_on_owner_loss,
+)
 from daimon.core.stores.message_workers import beat_worker, stop_worker
 from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.testing.database_network import Network, through_a_network
@@ -23,6 +31,7 @@ from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import Engine, event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, Pool, QueuePool
+from structlog.testing import capture_logs
 
 
 class Owner:
@@ -845,3 +854,92 @@ async def test_a_loss_begins_the_shutdown() -> None:
     lost.set()
     await watching
     assert calls == ["stop"]
+
+
+async def test_an_engine_whose_network_went_silent_closes_in_time(
+    owner: Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver says goodbye on a pooled connection and waits for an answer without a limit."""
+    async with _through_a_network(owner, AsyncAdaptedQueuePool) as path:
+        async with owner.engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+        path.go_dark()
+        with monkeypatch.context() as limits, capture_logs() as logs:
+            limits.setattr(process_owner, "ENGINE_CLOSE_S", 60)  # the one that is given counts
+            closing = asyncio.create_task(close_engine(owner.engine, "app", limit_s=0.05))
+            await asyncio.wait({closing}, timeout=5)  # sleep-ok: a failure's wait
+        ended = closing.done()
+        path.let_go.set()  # so that a close without a limit ends too
+        await closing
+        assert ended, "it waited for the network"
+    assert [(line["event"], line["engine"]) for line in logs] == [
+        ("process_owner.engine_close_timed_out", "app")
+    ]
+
+
+def test_a_stop_is_limited_from_its_first_sign_and_a_loss_can_only_shorten_it() -> None:
+    timers: list[float] = []
+    hard_exit = HardExit(lambda _: None, later=lambda after, _: timers.append(after))
+    hard_exit.begin()
+    hard_exit.begin()
+    assert timers == [100]
+    hard_exit.begin(200)
+    assert timers == [100], "a stop under way gets no more time"
+    hard_exit.begin(50)
+    assert timers == [100, 50]
+    unarmed = HardExit(later=lambda after, _: timers.append(after))
+    unarmed.begin()
+    unarmed.now()
+    assert timers == [100, 50], "a test that runs a service sets no timer, and goes on"
+
+
+def test_a_stop_is_limited_though_its_log_is_broken() -> None:
+    """The reader of the log can be what ended first: then a write hangs, or raises."""
+    steps: list[str] = []
+
+    def broken(*_: object) -> str:
+        steps.append("log")
+        raise BrokenPipeError
+
+    processors = structlog.get_config()["processors"]  # a bound logger holds this very list
+    was = processors.copy()
+    processors[:] = [broken]
+    try:
+        HardExit(lambda _: None, later=lambda *_: steps.append("timer")).begin()
+    finally:
+        processors[:] = was
+    assert steps == ["timer", "log"]
+
+
+@pytest.mark.parametrize(
+    ("left", "limit_s", "code"), [("a thread", 0.2, 1), ("a task", 0.2, 1), ("nothing", 20, 0)]
+)
+def test_what_is_left_after_main_does_not_keep_the_process(
+    left: str, limit_s: float, code: int
+) -> None:
+    """Python waits for both without a limit, when the event loop's own timers are gone or
+    nobody can add one. One that leaves nothing ends at once, with its own code. Only a real
+    process shows that."""
+    script = f"""
+import asyncio, os, threading
+from daimon.core.process_owner import HardExit
+
+async def deaf():
+    while True:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass
+
+async def main():
+    async with HardExit(os._exit, limit_s={limit_s}).leaving():
+        if {left!r} == "a thread":
+            threading.Thread(target=threading.Event().wait).start()
+        elif {left!r} == "a task":
+            main.task = asyncio.create_task(deaf())
+            await asyncio.sleep(0)
+
+asyncio.run(main())
+"""
+    ended = subprocess.run([sys.executable, "-c", script], timeout=30, check=False)
+    assert ended.returncode == code

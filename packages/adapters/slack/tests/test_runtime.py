@@ -29,7 +29,7 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.context_provider import McpProvider
 from daimon.core.errors import DefaultsError
 from daimon.core.github_credentials import decrypt_token, encrypt_token
-from daimon.core.process_owner import OwnerHeartbeat, hold_owner_key
+from daimon.core.process_owner import HardExit, OwnerHeartbeat, hold_owner_key
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.hang_limit import HANG_LIMIT_S, hang_limit
 from daimon.testing.stopped_clock import stopped_clock
@@ -388,11 +388,14 @@ async def test_a_failed_start_ends_with_its_own_error_though_no_engine_closes(
     ends the process here: no owner key is held whose loss would."""
     engines = _Engines(db_nullpool_engine)
     dispose = AsyncEngine.dispose
+    limits: list[float] = []
 
     async def broken(engine: AsyncEngine, close: bool = True) -> None:
         if engine not in engines.by_role.values():
             await dispose(engine, close)
-        elif closing == "hangs":
+            return
+        assert limits == [100], "the last resort is set before anything closes"
+        if closing == "hangs":
             await asyncio.Event().wait()
         else:
             raise ConnectionResetError("closing failed")
@@ -409,14 +412,13 @@ async def test_a_failed_start_ends_with_its_own_error_though_no_engine_closes(
                 make_engine=engines.make,
                 hold_key=hold,
                 stop_clock=StopClock(engine_s=0),
+                hard_exit=HardExit(pytest.fail, later=lambda after, _: limits.append(after)),
             ),
         ):
             pytest.fail("no runtime is handed out")
-    event_name = {"hangs": "step_timed_out", "fails": "step_failed"}[closing]
-    assert [line["step"] for line in logs if line["event"] == f"slack.cleanup.{event_name}"] == [
-        "app_engine",
-        "lock_engine",
-    ]
+    how = {"hangs": "timed_out", "fails": "failed"}[closing]
+    event_name = f"process_owner.engine_close_{how}"
+    assert [line["engine"] for line in logs if line["event"] == event_name] == ["app", "owner"]
 
 
 def test_a_runtime_built_by_hand_reads_as_lost() -> None:

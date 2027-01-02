@@ -31,7 +31,7 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.native_admins import GroupMembers, GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
-from daimon.core.process_owner import OwnerHeartbeat, hold_owner_key
+from daimon.core.process_owner import HardExit, OwnerHeartbeat, close_engine, hold_owner_key
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.worker_ownership import OWNER_REVIVAL_LIMIT_S
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
@@ -73,9 +73,8 @@ class TeamsRuntime:
     writes_messages: bool = False
 
 
-# A writer's budget for the waits of its own after its turns, inside its container's 90 s. It
-# does not promise the end: disposing of the engines and Python's wait for left-over tasks
-# have no limit here.
+# A writer's budget for the waits of its own after its turns, inside its container's 90 s. The
+# engines have a limit of their own (`close_engine`); what else hangs is ended by `HardExit`.
 CLEANUP_STEPS_S = 3.5
 CLIENTS_CLOSE_S = 1.5
 
@@ -130,12 +129,14 @@ async def build_runtime(
     *,
     make_engine: Callable[..., AsyncEngine] | None = None,
     hold_key: Callable[..., AbstractAsyncContextManager[OwnerHeartbeat]] = hold_owner_key,
+    hard_exit: HardExit | None = None,
 ) -> AsyncIterator[TeamsRuntime]:
     """Build the Teams runtime: DB, MA client and turn deps.
 
     `make_engine` opens the database, by default `build_engine`; `hold_key` is `hold_owner_key`,
-    or that with other timings.
+    or that with other timings. `hard_exit` begins before what a failed start closes.
     """
+    hard_exit = hard_exit or HardExit()
     if settings.teams is None:
         raise ValueError("Teams runtime requires configured Teams settings")
 
@@ -185,8 +186,9 @@ async def build_runtime(
         return exits.bounded(opened) if writes else opened
 
     async with AsyncExitStack() as stack:
-        stack.push_async_callback(engine.dispose)
-        stack.push_async_callback(lock_engine.dispose)
+        stack.push_async_callback(close_engine, engine, "app")
+        stack.push_async_callback(close_engine, lock_engine, "owner")
+        stack.callback(hard_exit.begin)
         async with (
             hold_key(
                 lock_engine,
@@ -246,4 +248,5 @@ async def build_runtime(
                     drain_budget_notices,
                     lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
                 )
+                hard_exit.begin()
                 await finish_cleanup(*(_Shares(CLEANUP_STEPS_S, steps) if writes else steps))

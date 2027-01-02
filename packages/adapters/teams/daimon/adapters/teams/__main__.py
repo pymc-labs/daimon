@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import signal
 import sys
 import time
@@ -17,13 +18,15 @@ from types import FrameType
 
 import structlog
 import uvicorn
+from daimon.adapters.teams.app import DRAIN_GRACE_S
 from daimon.adapters.teams.http_service import create_teams_http_service
 from daimon.adapters.teams.runtime import TeamsRuntime, build_runtime
-from daimon.core.config import Settings, load_settings
+from daimon.core.config import load_settings
 from daimon.core.logging_setup import configure_logging
 from daimon.core.observability import init_sentry
-from daimon.core.process_owner import stop_on_owner_loss
+from daimon.core.process_owner import HardExit, stop_on_owner_loss
 from daimon.core.runtime_health import log_runtime_started
+from daimon.core.stores.worker_ownership import OWNER_HARD_EXIT_S
 from daimon.core.turn.runtimes import preload_channel_runtimes
 from microsoft_teams.common import Client
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
@@ -33,6 +36,10 @@ log = structlog.get_logger()
 
 # How long a writer waits for open requests, inside the minute its turns have from the signal.
 HTTP_GRACE_S = 5
+# A stop with `teams_message_lifecycle` off: one wait follows the other there. Requests that are
+# open have the 100 s of a chat service, though uvicorn would wait for ever; then the turns have
+# their `DRAIN_GRACE_S`, from the end of the requests; then clients and engines close.
+READER_STOP_LIMIT_S = OWNER_HARD_EXIT_S + DRAIN_GRACE_S + 40.0
 
 
 class _Server(uvicorn.Server):
@@ -54,10 +61,13 @@ class _Server(uvicorn.Server):
 
 async def main(
     *,
-    build: Callable[[Settings], AbstractAsyncContextManager[TeamsRuntime]] = build_runtime,
+    build: Callable[..., AbstractAsyncContextManager[TeamsRuntime]] = build_runtime,
     client: Client | None = None,
+    hard_exit: HardExit | None = None,
 ) -> None:
-    """Serve until told to stop; `client` is the Teams SDK's outbound HTTP, its own by default."""
+    """Serve until told to stop; `client` is the Teams SDK's outbound HTTP, its own by default.
+    `hard_exit` ends the process when a stop hangs."""
+    hard_exit = hard_exit or HardExit()
     settings = load_settings()
     if settings.teams is None:
         log.info("teams adapter disabled", reason="no teams settings")
@@ -75,9 +85,11 @@ async def main(
         traces_sample_rate=settings.sentry.traces_sample_rate,
         integrations=[AsyncioIntegration()],
     )
-    async with build(settings) as runtime:
+    async with hard_exit.leaving(), build(settings, hard_exit=hard_exit) as runtime:
         service = create_teams_http_service(settings=settings.teams, runtime=runtime, client=client)
 
+        if not runtime.writes_messages:
+            hard_exit.limit_s = READER_STOP_LIMIT_S
         loop = asyncio.get_running_loop()
 
         def end_taking_over() -> None:
@@ -85,6 +97,7 @@ async def main(
             # signal can interrupt the queue half-way through a change.
             service.turns.taking_over_ended = True
             loop.call_soon_threadsafe(service.turns.begin_stop, time.monotonic())
+            loop.call_soon_threadsafe(hard_exit.begin)
 
         server = _Server(
             uvicorn.Config(
@@ -102,6 +115,7 @@ async def main(
         lost = runtime.heartbeat.lost
 
         def stop() -> None:
+            hard_exit.begin(OWNER_HARD_EXIT_S)  # its successor counts on that
             # Intake ends here: what arrives until the socket closes is held, not run.
             service.turns.taking_over_ended = True
             service.turns.begin_stop(time.monotonic())
@@ -113,6 +127,7 @@ async def main(
             await server.serve()
         finally:
             # Whatever ended the serving: first, before anything is cancelled or waited for.
+            hard_exit.begin()
             service.turns.begin_stop(time.monotonic())
             stopper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -124,7 +139,7 @@ async def main(
 
 def run() -> None:
     """Console-script entry point (``daimon-teams``)."""
-    asyncio.run(main())
+    asyncio.run(main(hard_exit=HardExit(os._exit)))
 
 
 if __name__ == "__main__":

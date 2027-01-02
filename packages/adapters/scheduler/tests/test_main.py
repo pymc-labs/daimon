@@ -8,11 +8,13 @@ lifecycle (covered by ``tests/integration/test_routines_end_to_end.py``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import functools
 import json
 import os
 import signal
+import socket
 import ssl
 import types
 import unittest.mock
@@ -57,6 +59,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mcp_identity import encode_seed
 from daimon.core.pricing import MODEL_PRICING, ModelRates
+from daimon.core.process_owner import HardExit
 from daimon.core.promo_codes import build_promo_code_terms
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.scheduler import run_one_tick
@@ -77,6 +80,8 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.usage_recording import record_turn_usage
+from daimon.testing.db import sibling_nullpool_engine
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import (
     make_account,
     make_channel_budget,
@@ -84,6 +89,8 @@ from daimon.testing.factories import (
     make_platform_principal,
     make_tenant,
 )
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.silent_engines import ends_without_its_engines
 from sqlalchemy import event, exc, text
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -3252,9 +3259,12 @@ async def test_a_lost_lock_cancels_a_pass_in_flight_once() -> None:
     never goes back to the pool."""
     stop, lost, started = asyncio.Event(), asyncio.Event(), asyncio.Event()
     cancels = 0
+    limits: list[float] = []
+    hard_exit = HardExit(pytest.fail, limit_s=200, later=lambda after, _: limits.append(after))
 
     async def lose_the_lock() -> None:
         await started.wait()
+        hard_exit.begin(100)
         lost.set()
         stop.set()
 
@@ -3285,8 +3295,133 @@ async def test_a_lost_lock_cancels_a_pass_in_flight_once() -> None:
                 interval_s=0.01,
                 stop_event=stop,
                 lock_loss_event=lost,
+                passes_ended=hard_exit.begin,
             )
     assert cancels == 1
+    assert limits == [100], "its own limit, and no more time after it"
+
+
+@pytest.mark.parametrize("finishing", ["housekeeping", "github_sessions"])
+async def test_what_a_stop_cancels_has_a_limit_and_what_may_finish_has_none(finishing: str) -> None:
+    """A cancelled query waits for its answer, on a silent network for ever. The limit of a
+    stop begins there, once nothing is left that may still finish."""
+    stop, started, cancelled, go_on, begun, let_go = (asyncio.Event() for _ in range(6))
+    steps: list[str] = []
+
+    async def finishes() -> None:
+        started.set()
+        await go_on.wait()
+        steps.append("the pass has finished")
+
+    async def never_ends() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await let_go.wait()
+            raise
+
+    def begins() -> None:
+        steps.append("the limit begins")
+        begun.set()
+
+    passes = dict.fromkeys(("housekeeping", "github_sessions"), unittest.mock.AsyncMock())
+    running = asyncio.create_task(
+        _run_loops(
+            tick=unittest.mock.AsyncMock(),
+            **(passes | {finishing: finishes}),
+            usage_sweep=None,
+            compute_sweep=unittest.mock.AsyncMock(),
+            compute_task_poll=unittest.mock.AsyncMock(),
+            privacy_sweep=never_ends,
+            interval_s=0.01,
+            stop_event=stop,
+            passes_ended=begins,
+        )
+    )
+
+    try:
+        async with hang_limit("the stop to cancel the loops"):
+            await started.wait()
+            stop.set()
+            await cancelled.wait()
+        assert steps == [], "the pass in flight has no limit"
+        go_on.set()
+        async with hang_limit("the limit to begin"):
+            await begun.wait()
+        assert steps == ["the pass has finished", "the limit begins"] and not running.done()
+    finally:
+        go_on.set()
+        let_go.set()
+        async with hang_limit("the loops to end"):
+            await running
+
+
+async def test_an_error_gives_the_loops_that_it_cancels_a_limit() -> None:
+    """A database that went silent is a likely cause of it, and hangs a cancelled query too."""
+    cancelled, begun, let_go = (asyncio.Event() for _ in range(3))
+
+    async def never_ends() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await let_go.wait()
+            raise
+
+    running = asyncio.create_task(
+        _run_loops(
+            tick=unittest.mock.AsyncMock(),
+            housekeeping=unittest.mock.AsyncMock(),
+            github_sessions=unittest.mock.AsyncMock(),
+            usage_sweep=unittest.mock.AsyncMock(side_effect=RuntimeError("a loop broke")),
+            compute_sweep=unittest.mock.AsyncMock(),
+            compute_task_poll=unittest.mock.AsyncMock(),
+            privacy_sweep=never_ends,
+            interval_s=0.01,
+            stop_event=asyncio.Event(),
+            passes_ended=begun.set,
+        )
+    )
+    try:
+        async with hang_limit("the error to cancel the loops"):
+            await cancelled.wait()
+        async with hang_limit("the limit to begin"):
+            await begun.wait()
+        assert not running.done()
+    finally:
+        let_go.set()
+        async with hang_limit("the loops to end"):
+            await asyncio.wait({running})
+    with pytest.raises(ExceptionGroup) as raised:
+        running.result()
+    assert raised.group_contains(RuntimeError, match="a loop broke")
+
+
+async def test_a_pass_that_fails_after_the_stop_still_ends_the_loops_with_its_error() -> None:
+    stop = asyncio.Event()
+
+    async def fails() -> None:
+        stop.set()
+        for _ in range(5):  # until the stop waits for it
+            await asyncio.sleep(0)
+        raise RuntimeError("the last pass failed")
+
+    async with hang_limit("the loops to end"):
+        with pytest.raises(ExceptionGroup) as raised:
+            await _run_loops(
+                tick=unittest.mock.AsyncMock(),
+                housekeeping=fails,
+                github_sessions=stop.wait,  # pyright: ignore[reportArgumentType]
+                usage_sweep=None,
+                compute_sweep=unittest.mock.AsyncMock(),
+                compute_task_poll=unittest.mock.AsyncMock(),
+                privacy_sweep=asyncio.Event().wait,  # pyright: ignore[reportArgumentType]
+                interval_s=0.01,
+                stop_event=stop,
+                passes_ended=lambda: None,
+            )
+    assert raised.group_contains(RuntimeError, match="the last pass failed")
 
 
 @pytest.mark.parametrize("slow", ["housekeeping", "github_sessions"])
@@ -5946,12 +6081,13 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
         )
         monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
 
-        async def run(*argv, engine=db_nullpool_engine, client=None):
+        async def run(*argv, engine=db_nullpool_engine, client=None, hard_exit=None):
             async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
                 return await scheduler_main.run(
                     list(argv),
                     _anthropic_factory=client or _receiver_test_provider,
                     _engine_override=engine,
+                    _hard_exit=hard_exit,
                 )
 
         return SimpleNamespace(
@@ -6099,7 +6235,10 @@ async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_sta
     async def tick(**_kwargs):
         dispatched.append(True)
 
-    async def run_two_ticks(*, tick, **_kwargs):
+    limits = []
+    hard_exit = HardExit(pytest.fail, limit_s=200, later=lambda after, _: limits.append(after))
+
+    async def run_two_ticks(*, tick, passes_ended, **_kwargs):
         await tick()
         assert len(dispatched) == 1
         async with owner._use_connection, asyncio.TaskGroup() as tasks:
@@ -6108,6 +6247,9 @@ async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_sta
             startup.handlers[signal.SIGTERM]()
             await waiting_tick
             assert not owner.lost.is_set()
+        assert limits == []
+        passes_ended()
+        assert limits == [200], "before the cancelled loops are waited for"
 
     watch = scheduler_main._SchedulerLock.watch
 
@@ -6122,7 +6264,7 @@ async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_sta
     monkeypatch.setattr(scheduler_main, "_run_loops", run_two_ticks)
     monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
     monkeypatch.setattr(scheduler_main, "_SCHEDULER_LOCK_CHECK_BUDGET_S", 0.25)
-    assert await startup.run() == 0
+    assert await startup.run(hard_exit=hard_exit) == 0
     assert dispatched == [True]
 
 
@@ -6635,27 +6777,16 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
             startup.handlers[signal.SIGTERM]()
         return _RECEIVER_PREVIEW
 
-    loop = asyncio.get_running_loop()
-    call_later = loop.call_later
-    hard_exits = []
-
-    def observe_hard_exit(delay, callback, *args, **kwargs):
-        handle = call_later(delay, callback, *args, **kwargs)
-        if callback is os._exit:
-            hard_exits.append(handle)
-        return handle
-
-    monkeypatch.setattr(loop, "call_later", observe_hard_exit)
+    limits = []
+    hard_exit = HardExit(pytest.fail, limit_s=200, later=lambda after, _: limits.append(after))
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
     try:
         with structlog.testing.capture_logs() as logs:
-            code = await startup.run(*(["--once"] if not limited else []))
+            code = await startup.run(*(["--once"] if not limited else []), hard_exit=hard_exit)
         assert posts == [_RECEIVER_REQUEST], "the old scheduler must not send a second POST"
         assert code == 1 and len(ownership) == 1 and ownership[0].closed
-        assert len(hard_exits) == 1 and hard_exits[0].cancelled(), (
-            "a finished shutdown must not leave a timer that ends the process"
-        )
+        assert limits == [100], "from the loss on, whatever the closing steps may take"
         assert [entry for entry in logs if entry["event"] == "scheduler.erasure_lock_lost"] == [
             {"event": "scheduler.erasure_lock_lost", "log_level": "error"},
         ]
@@ -6666,6 +6797,52 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
     finally:
         if replacement is not None:
             await replacement.close()
+
+
+@pytest.mark.parametrize("why", ["a signal", "once", "a taken port", "a lost lock"])
+async def test_a_process_whose_engines_never_close_still_ends(receiver_startup, monkeypatch, why):
+    """It ends by itself, with its own exit code or error. The last resort of an ordinary stop
+    counts from the closing steps on: a pass in flight at the signal may still finish."""
+    startup = receiver_startup(missing="jwt", interval=3600)
+    monkeypatch.setattr(
+        scheduler_main, "build_engine", lambda *_a, **_kw: sibling_nullpool_engine(startup.engine)
+    )
+    limits = []
+    hard_exit = HardExit(pytest.fail, limit_s=200, later=lambda after, _: limits.append(after))
+
+    async def act():
+        async def started():
+            return signal.SIGTERM in startup.handlers
+
+        assert await eventually(started)
+        if why == "a signal":
+            startup.handlers[signal.SIGTERM]()
+            assert limits == [], "the pass in flight has no limit"
+            return
+        async with startup.engine.connect() as other:
+            assert await other.scalar(
+                text("""SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
+                        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                        AND classid = CAST(:upper AS oid) AND objid = CAST(:lower AS oid)"""),
+                {"upper": startup.key >> 32, "lower": startup.key & 0xFFFFFFFF},
+            )
+
+    with socket.create_server(("0.0.0.0", 0)) as taken:
+        ends = contextlib.nullcontext()
+        if why == "a taken port":
+            monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", str(taken.getsockname()[1]))
+            ends = pytest.raises(OSError, match="address already in use")
+        acting = asyncio.create_task(act()) if why in ("a signal", "a lost lock") else None
+        code = None
+        process = startup.run(
+            *(["--once"] if why == "once" else []), engine=None, hard_exit=hard_exit
+        )
+        with ends:
+            code = await ends_without_its_engines(process, engines=2, limits=limits)
+        if acting is not None:
+            await acting
+    assert code == {"a signal": 0, "once": 0, "a taken port": None, "a lost lock": 1}[why]
+    assert limits == [100 if why == "a lost lock" else 200]
 
 
 async def test_receiver_lock_loss_skips_new_chat_claims(receiver_startup, monkeypatch):

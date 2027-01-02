@@ -23,6 +23,8 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from aioresponses import aioresponses
 from daimon.adapters.slack import __main__ as entrypoint
 from daimon.adapters.slack.__main__ import main, open_socket
@@ -31,11 +33,12 @@ from daimon.adapters.slack.message_lifecycle import SlackMessages
 from daimon.adapters.slack.runtime import SlackRuntime, StopClock, build_runtime
 from daimon.core.channel_budget_notice import spawn_budget_notice
 from daimon.core.config import Settings, SlackSettings
-from daimon.core.process_owner import hold_owner_key
+from daimon.core.process_owner import HardExit, hold_owner_key
 from daimon.core.turn.runtimes import import_channel_runtimes
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.silent_engines import ends_without_its_engines
 from slack_sdk.socket_mode.aiohttp import SocketModeClient
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -88,6 +91,9 @@ class _Process:
         self.started: Counter[str] = Counter()
         self.refused_task: str | None = None
         self.exits: list[int] = []
+        # The last resort of a stop, whenever it was set.
+        self.limits: list[float] = []
+        self.tasks: list[asyncio.Task[Any]] = []
         self.servers: list[asyncio.Server] = []
         self.runtime: SlackRuntime | None = None
         self.client: _Socket | None = None
@@ -121,7 +127,8 @@ class _Process:
             coro.close()
             raise RuntimeError(f"{name} does not start")
         self.started[name] += 1
-        return asyncio.Task(coro, loop=loop, **kwargs)
+        self.tasks.append(asyncio.Task(coro, loop=loop, **kwargs))
+        return self.tasks[-1]
 
     @property
     def drains(self) -> int:
@@ -144,7 +151,7 @@ class _Process:
         return made
 
     @asynccontextmanager
-    async def build(self, settings: Settings) -> AsyncIterator[SlackRuntime]:
+    async def build(self, settings: Settings, **given: Any) -> AsyncIterator[SlackRuntime]:
         async with build_runtime(
             settings,
             make_engine=self.make_engine,
@@ -152,6 +159,7 @@ class _Process:
                 hold_owner_key, interval_s=0.01, hard_exit_s=0, exit_process=self.exits.append
             ),
             stop_clock=self.stop_clock,
+            **given,
         ) as self.runtime:
             try:
                 yield self.runtime
@@ -167,9 +175,25 @@ class _Process:
         asyncio.get_running_loop().set_task_factory(self.task_factory)
         try:
             async with hang_limit("the process to end"):
-                await main(build=self.build, open_client=self.open)
+                await main(
+                    build=self.build,
+                    open_client=self.open,
+                    hard_exit=HardExit(
+                        pytest.fail, later=lambda after, _: self.limits.append(after)
+                    ),
+                )
         finally:
             asyncio.get_running_loop().set_task_factory(None)
+            # What `asyncio.run` does for a real process: its loop ends with it, this one goes on.
+            left = {task for task in self.tasks if not task.done()}
+            for task in left:
+                # A cancelled session closes in a task of its own; cut too, it would leave its
+                # transaction open.
+                if "sqlalchemy" not in cast(Any, task.get_coro()).cr_code.co_filename:
+                    task.cancel()
+            if left:
+                async with hang_limit("what the process left"):
+                    await asyncio.wait(left)
 
     async def lose(self) -> None:
         """The real loss: the database has heard nothing for longer than the limit."""
@@ -271,6 +295,7 @@ async def test_a_signal_drains_once_and_ends_without_an_error(process: _Process)
     assert await process.stopped_and_released()
     assert health == [True], "the health log goes on during the drain, and no longer"
     assert not health_runs()
+    assert all(task.done() for task in process.tasks), "the member sync ends with its process"
 
 
 async def test_a_signal_and_a_loss_together_drain_once(process: _Process) -> None:
@@ -640,6 +665,7 @@ async def test_without_its_owner_key_a_process_never_connects(process: _Process)
     with pytest.raises(ConnectionRefusedError):
         await process.run()
     assert process.client is None
+    assert process.limits == [100], "what the failed start leaves running cannot keep it"
     assert process.reached == []
     assert process.work == set()
 
@@ -654,7 +680,69 @@ async def test_a_port_in_use_ends_the_start(
     assert process.drains == 1, "the client is closed though it never connected"
 
 
-async def test_the_vendor_client_closes_before_and_after_it_connects() -> None:
+@pytest.mark.parametrize("why", ["a signal", "a taken port", "no client", "a lost key"])
+async def test_a_process_whose_engines_never_close_still_ends(
+    process: _Process, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """It ends by itself, with the exit code or the error that it was ending with. The last
+    resort counts from the first sign of the stop. A start that fails before there is a
+    process to drain has its own test, with the runtime's."""
+    process.stop_clock = StopClock(engine_s=0.01)
+
+    async def signalled() -> None:
+        _terminate()
+
+    async def closing() -> None:
+        assert process.limits == [100], "from the first sign on, not from the end of the drain"
+
+    process.hooks |= {"health": process.lose if why == "a lost key" else signalled}
+    process.hooks["close"] = closing
+    ends: Any = contextlib.nullcontext()
+    with socket.create_server(("0.0.0.0", 0)) as taken:
+        if why == "a taken port":
+            monkeypatch.setenv("DAIMON_SLACK__HEALTH_PORT", str(taken.getsockname()[1]))
+            ends = pytest.raises(OSError, match="address already in use")
+        elif why == "no client":
+            monkeypatch.setattr(process, "open", MagicMock(side_effect=RuntimeError("no client")))
+            ends = pytest.raises(RuntimeError, match="no client")
+        elif why == "a lost key":
+            ends = pytest.raises(SystemExit, match="1")
+        with ends:
+            await ends_without_its_engines(process.run(), engines=2, limits=process.limits)
+    assert process.limits == [100]
+
+
+async def test_the_vendor_client_ends_what_an_open_connection_runs() -> None:
+    """Its receiver and its monitor, which would open the connection again."""
+    settings = SlackSettings.model_validate({"signing_secret": "s", "app_token": "xapp-test-token"})
+    client = open_socket(settings, MagicMock(slack_http=None))
+    hung_up = asyncio.Event()
+
+    async def accept(request: web.Request) -> web.WebSocketResponse:
+        socket_ = web.WebSocketResponse()
+        await socket_.prepare(request)
+        async for _ in socket_:
+            pass
+        hung_up.set()
+        return socket_
+
+    service = web.Application()
+    service.router.add_get("/", accept)
+    async with TestServer(service) as server:
+        client.wss_uri = str(server.make_url("/").with_scheme("ws"))
+        async with hang_limit("the client"):
+            await client.connect()
+            assert await client.is_connected()
+            running = {client.message_receiver, client.current_session_monitor}
+            assert not any(task is None or task.done() for task in running)
+            await client.close()
+            await hung_up.wait()
+            await asyncio.wait({task for task in running if task is not None})
+            await client.connect()
+        assert not await client.is_connected(), "closed for good"
+
+
+async def test_the_vendor_client_does_not_connect_once_it_is_closed() -> None:
     """What a stop during the start rests on, in the pinned `slack_sdk`."""
     settings = SlackSettings.model_validate({"signing_secret": "s", "app_token": "xapp-test-token"})
     client = open_socket(settings, MagicMock(slack_http=None))

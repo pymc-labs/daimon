@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import signal
 import sys
 from collections.abc import Callable, Coroutine
@@ -23,11 +24,11 @@ from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.boot_sweep import run_boot_sweep
 from daimon.adapters.slack.member_sync import SlackMemberSync
 from daimon.adapters.slack.runtime import SlackRuntime, build_runtime, cut_off
-from daimon.core.config import Settings, SlackSettings, load_settings
+from daimon.core.config import SlackSettings, load_settings
 from daimon.core.health import start_liveness_responder
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.observability import init_sentry
-from daimon.core.process_owner import stop_on_owner_loss
+from daimon.core.process_owner import HardExit, stop_on_owner_loss
 from daimon.core.runtime_health import runtime_health
 from daimon.core.turn.lifecycle import finish_cleanup
 from daimon.core.turn.runtimes import preload_channel_runtimes
@@ -89,10 +90,13 @@ async def _unless_stopped(work: Coroutine[Any, Any, None], stop: asyncio.Event) 
 
 async def main(
     *,
-    build: Callable[[Settings], AbstractAsyncContextManager[SlackRuntime]] = build_runtime,
+    build: Callable[..., AbstractAsyncContextManager[SlackRuntime]] = build_runtime,
     open_client: Callable[[SlackSettings, SlackRuntime], SocketModeClient] = open_socket,
+    hard_exit: HardExit | None = None,
 ) -> None:
-    """Listen until told to stop; `open_client` makes the client that connects to Slack."""
+    """Listen until told to stop; `open_client` makes the client that connects to Slack.
+    `hard_exit` ends the process when a stop hangs."""
+    hard_exit = hard_exit or HardExit()
     settings = load_settings()
     slack = settings.slack
     if slack is None:
@@ -111,7 +115,7 @@ async def main(
         traces_sample_rate=settings.sentry.traces_sample_rate,
         integrations=[AsyncioIntegration()],
     )
-    async with build(settings) as runtime:
+    async with hard_exit.leaving(), build(settings, hard_exit=hard_exit) as runtime:
         member_sync = SlackMemberSync(runtime)
         app = SlackApp(runtime=runtime, member_sync=member_sync)
         client = open_client(slack, runtime)
@@ -129,6 +133,7 @@ async def main(
         def begin_shutdown() -> None:
             """Begin the one drain. Intake ends here, not when the drain's task first runs."""
             nonlocal draining
+            hard_exit.begin()
             runtime.stop_clock.begin()
             stop.set()
             app.begin_stop()
@@ -269,7 +274,7 @@ async def main(
 
 
 def run() -> None:
-    asyncio.run(main())
+    asyncio.run(main(hard_exit=HardExit(os._exit)))
 
 
 if __name__ == "__main__":

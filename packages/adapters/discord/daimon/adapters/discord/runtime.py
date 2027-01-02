@@ -31,7 +31,13 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
-from daimon.core.process_owner import OwnerConnection, OwnerHeartbeat
+from daimon.core.process_owner import (
+    HardExit,
+    OwnerConnection,
+    OwnerHeartbeat,
+    close_engine,
+    wait_for_end,
+)
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.discord_gateway_lease import GatewayLease, GatewayLeaseLost
@@ -322,8 +328,7 @@ async def hold_worker_owner(
             try:
                 # One that hung, or a reconnect, is ended here.
                 guard_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await guard_task
+                await wait_for_end(guard_task)
             finally:
                 await line.drop()
 
@@ -355,8 +360,10 @@ class DiscordRuntime:
 
 @asynccontextmanager
 async def build_runtime(
-    settings: Settings,
+    settings: Settings, *, hard_exit: HardExit | None = None
 ) -> AsyncIterator[DiscordRuntime]:
+    """Build the Discord runtime. `hard_exit` begins before what a failed start closes."""
+    hard_exit = hard_exit or HardExit()
     engine = build_engine(
         str(settings.database.url),
         pool_size=settings.database.pool_size,
@@ -446,6 +453,7 @@ async def build_runtime(
                     ),
                 )
         finally:
+            hard_exit.begin()
             await finish_cleanup(
                 turn_deps.running_turns.close,
                 turn_deps.context_providers.aclose,
@@ -454,6 +462,6 @@ async def build_runtime(
                 drain_ops_events,
                 drain_budget_notices,
                 lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
-                owner_engine.dispose,
-                engine.dispose,
+                lambda: close_engine(owner_engine, "owner"),
+                lambda: close_engine(engine, "app"),
             )
