@@ -48,7 +48,13 @@ async def test_capture_sentry_stops_wrapping_the_loops_tasks() -> None:
     loop = asyncio.get_running_loop()
     before = loop.get_task_factory()
 
-    with capture_sentry(integrations=[AsyncioIntegration()]):
-        assert loop.get_task_factory() is not before, "the integration should wrap tasks"
-
-    assert loop.get_task_factory() is before
+    # A second capture on this same loop needs its own wrapper, even after an error.
+    for raise_on_exit in (True, False):
+        exit_context = (
+            pytest.raises(RuntimeError, match="^exit capture$") if raise_on_exit else nullcontext()
+        )
+        with exit_context, capture_sentry(integrations=[AsyncioIntegration()]):
+            assert loop.get_task_factory() is not before, "the integration should wrap tasks"
+            if raise_on_exit:
+                raise RuntimeError("exit capture")
+        assert loop.get_task_factory() is before

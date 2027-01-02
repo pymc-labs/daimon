@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 import sentry_sdk
 from daimon.core.observability import init_sentry
+from sentry_sdk.integrations.asyncio import AsyncioIntegration, enable_asyncio_integration
 from sentry_sdk.transport import Transport
 
 if TYPE_CHECKING:
@@ -37,17 +38,17 @@ class CapturingTransport(Transport):
 
 
 @contextmanager
-def _task_factory_kept() -> Iterator[None]:
+def _task_factory_kept() -> Iterator[asyncio.AbstractEventLoop | None]:
     """Sentry's asyncio integration wraps every task of the running loop and never stops;
     the tests share one loop, so a later test would get its tasks wrapped too."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        yield
+        yield None
         return
     factory = loop.get_task_factory()
     try:
-        yield
+        yield loop
     finally:
         loop.set_task_factory(factory)
 
@@ -59,7 +60,7 @@ def capture_sentry(*, integrations: Sequence[Integration] = ()) -> Iterator[Capt
     previous_client = global_scope.client
 
     with (
-        _task_factory_kept(),
+        _task_factory_kept() as loop,
         sentry_sdk.isolation_scope(),
         pytest.MonkeyPatch.context() as monkeypatch,
     ):
@@ -73,6 +74,10 @@ def capture_sentry(*, integrations: Sequence[Integration] = ()) -> Iterator[Capt
                 traces_sample_rate=1.0,
                 integrations=list(integrations),
             )
+            # Sentry installs integrations once per process. Each capture gives back
+            # the loop's task factory, so reattach the wrapper when requested again.
+            if loop is not None and sentry_sdk.get_client().get_integration(AsyncioIntegration):
+                enable_asyncio_integration()
             yield transport
         finally:
             client = global_scope.client
