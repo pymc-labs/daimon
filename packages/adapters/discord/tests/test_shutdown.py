@@ -12,9 +12,11 @@ import asyncio
 import contextlib
 import os
 import signal
+import socket
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from secrets import randbits
 from types import SimpleNamespace
@@ -29,15 +31,19 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.core.config import McpSettings
 from daimon.core.confirmation import prompt_for_tool_call
+from daimon.core.errors import DefaultsError
 from daimon.core.logging_setup import is_shutting_down
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
+from daimon.core.process_owner import HardExit
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.running import RunningTurns
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.silent_engines import ends_without_its_engines
 from daimon.testing.turn_fakes import deps_for
 from discord.ext import commands
 from sqlalchemy import Engine, text
@@ -347,6 +353,100 @@ async def test_the_message_record_is_closed_before_the_owner_key_goes_back(
     assert bot._messages.mode == ("writer" if switch == "on" else "reader")
     assert at_release and set(at_release) == {(True, True)}
     assert bot.runtime.turn_deps.running_turns.shutting_down and bot.draining
+
+
+@pytest.mark.parametrize(
+    "why", ["a signal", "a lost key", "a taken port", "no owner key", "no defaults"]
+)
+async def test_a_process_whose_engines_never_close_still_ends(
+    process_environment: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, why: str
+) -> None:
+    """It ends by itself and for its own reason. The last resort counts from the first sign of
+    the stop, also in a start that fails. After a loss the process exits before it gets here."""
+    from daimon.adapters.discord import __main__ as entry
+
+    stops: list[float] = []
+    exits: list[int] = []
+    closed = asyncio.Event()
+    connections = count(1)
+    real_close = discord.Client.close
+
+    async def starts(bot: DaimonBot, _token: str, *, reconnect: bool = True) -> None:
+        if why == "a lost key":
+            bot.runtime.ownership_lost.set()
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+        async with hang_limit("the stop to close the gateway"):
+            await closed.wait()
+        assert stops == [100], "from the signal on, not from the end of the drain"
+
+    async def close(bot: DaimonBot) -> None:
+        await real_close(bot)
+        closed.set()
+
+    def no_second_connection(*_: Any) -> None:
+        if next(connections) > 1:  # the first one reads the schema's version
+            raise ConnectionRefusedError("no owner key")
+
+    monkeypatch.setattr(discord.Client, "start", starts)
+    monkeypatch.setattr(discord.Client, "close", close)
+    hard_exit = HardExit(exits.append, later=lambda after, _: stops.append(after))
+    with contextlib.ExitStack() as stack:
+        ends: Any = contextlib.nullcontext()
+        if why == "a taken port":
+            taken = stack.enter_context(socket.create_server(("0.0.0.0", 0)))
+            monkeypatch.setenv("DAIMON_DISCORD__HEALTH_PORT", str(taken.getsockname()[1]))
+            ends = pytest.raises(OSError, match="address already in use")
+        elif why == "no owner key":
+            sa_event.listen(Engine, "do_connect", no_second_connection)
+            stack.callback(sa_event.remove, Engine, "do_connect", no_second_connection)
+            ends = pytest.raises(ConnectionRefusedError, match="no owner key")
+        elif why == "no defaults":  # before anything is there to close
+            (tmp_path / "config.yaml").write_text("no: defaults")
+            monkeypatch.setenv("DAIMON_DEFAULTS_ROOT", str(tmp_path))
+            ends = pytest.raises(DefaultsError)
+        engines = 0 if why == "no defaults" else 2
+        with ends:
+            async with hang_limit("the process to end"):
+                await ends_without_its_engines(
+                    entry.main(hard_exit=hard_exit), engines=engines, limits=stops
+                )
+    assert stops == [100]
+    assert exits == ([1] if why == "a lost key" else []), "a loss ends it at once, after the drain"
+
+
+async def test_a_stop_that_hangs_ends_the_process(
+    process_environment: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Here on a health check that never ends: closing its port waits for it without a limit."""
+    from daimon.adapters.discord import __main__ as entry
+
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    monkeypatch.setenv("DAIMON_DISCORD__HEALTH_PORT", str(port))
+    checks: list[asyncio.StreamWriter] = []
+    exits: list[int] = []
+
+    async def breaks(_bot: DaimonBot, _token: str, *, reconnect: bool = True) -> None:
+        _, check = await asyncio.open_connection("127.0.0.1", port)
+        checks.append(check)
+        raise RuntimeError("the gateway broke")
+
+    async def forced() -> bool:
+        return exits == [1]
+
+    monkeypatch.setattr(discord.Client, "start", breaks)
+    running = asyncio.create_task(entry.main(hard_exit=HardExit(exits.append, limit_s=0.05)))
+    try:
+        assert await eventually(forced), "the process would hang for ever"
+        assert not running.done()
+    finally:
+        for check in checks:
+            check.close()
+        async with hang_limit("the process to end"):
+            await asyncio.wait({running})
+    with pytest.raises(RuntimeError, match="the gateway broke"):
+        running.result()
 
 
 @pytest.mark.asyncio
@@ -688,18 +788,53 @@ async def test_draining_skips_approval_recovery(db_committing_engine, db_clean) 
         await bot.close()
 
 
-async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped() -> None:
+@pytest.mark.parametrize("hangs", [False, True])
+@pytest.mark.parametrize("how", ["a signal", "a cancel"])
+async def test_without_a_bot_token_the_process_stays_up_until_it_is_stopped(
+    how: str, hangs: bool
+) -> None:
+    """A health check that never ends would keep it for ever: then the last resort ends it."""
     from daimon.adapters.discord.__main__ import idle
 
+    exits: list[int] = []
+    checks: list[asyncio.StreamWriter] = []
     unhandled = signal.getsignal(signal.SIGTERM)
-    running = asyncio.create_task(idle(health_port=0))
-    async with hang_limit("Discord shutdown"):
-        while signal.getsignal(signal.SIGTERM) is unhandled:
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+
+    async def check() -> asyncio.StreamReader:
+        answer, asks = await asyncio.open_connection("127.0.0.1", port)
+        checks.append(asks)
+        return answer
+
+    async def forced() -> bool:
+        return exits == [1]
+
+    running = asyncio.create_task(idle(HardExit(exits.append, limit_s=0.05), health_port=port))
+    try:
+        async with hang_limit("Discord shutdown"):
+            while signal.getsignal(signal.SIGTERM) is unhandled:
+                assert not running.done()
+                await asyncio.sleep(0)
             assert not running.done()
-            await asyncio.sleep(0)
-        assert not running.done()
-        signal.raise_signal(signal.SIGTERM)
-        await running
+            if hangs:
+                await check()
+                answered = await check()
+                checks[1].write(b"GET /")
+                assert await answered.read(), "so the one before it is connected too"
+            if how == "a signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                running.cancel()  # as Ctrl+C does
+            if hangs:
+                assert await eventually(forced) and not running.done()
+                checks[0].close()
+            await asyncio.wait({running})
+        assert running.cancelled() is (how == "a cancel")
+    finally:
+        for asks in checks:
+            asks.close()
+        asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
 
 
 @pytest.mark.parametrize("pause_at_send", [False, True])

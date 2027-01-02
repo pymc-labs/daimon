@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import mimetypes
 import re
 import uuid
@@ -218,6 +219,35 @@ def _files(
     return ingest
 
 
+async def awaits(
+    runtime: TeamsRuntime,
+    parsed: TeamsInbound,
+    tenant_id: uuid.UUID,
+    *,
+    sent_at: datetime | None = None,
+) -> bool:
+    """Whether `claim_inbound` would take the message. Answers and records nothing."""
+    return _in_ask_thread(parsed) and await answers.awaits_reply(
+        runtime.sessionmaker, _reply(parsed, tenant_id, sent_at)
+    )
+
+
+def _in_ask_thread(parsed: TeamsInbound) -> bool:
+    return parsed.kind == "channel" and ";messageid=" in parsed.conversation_id
+
+
+def _reply(parsed: TeamsInbound, tenant_id: uuid.UUID, sent_at: datetime | None) -> answers.Reply:
+    return answers.Reply(
+        platform="teams",
+        tenant_ids=(tenant_id,),
+        author=parsed.user_id,
+        message_id=parsed.activity_id,
+        text=parsed.text.strip(),
+        thread_id=parsed.conversation_id,
+        sent_at=sent_at,
+    )
+
+
 async def claim_inbound(
     runtime: TeamsRuntime,
     parsed: TeamsInbound,
@@ -231,20 +261,13 @@ async def claim_inbound(
     `sent_at`, for a message a boot read back, leaves out the asks opened after it.
 
     Personal chats have no threads, so an ask sent by DM is answered on its card."""
-    if parsed.kind != "channel" or ";messageid=" not in parsed.conversation_id:
+    if not _in_ask_thread(parsed):
         return False
     claimed = await answers.claim_reply(
         runtime.sessionmaker,
         runtime.settings,
-        answers.Reply(
-            platform="teams",
-            tenant_ids=(tenant_id,),
-            author=parsed.user_id,
-            message_id=parsed.activity_id,
-            text=parsed.text.strip(),
-            thread_id=parsed.conversation_id,
-            files=_files(runtime, parsed, reader),
-            sent_at=sent_at,
+        dataclasses.replace(
+            _reply(parsed, tenant_id, sent_at), files=_files(runtime, parsed, reader)
         ),
     )
     if claimed is None:

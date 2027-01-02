@@ -269,36 +269,52 @@ async def command(runtime: TeamsRuntime, context: CommandContext) -> None:
     await context.send_card(panel_card(listed))
 
 
-async def claim_mention(
-    runtime: TeamsRuntime, parsed: TeamsInbound, tenant_id: uuid.UUID, sender: TeamsSender
-) -> bool:
-    """Start the workflow a tag of Daimon triggers in a channel; True when it did (no turn
-    follows). The run's card is posted in the message's thread. Only a real @mention counts:
-    a typed name (`by_name`) waits for its plain-text switch on the turn path."""
+def _mention(parsed: TeamsInbound, tenant_id: uuid.UUID) -> mentions.Mention | None:
+    """What a mention trigger reads; None for a message it never takes. Only a real @mention
+    counts: a typed name (`by_name`) waits for its plain-text switch on the turn path."""
     if (
         parsed.kind != "channel"
         or parsed.unprompted
         or parsed.by_name
         or THREAD not in parsed.conversation_id
     ):
-        return False
+        return None
     root = parsed.conversation_id.partition(THREAD)[2]
     place = AnswerPlace(parsed.conversation_id, parsed.activity_id, is_channel=True)
+    return mentions.Mention(
+        tenant_id=tenant_id,
+        platform="teams",
+        author=parsed.user_id,
+        message_id=parsed.activity_id,
+        text=parsed.text.strip(),
+        channel_id=parsed.channel_id,
+        thread_id=root,
+        files=tuple(f.name for f in parsed.files),
+        link=place.link(parsed.entra_tenant_id),
+        thread_link=AnswerPlace(place.conversation_id, root, True).link(parsed.entra_tenant_id),
+    )
+
+
+async def listens_for(runtime: TeamsRuntime, parsed: TeamsInbound, tenant_id: uuid.UUID) -> bool:
+    """Whether a workflow's mention trigger listens for the message. Starts and records nothing."""
+    mention = _mention(parsed, tenant_id)
+    return mention is not None and await mentions.listens_for(
+        runtime.sessionmaker, runtime.settings, mention, datetime.now(UTC)
+    )
+
+
+async def claim_mention(
+    runtime: TeamsRuntime, parsed: TeamsInbound, tenant_id: uuid.UUID, sender: TeamsSender
+) -> bool:
+    """Start the workflow a tag of Daimon triggers in a channel; True when it did (no turn
+    follows). The run's card is posted in the message's thread."""
+    mention = _mention(parsed, tenant_id)
+    if mention is None:
+        return False
     claimed = await mentions.claim_mention(
         runtime.sessionmaker,
         runtime.settings,
-        mentions.Mention(
-            tenant_id=tenant_id,
-            platform="teams",
-            author=parsed.user_id,
-            message_id=parsed.activity_id,
-            text=parsed.text.strip(),
-            channel_id=parsed.channel_id,
-            thread_id=root,
-            files=tuple(f.name for f in parsed.files),
-            link=place.link(parsed.entra_tenant_id),
-            thread_link=AnswerPlace(place.conversation_id, root, True).link(parsed.entra_tenant_id),
-        ),
+        mention,
         web_at(runtime, foreign=parsed.is_foreign),
         datetime.now(UTC),
     )

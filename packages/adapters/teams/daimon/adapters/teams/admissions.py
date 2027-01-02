@@ -162,19 +162,20 @@ class TeamsAdmissions:
         channel = admission_channel(inbound.conversation_id)
         return teams_key(self.tenant_id, channel, inbound.activity_id)
 
-    async def claim(self, inbound: TeamsInbound, *, now: datetime) -> Claim:
+    async def claim(self, inbound: TeamsInbound, *, now: datetime, ended: bool = False) -> Claim:
         """Admit `inbound` once; one that may start a turn keeps its content for a replay.
 
-        A typed "@<bot name>" thread reply may too: its replay reads the switch again.
+        A typed "@<bot name>" thread reply may too: its replay reads the switch again. `ended`
+        stores it as failed and not told instead.
         """
         try:
             async with self.sessionmaker.begin() as session:
-                return await self.claim_in(session, inbound, now=now)
+                return await self.claim_in(session, inbound, now=now, ended=ended)
         except TakeOverStopped:
             return Claim.NO
 
     async def claim_in(
-        self, session: AsyncSession, inbound: TeamsInbound, *, now: datetime
+        self, session: AsyncSession, inbound: TeamsInbound, *, now: datetime, ended: bool = False
     ) -> Claim:
         """`claim` inside the caller's transaction, which it makes fail once the process gave
         its handlers up, also while the claim waited."""
@@ -194,6 +195,7 @@ class TeamsAdmissions:
             sender_only=inbound.is_targeted,
             mode=self.mode,
             stopping=self.stopping,
+            ended=ended,
         )
         self.require_handler()
         return claimed

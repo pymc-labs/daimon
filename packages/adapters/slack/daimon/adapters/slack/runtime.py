@@ -40,7 +40,13 @@ from daimon.core.native_admins import GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.output_delivery import NoticedFiles
 from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
-from daimon.core.process_owner import OwnerHeartbeat, hold_owner_key
+from daimon.core.process_owner import (
+    ENGINE_CLOSE_S,
+    HardExit,
+    OwnerHeartbeat,
+    close_engine,
+    hold_owner_key,
+)
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_mrkdwn import escape_mrkdwn
@@ -63,8 +69,6 @@ STOP_LIMIT_S = 81.0
 # for closing the clients.
 RUNTIME_CLOSE_S = 5.0
 CLIENTS_CLOSE_S = 1.0
-# For each engine that closes outside the cleanup, where no lost key forces the exit.
-ENGINE_CLOSE_S = 2.0
 
 
 @dataclass
@@ -154,15 +158,6 @@ async def _bounded[T](
         # An error on its way out goes on, whether or not the client closed in time.
         if await cut_off(stop.left() / remaining, opened.__aexit__(*sys.exc_info())):
             log.warning("slack.cleanup.step_timed_out", step=name)
-
-
-async def _close_engine(engine: AsyncEngine, stop: StopClock, *, name: str) -> None:
-    """Close an engine, whose connection may have gone silent, without hiding why it closes."""
-    try:
-        if await cut_off(stop.engine_s, engine.dispose()):
-            log.warning("slack.cleanup.step_timed_out", step=name)
-    except Exception:
-        log.warning("slack.cleanup.step_failed", step=name, exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -320,12 +315,15 @@ async def build_runtime(
     make_engine: Callable[..., AsyncEngine] | None = None,
     hold_key: Callable[..., AbstractAsyncContextManager[OwnerHeartbeat]] = hold_owner_key,
     stop_clock: StopClock | None = None,
+    hard_exit: HardExit | None = None,
 ) -> AsyncIterator[SlackRuntime]:
     """Build the Slack runtime: DB, owner key, clients and turn deps, and close it in reverse.
 
     `make_engine` opens the database, by default `build_engine`; `hold_key` is `hold_owner_key`,
-    or that with other timings; `stop_clock` is the limit of a stop.
+    or that with other timings; `stop_clock` is the limit of a stop. `hard_exit` begins before
+    what a failed start closes.
     """
+    hard_exit = hard_exit or HardExit()
 
     def open_engine(*, pool_size: int, max_overflow: int, role: DatabaseRole) -> AsyncEngine:
         url, pool_timeout = str(settings.database.url), settings.database.pool_timeout
@@ -385,6 +383,7 @@ async def build_runtime(
                 message_mode,
                 give_up_s=OWNER_REVIVAL_LIMIT_S,
                 silent_for_s=OWNER_REVIVAL_LIMIT_S,
+                hard_exit=hard_exit,
             ) as heartbeat,
             _bounded(
                 AsyncAnthropic(
@@ -446,6 +445,7 @@ async def build_runtime(
                     stop_clock=stop,
                 )
             finally:
+                hard_exit.begin()
                 await finish_cleanup(
                     *_shared(
                         stop,
@@ -456,11 +456,12 @@ async def build_runtime(
                         ("ops_events", drain_ops_events),
                         ("budget_notices", drain_budget_notices),
                         ("rule_saves", lambda: shutdown_rule_saves(CLEANUP_BUDGET_S)),
-                    ),
-                    engine.dispose,
+                        ("app_engine", lambda: close_engine(engine, "app", limit_s=stop.engine_s)),
+                    )
                 )
     finally:
+        hard_exit.begin()
         # Once started, the cleanup above has closed the app's engine.
         if not started:
-            await _close_engine(engine, stop, name="app_engine")
-        await _close_engine(lock_engine, stop, name="lock_engine")
+            await close_engine(engine, "app", limit_s=stop.engine_s)
+        await close_engine(lock_engine, "owner", limit_s=stop.engine_s)

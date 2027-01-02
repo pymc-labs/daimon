@@ -19,7 +19,7 @@ import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.adapters.scheduler import main as scheduler_main
@@ -157,9 +157,14 @@ async def scheduler_lock(db_nullpool_engine: AsyncEngine) -> AsyncIterator[_Sche
         await owner.release()
 
 
+@pytest.mark.parametrize("log_breaks", [False, True])
 async def test_probe_detects_silent_driver_closure(
-    scheduler_lock: _SchedulerLock, monkeypatch: pytest.MonkeyPatch
+    scheduler_lock: _SchedulerLock, monkeypatch: pytest.MonkeyPatch, log_breaks: bool
 ) -> None:
+    """The caller hears of the loss, and not of a log whose reader is gone."""
+    if log_breaks:
+        broken = MagicMock(**{"error.side_effect": BrokenPipeError})
+        monkeypatch.setattr(scheduler_main, "log", broken)
     raw = scheduler_lock.raw
     assert raw is not None
     raw.remove_termination_listener(scheduler_lock.on_disconnect)

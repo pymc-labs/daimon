@@ -8,7 +8,14 @@ when one moves to the shared rule, take it off the list rather than delete the r
 from __future__ import annotations
 
 import ast
+import asyncio
+import contextlib
+import importlib
+import inspect
+import os
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 
 import pytest
 from daimon.core import process_owner
@@ -128,6 +135,7 @@ def test_discord_is_gone_before_the_grace_ends() -> None:
         "OWNER_PROBE_TIMEOUT_S",
         "OWNER_RETRY_BUDGET_S",
         "OWNER_LOSS_GRACE_S",
+        "OWNER_HARD_EXIT_S",
     }
     gives_up_s = (
         times.OWNER_PROBE_INTERVAL_S + times.OWNER_PROBE_TIMEOUT_S + times.OWNER_RETRY_BUDGET_S
@@ -156,3 +164,32 @@ def test_an_owner_watch_gives_up_through_the_shared_helper() -> None:
     assert {
         name for name, tree in watches.items() if _names(tree) & {"_within", "within", "alone"}
     } == set(watches)
+
+
+@pytest.mark.parametrize(
+    ("module", "start", "given", "limit_s"),
+    [
+        ("discord.__main__", "run", "hard_exit", 100),
+        ("slack.__main__", "run", "hard_exit", 100),
+        ("teams.__main__", "run", "hard_exit", 100),
+        # Its closing steps alone may take 150 s.
+        ("scheduler.main", "run_sync", "_hard_exit", 200),
+    ],
+)
+def test_every_service_ends_for_certain_once_it_stops(
+    module: str, start: str, given: str, limit_s: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the service's own start hands in the real exit, so that no test can end pytest."""
+    handed_in: list[process_owner.HardExit] = []
+
+    def run(main: Coroutine[Any, Any, object]) -> int:
+        frame = inspect.getcoroutinelocals(main)
+        handed_in.append(frame[given])
+        main.close()
+        return 0
+
+    monkeypatch.setattr(asyncio, "run", run)
+    with contextlib.suppress(SystemExit):
+        getattr(importlib.import_module(f"daimon.adapters.{module}"), start)()
+    [hard_exit] = handed_in
+    assert (hard_exit.exit_process, hard_exit.limit_s) == (os._exit, limit_s)

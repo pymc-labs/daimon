@@ -1650,7 +1650,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "python-ulid", specifier = ">=3,<4" },
     { name = "sentry-sdk", specifier = ">=2.61" },
-    { name = "slack-sdk", specifier = ">=3.42,<4" },
+    { name = "slack-sdk", specifier = ">=3.44.1,<4" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
     { name = "structlog", specifier = ">=24" },
 ]

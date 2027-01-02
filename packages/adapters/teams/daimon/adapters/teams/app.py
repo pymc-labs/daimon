@@ -208,6 +208,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
+    get_turn_card_intent,
     record_turn_card_message,
     retire_turn_card_intent,
 )
@@ -1288,17 +1289,69 @@ class TeamsApp:
         """Whether a writer records how this message ends. Ask `_writes` first."""
         return inbound.kind != "dm"
 
-    async def _has_row(self, inbound: TeamsInbound) -> bool:
-        """Whether the message was routed before. A failed read says no: the claim decides."""
+    async def _has_row(self, inbound: TeamsInbound) -> bool | None:
+        """Whether the message was routed before; None when that cannot be read."""
         try:
             return await self._messages.bounded(CALL_S, self._admissions.exists(inbound))
         except Exception as exc:
             log.warning("teams.admission.read_failed", error_type=type(exc).__name__)
+            return None
+
+    async def _kept_from_workflows(self, inbound: TeamsInbound) -> bool:
+        """Keep a message from the turns when a workflow would take it, or nobody can tell, and it
+        cannot be offered to one: it ends as failed, and the pass asks its sender to send it
+        again. Offered later, an answer could meet another question, and a run start twice."""
+        if await self._wanted(inbound) is False:
             return False
+        await self._claimed(inbound, ended=True)
+        return True
+
+    async def _offers(self, inbound: TeamsInbound) -> bool | None:
+        """Whether to offer the workflows a message that a boot read back; None when that is all
+        for it: it was routed before, or nobody can tell whether a workflow wants it or had it.
+        Then its sender is asked to send it again, if it asks Daimon something."""
+        if not (self._writes and self._is_row(inbound)):
+            return True
+        if seen := await self._has_row(inbound):
+            return None
+        wanted = await self._wanted(inbound, sent_at=sent_by(inbound))
+        if wanted is None or (seen is None and (wanted or not _asks(inbound))):
+            if _asks(inbound):
+                await self._claimed(inbound, ended=True)
+            return None
+        return wanted
+
+    async def _answer_given(
+        self, inbound: TeamsInbound, claiming: Awaitable[bool], *, read_back: bool
+    ) -> bool:
+        """What `claim_inbound` says. An error there can lose a message that a boot read back, as
+        no other may read it: its sender is asked to send it again, if it asks Daimon something."""
+        try:
+            return await claiming
+        except Exception:
+            if read_back and self._writes and self._is_row(inbound) and _asks(inbound):
+                await self._claimed(inbound, ended=True)
+            raise
+
+    async def _wanted(
+        self, inbound: TeamsInbound, *, sent_at: datetime | None = None
+    ) -> bool | None:
+        """Whether a workflow would take the message; None when nobody can tell. Asks only."""
+
+        async def wanted() -> bool:
+            asked = self.runtime, inbound, self._tenant_id
+            awaited = await workflow_asks.awaits(*asked, sent_at=sent_at)
+            return awaited or await workflow_cards.listens_for(*asked)
+
+        try:
+            return await self._messages.bounded(CALL_S, wanted())
+        except Exception as exc:
+            log.warning("teams.workflows.unread", error_type=type(exc).__name__)
+            return None
 
     async def _admit_row(self, parsed: TeamsInbound) -> None:
-        if self.draining:  # it passed the intake before the stop
-            await self._hold_inbound(parsed)
+        if self.draining:  # it passed the intake, workflows included, before the stop
+            await self._hold_arriving_row(parsed, routed=True)
             return
         grip = await self._claim_row(parsed)
         if grip is None:
@@ -1335,7 +1388,7 @@ class TeamsApp:
         grip.rowless = claimed is Claim.ROWLESS
         return grip
 
-    async def _claimed(self, inbound: TeamsInbound) -> Claim:
+    async def _claimed(self, inbound: TeamsInbound, *, ended: bool = False) -> Claim:
         """The claim's answer, read back from the row when it was lost on its way.
 
         A row that is there counts as somebody else's even when it is this process's: another
@@ -1347,7 +1400,7 @@ class TeamsApp:
                 return Claim.NO
             try:
                 claimed = await self._messages.bounded(
-                    CALL_S, self._admissions.claim(inbound, now=datetime.now(UTC))
+                    CALL_S, self._admissions.claim(inbound, now=datetime.now(UTC), ended=ended)
                 )
             except (TimeoutError, *_DB_ERRORS) as exc:
                 log.error("teams.admission.claim_failed", exc_info=exc)
@@ -1421,9 +1474,9 @@ class TeamsApp:
         except (TimeoutError, HandlerRevoked, *_DB_ERRORS) as exc:
             log.error("teams.admission.notice_unrecorded", error_type=type(exc).__name__)
 
-    async def _hold_arriving_row(self, parsed: TeamsInbound) -> None:
+    async def _hold_arriving_row(self, parsed: TeamsInbound, *, routed: bool = False) -> None:
         """A row that arrives during a stop: stored as it came, so a typed name is still one
-        for the next process, which reads the setting again."""
+        for the next process, which reads the setting again. `routed`: no workflow took it."""
         if self._cut_off or not _asks(parsed):
             return
         on = not parsed.by_name or await self._typed_names_on(parsed.channel_id)
@@ -1431,6 +1484,8 @@ class TeamsApp:
             return
         state = await self._post_state(parsed.channel_id, parsed.thread_id)
         if state is ProtectionState.PROTECTED:
+            return
+        if not routed and await self._kept_from_workflows(parsed):
             return
         grip = await self._claim_row(parsed)
         if grip is None:
@@ -1926,11 +1981,15 @@ class TeamsApp:
         tells it."""
         intent_id, message_id = hand_over.intent_id, card.posted_id
         assert intent_id is not None and message_id is not None
-        findable = root_id(hand_over.turn.conversation_id) is not None
+        findable = self._reader is not None and root_id(hand_over.turn.conversation_id) is not None
 
         async def write() -> bool:
             async with self._messages.transaction() as session:
-                return await record_turn_card_message(session, id=intent_id, message_id=message_id)
+                if await record_turn_card_message(session, id=intent_id, message_id=message_id):
+                    return True
+                known = await get_turn_card_intent(session, id=intent_id)
+            # With its id, whoever retired the intent has closed the card.
+            return known is not None and known.message_id == message_id
 
         async def not_told(_: object) -> bool:
             return False
@@ -2096,13 +2155,17 @@ class TeamsApp:
         now = time.monotonic
         deadline = (now() if self._stopped_at is None else self._stopped_at) + timeout
         self._starts_end = deadline
+        cancelled: set[asyncio.Task[Any]] = set()
         try:
             while (tasks := working()) and (left := deadline - now()) > 0:
                 await asyncio.wait(tasks, timeout=left)
             self._cut_off = True
-            await self._cancel_all(working)
+            await self._cancel_all(working, cancelled)
         finally:
             self._cut_off = True
+            self.runtime.turn_deps.running_turns.begin_shutdown()  # a turn keeps its marker
+            for task in working() - cancelled:  # if this was cancelled: a card could still go up
+                task.cancel()
             # A turn that is not over by now could not record this itself any more.
             for hand_over in list(self._hand_overs):
                 self._card_failed(
@@ -2132,12 +2195,14 @@ class TeamsApp:
             await asyncio.gather(self._pass_loop, return_exceptions=True)
         await self._close_pass()
 
-    async def _cancel_all(self, working: Callable[[], set[asyncio.Task[Any]]]) -> None:
-        """Cancel what still runs, what that starts included, and wait `CANCEL_JOIN_S` for it."""
+    async def _cancel_all(
+        self, working: Callable[[], set[asyncio.Task[Any]]], cancelled: set[asyncio.Task[Any]]
+    ) -> None:
+        """Cancel what still runs, what that starts included, and wait `CANCEL_JOIN_S` for it.
+        `cancelled` gets every task this has cancelled."""
         self.runtime.turn_deps.running_turns.begin_shutdown()  # a turn keeps its marker
         now = asyncio.get_running_loop().time
         deadline = now() + CANCEL_JOIN_S
-        cancelled: set[asyncio.Task[Any]] = set()
         while tasks := working():
             for task in tasks - cancelled:
                 task.cancel()
@@ -2339,27 +2404,30 @@ class TeamsApp:
                     if isinstance(parsed, Refusal):
                         await self._refuse_graph(parsed, message, source)
                         continue
-                    row = self._writes and self._is_row(parsed)
-                    if row and await self._has_row(parsed):
+                    if (wanted := await self._offers(parsed)) is None:
                         continue
-                    if await workflow_asks.claim_inbound(
-                        self.runtime,
+                    if wanted and await self._answer_given(
                         parsed,
-                        self._tenant_id,
-                        self._sender,
-                        self._reader,
-                        sent_at=sent_by(parsed),
+                        workflow_asks.claim_inbound(
+                            self.runtime,
+                            parsed,
+                            self._tenant_id,
+                            self._sender,
+                            self._reader,
+                            sent_at=sent_by(parsed),
+                        ),
+                        read_back=True,
                     ):
                         await self._handled(parsed)
                         continue  # a workflow ask's answer, not a turn
-                    if not self._ignored_unprompted(parsed) and await workflow_cards.claim_mention(
+                    if self._ignored_unprompted(parsed):
+                        continue
+                    if wanted and await workflow_cards.claim_mention(
                         self.runtime, parsed, self._tenant_id, self._sender
                     ):
                         await self._handled(parsed)
                         continue  # a workflow's mention trigger started a run, not a turn
-                    if self._ignored_unprompted(parsed):
-                        continue
-                    if row and _asks(parsed):
+                    if self._writes and self._is_row(parsed) and _asks(parsed):
                         if (grip := await self._claim_row(parsed, batch)) is not None:
                             rows.append((parsed, grip))
                     elif await self._claim(parsed):
@@ -2453,21 +2521,31 @@ class TeamsApp:
     async def _answer_or_admit(self, parsed: TeamsInbound, *, read_back: bool = False) -> None:
         """`read_back`: a boot found it in the channel, so an ask may have refused it before. It
         is no answer to one that was opened after it was sent."""
-        if self._writes and self._is_row(parsed) and await self._has_row(parsed):
+        offer = True
+        if read_back:
+            if (offer := await self._offers(parsed)) is None:
+                return
+        elif self._writes and self._is_row(parsed) and await self._has_row(parsed):
             return  # routed before: whoever has it finishes it
-        if await workflow_asks.claim_inbound(
-            self.runtime,
+        if offer and await self._answer_given(
             parsed,
-            self._tenant_id,
-            self._sender,
-            self._reader,
-            sent_at=sent_by(parsed) if read_back else None,
+            workflow_asks.claim_inbound(
+                self.runtime,
+                parsed,
+                self._tenant_id,
+                self._sender,
+                self._reader,
+                sent_at=sent_by(parsed) if read_back else None,
+            ),
+            read_back=read_back,
         ):
             await self._handled(parsed)
             return  # a workflow ask's answer, not a turn
         if self._ignored_unprompted(parsed):
             return
-        if await workflow_cards.claim_mention(self.runtime, parsed, self._tenant_id, self._sender):
+        if offer and await workflow_cards.claim_mention(
+            self.runtime, parsed, self._tenant_id, self._sender
+        ):
             await self._handled(parsed)
             return  # a workflow's mention trigger started a run, not a turn
         await self._admit(parsed)

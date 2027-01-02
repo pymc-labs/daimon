@@ -14,6 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 log = structlog.get_logger(__name__)
 
 RETRY_S = 5.0
+# What ends the listening goes over the same connection. The driver waits for its answer without
+# a limit, and a service's stop waits for the listener.
+CLOSE_S = 2.0
+_LOST = (OSError, SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError)
 
 
 async def listen(
@@ -24,7 +28,12 @@ async def listen(
     while True:
         try:
             await _listen_once(sessions, wake)
-        except (OSError, SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError) as err:
+        except Exception as err:
+            if (task := asyncio.current_task()) is not None and task.cancelling():
+                # It was told to end, and its session or connection failed as it closed.
+                raise asyncio.CancelledError from err
+            if not isinstance(err, _LOST):
+                raise
             log.warning("pg_listen.lost", channels=sorted(wake), err_type=type(err).__name__)
         await asyncio.sleep(RETRY_S)
 
@@ -52,7 +61,10 @@ async def _listen_once(
         try:
             await lost.wait()
         finally:
-            if not raw.is_closed():
-                for channel in wake:
-                    with contextlib.suppress(asyncpg.PostgresError):
+            cut = asyncio.get_running_loop().call_later(CLOSE_S, raw.terminate)
+            try:
+                for channel in wake:  # does nothing once the connection is closed
+                    with contextlib.suppress(*_LOST):
                         await raw.remove_listener(channel, on_notify)
+            finally:
+                cut.cancel()
