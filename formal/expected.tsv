@@ -2,6 +2,7 @@
 # dir	spec	config	expected verdict	distinct states (TLC -workers 1)	TLC flags (- = none)	what it pins
 # A violates: row is a deliberately unsafe config: its counterexample is the
 # evidence that the model can still see the bug the safe config rules out.
+# For an expected temporal violation, use -lncheck final so a timed check cannot stop the search early.
 # ---- GitHub Connect cancellation ----
 github_grant_proposals	GrantProposal	GrantProposalSafe	clean	60	-	user yes in a later turn and current permission required before grant
 github_grant_proposals	GrantProposal	GrantProposalUnsafe	violates:ValidGrant	9	-	model-supplied confirmed=true grants in the proposal turn without human yes
@@ -29,7 +30,7 @@ turn_queue	TurnQueue	CapChangeFixed	clean	57264	-	current tenant cap after an ad
 turn_queue	TurnQueue	CapChangeRaised	clean	2897	-	raising the observed tenant cap dispatches queued work before a newcomer
 turn_queue	TurnQueue	CapChangeStaleFollowUp	violates:WithinCaps	1835	-	unsafe: a follow-up restores its saved cap and starts a queued turn above the current cap
 turn_queue	TurnQueue	LeakOnFailure	violates:SlotAccounting	13	-	unsafe: the failure end path forgets its slot
-turn_queue	TurnQueue	LeakStallsQueue	violates:QueuedResolves	823	-	unsafe: the leak without the max wait strands a queued turn
+turn_queue	TurnQueue	LeakStallsQueue	violates:QueuedResolves	823	-lncheck final	unsafe: the leak without the max wait strands a queued turn
 turn_queue	TurnQueue	GlobalFifoStarves	violates:NoStarvation	127426	-	unsafe: one global FIFO lets a busy tenant overtake another
 turn_queue	TurnQueue	GrantThenPop	violates:NoDoubleStart	9486	-	unsafe: start then pop after an await runs a turn twice
 turn_queue	TurnQueue	DispatchGrantsLate	violates:NoLateStart	68	-	pre-review: dispatch starts a turn already past its max wait
@@ -47,7 +48,7 @@ approvals	Approvals	ApprovalsQuietEarly	violates:ApprovedRunsInTurn	143	-	pre-fi
 approvals	Approvals	ApprovalsQuietBounded	clean	836	-	two extra idle cycles; assuming MA consumes or drops queued confirmation within the bound, safety and progress hold
 approvals	Approvals	ApprovalsQuietLateBeyondBound	violates:ApprovedRunsInTurn	420	-	residual if MA takes a queued allow after the two-cycle bound
 approvals	Approvals	ApprovalsEarlyCard	clean	1034	-	retiring an unsent approval on refusal restores eventual card truth
-approvals	Approvals	ApprovalsEarlyCardOld	violates:EventualCardTruth	1061	-	old refusal path leaves an unsent approved card after turn end
+approvals	Approvals	ApprovalsEarlyCardOld	violates:EventualCardTruth	1061	-lncheck final	old refusal path leaves an unsent approved card after turn end
 approvals	Approvals	ApprovalsReplayQueued	violates:NoFalseNotAccepted	1566	-	pre-fix replay counts queued confirmations as taken; the next one-per-pause idle ends the turn as a re-ask
 # ---- test schema cleanup ----
 test_schema_cleanup	SchemaCleanup	SchemaCleanupSafe	clean	9	-	face transaction rollback completes before test schema drop
@@ -71,7 +72,7 @@ privacy_delete	PrivacyDelete	PrivacyDeleteSafe	clean	309	-	durable local commit 
 privacy_delete	PrivacyDelete	PrivacyDeleteUnsafe	violates:LocalDeletionTracked	2	-	old local commit loses the target immediately
 privacy_delete	PrivacyDelete	PrivacyDeleteProgress	clean	309	-	fair restarts and successful API calls eventually delete the session
 privacy_delete	PrivacyDelete	PrivacyDeleteEarlyFinish	violates:NoPrematureFinish	19	-	the code before the conversations mark: a finish before the listing loses them
-privacy_delete	PrivacyDelete	PrivacyDeleteStranded	violates:EventuallyFinished	409	-	the code before the atomic finish: a crash between the last removal and the finish strands the row
+privacy_delete	PrivacyDelete	PrivacyDeleteStranded	violates:EventuallyFinished	409	-lncheck final	the code before the atomic finish: a crash between the last removal and the finish strands the row
 scheduler	RoutineScheduler	RoutineScheduler	clean	11972	-	claims, outcomes and grant retirement
 scheduler	RoutineScheduler	RoutineSchedulerProgress	clean	11972	-	progress under fairness
 scheduler	RoutineScheduler	InterruptedRecovery	clean	18465	-	interruption, competition and fallback
@@ -103,7 +104,7 @@ defaults_reconcile	DefaultsReconcile	DefaultsReconcileConcurrent	violates:Cached
 defaults_reconcile	DefaultsReconcile	DefaultsReconcileLocked	clean	12	-	tenant advisory lock serializes same-tenant reconcile list/create and preserves cached-ID liveness
 # ---- continuation ----
 continuation	ContinuationDispatch	ContinuationDispatch	clean	9	-	at-most-once claim, terminal implies external effect
-continuation	ContinuationDispatch	ContinuationCrashProgress	violates:PendingEventuallySettles	9	-	documented gap: process death after claim strands the continuation
+continuation	ContinuationDispatch	ContinuationCrashProgress	violates:PendingEventuallySettles	9	-lncheck final	documented gap: process death after claim strands the continuation
 continuation	ContinuationDispatch	ContinuationProgress	clean	5	-	crash-free progress
 continuation	ContinuationDispatch	ContinuationRecovery	violates:AtMostOneExternalEffect	17	-	hypothetical blind stale-claim retry duplicates the turn
 continuation	WakeLease	WakeLease	clean	1123	-	leased wake queue: two dispatchers, lease expiry under a live owner, bounded crashes and busy releases; the start fence keeps one external effect
@@ -261,7 +262,7 @@ slack_dedupe	SlackDedupe	SlackDrainWindow	clean	3833637	-	graceful drain preserv
 slack_dedupe	SlackDedupe	SlackPreDrainAckLoss	violates:NoUndocumentedLoss	64	-	pre-fix: drain-time handler check drops a mention received before drain
 # ---- notebook upload capability ----
 notebook_upload	NotebookUpload	UploadSafe	clean	29	-	two concurrent attempts; atomic burn before body; restart persistence; no duplicate accepted upload
-notebook_upload	NotebookUpload	CrashLoss	violates:CrashEventuallyUploads	29	-	retained gap: process death after burn and before body makes a retry fail after restart
+notebook_upload	NotebookUpload	CrashLoss	violates:CrashEventuallyUploads	29	-lncheck final	retained gap: process death after burn and before body makes a retry fail after restart
 notebook_upload	NotebookUpload	LateBurnMutation	violates:NoDuplicateSuccessfulUpload	11	-	mutation: moving the burn after the body await permits two successes
 # ---- Discord setup panel ----
 setup_panel	SetupPanel	SetupPanelPreFix	violates:SetupTargetMatchesCard	24	-	pre-fix selection shared across concurrent Details reads misroutes setup target
@@ -512,7 +513,7 @@ message_lifecycle	MC	no_release	violates:HandedOrTold	20	-	token not released af
 message_lifecycle	MC	no_passself	violates:HandedOrTold	6	-	pass ignores its own unheld rows: after a cancelled handler nobody is told
 message_lifecycle	MC	no_recover	violates:HandedOrTold	25	-	no dead-owner pass: after a crash nobody is told
 message_lifecycle	MC	no_fence	violates:HandedOrTold	325693	-	a stalled process may still decide (`deathrule` is off too): the run can stop with a message neither handed to a reply nor told; in the counterexample the stalled process hands it over six times, its successor reopens it each time, and no card is left when the successor takes it
-message_lifecycle	MC	no_confirm_live	violates:LiveA	366	-	the temporal property also fails with no retry or takeover of unconfirmed notices, so it is not vacuous
+message_lifecycle	MC	no_confirm_live	violates:LiveA	366	-lncheck final	the temporal property also fails with no retry or takeover of unconfirmed notices, so it is not vacuous
 message_lifecycle	MC	no_sametx	violates:NoticeOnce	412	-	a live failure recorded in one transaction and confirmed in a second: the process stops between the two and the next one tells the person again
 message_lifecycle	MC	no_workers	violates:MixedOneNotice	83	-	pass treats an old release's row as its own: a second notice for one message
 message_lifecycle	MC	no_workers_dark	violates:ReaderLeavesOldRows	33	-	the reader treats an old release's row as a writer's: it records a failure and owes a notice of this design
