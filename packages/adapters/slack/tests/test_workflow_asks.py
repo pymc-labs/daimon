@@ -241,3 +241,6 @@ async def test_ask_reviewer_in_a_thread_refuses_strangers(
     assert await _claims(runtime, world, "U2", "Ship it", post.message_id)
     output = (await world.steps(run.id))["f"].output
     assert isinstance(output, dict) and output["text"] == "Ship it", output
+    said = len(client.replies)
+    assert await _claims(runtime, world, "U2", "Ship it", post.message_id), "delivered again"
+    assert len(client.replies) == said, "it is done with, and nothing is said"

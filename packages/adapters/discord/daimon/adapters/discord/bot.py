@@ -4291,6 +4291,17 @@ class DaimonBot(commands.Bot):
             )
         ):
             return  # a workflow ask's answer, not a turn
+        if (
+            startup_replay
+            and not button_message
+            and message.guild is not None
+            and await workflow_asks.answered_before(
+                self.runtime,
+                message,
+                derive_tenant_uuid(platform="discord", workspace_id=str(message.guild.id)),
+            )
+        ):
+            return  # it answered a workflow's ask before the restart
         is_webhook_post = isinstance(message.webhook_id, int)
         live_typed_mention = (
             not startup_replay

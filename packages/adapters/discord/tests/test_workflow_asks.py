@@ -415,6 +415,8 @@ async def test_a_reply_daimon_failed_on_or_a_file_it_left_out_is_said(
     assert (await world.get(run.id)).status == "succeeded", "the words are the answer"
     [_, _, told] = harness.gateway.surviving_messages()
     assert "1 of 1 files did not go with your answer." in told.payload_json, told
+    assert await _claims(world, harness, TEAMMATE, "Ship it", asked.message_id, more=more)
+    assert len(harness.gateway.surviving_messages()) == 3, "delivered again, nothing is said"
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers_and_leaves_chat_alone(
@@ -441,6 +443,15 @@ async def test_ask_reviewer_in_a_thread_refuses_strangers_and_leaves_chat_alone(
     assert await _claims(world, harness, TEAMMATE, "Ship it", ask.message_id)
     output = (await world.steps(run.id))["f"].output
     assert isinstance(output, dict) and output["text"] == "Ship it", output
+
+    said = len(harness.gateway.surviving_messages())
+    for edited, claimed in ((None, True), ("2026-10-10T00:01:00+00:00", False)):
+        again = _message(
+            harness, TEAMMATE, "<@999> ship it", ask.message_id, {"edited_timestamp": edited}
+        )
+        took = await claim_message(_runtime(world), again, (world.tenant_id,))
+        assert took is claimed, "the same answer again is done with; edited, it is a new message"
+    assert len(harness.gateway.surviving_messages()) == said
 
 
 async def test_cancelling_the_run_closes_its_posted_ask(
