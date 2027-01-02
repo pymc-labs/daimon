@@ -117,6 +117,7 @@ from daimon.testing.builders import (
     admit_chat,
     new_routine_execution,
     set_routine_enabled,
+    set_routine_execution_tools_digest,
     set_routine_private,
     set_turn_attendance,
     update_routine_execution,
@@ -137,7 +138,6 @@ from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds, Read, UnattendedCaller, read_document
 from mux.testing.drivers.anthropic.ma import NotHandled, list_response, not_found_response
 from pydantic import SecretStr
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -3278,9 +3278,8 @@ async def _private_job_reads(world):
     assert names == {"read", *PERSONAL}, "the refused list changed what the run may read"
     async with world.sessions.begin() as db:
         # No fire's proof is rewritten: this stands for a server that knows another list.
-        await db.execute(
-            text("UPDATE lead_intake_executions SET tools_digest = :other WHERE id = :fire"),
-            {"other": "another list", "fire": fire[2]},
+        await set_routine_execution_tools_digest(
+            db, tenant_id=fire[0], execution_id=fire[2], tools_digest="another list"
         )
     names, said = await listed()
     assert names == {"read"}, said
