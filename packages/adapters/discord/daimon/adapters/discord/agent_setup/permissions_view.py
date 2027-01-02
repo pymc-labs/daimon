@@ -44,7 +44,9 @@ from daimon.core.panel_audit import record_panel_write
 from daimon.core.permissions import is_team_room
 from daimon.core.platform_words import inside_meaning
 from daimon.core.stores.access_policy import (
+    PolicyMovedOn,
     load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     policy_write_transaction,
     set_access_policy,
@@ -340,6 +342,9 @@ class PermissionsView(PanelViewBase):
         except TeamRoomRefused as exc:
             await audit(outcome="denied", reason=f"team_room:{exc.reason}")
             notice = f"-# {exc} Nothing was changed."
+        except PolicyMovedOn as exc:
+            await audit(outcome="error", reason="failed")
+            notice = f"-# {exc}"
         else:
             await audit(outcome="allowed", reason="completed")
             log.info("agent_setup.team_room.saved", on=on, changed=change.changed)
@@ -371,15 +376,25 @@ class PermissionsView(PanelViewBase):
             )
             return
         await interaction.response.defer()
-        async with policy_write_transaction(
-            self.runtime.sessionmaker, tenant_id=_tenant_id(self.state)
-        ) as session:
-            await lock_access_policy(session, tenant_id=_tenant_id(self.state))
-            policy = await load_access_policy(session, tenant_id=_tenant_id(self.state))
-            # A team role that is no longer internal leaves the team.
-            team = tuple(role for role in policy.team_role_ids if role in ids)
-            updated = policy.model_copy(update={"internal_role_ids": ids, "team_role_ids": team})
-            await set_access_policy(session, tenant_id=_tenant_id(self.state), policy=updated)
+        try:
+            async with policy_write_transaction(
+                self.runtime.sessionmaker, tenant_id=_tenant_id(self.state)
+            ) as session:
+                await lock_access_policy(session, tenant_id=_tenant_id(self.state))
+                policy, base = await load_access_policy_to_change(
+                    session, tenant_id=_tenant_id(self.state)
+                )
+                # A team role that is no longer internal leaves the team.
+                team = tuple(role for role in policy.team_role_ids if role in ids)
+                updated = policy.model_copy(
+                    update={"internal_role_ids": ids, "team_role_ids": team}
+                )
+                await set_access_policy(
+                    session, tenant_id=_tenant_id(self.state), policy=updated, base=base
+                )
+            notice = "Internal roles saved."
+        except PolicyMovedOn as exc:
+            notice = f"-# {exc}"
         await self.swap_to(
             interaction,
             await build_permissions_view(
@@ -387,7 +402,7 @@ class PermissionsView(PanelViewBase):
                 runtime=self.runtime,
                 state=self.state,
                 allowed_user_id=self.allowed_user_id,
-                notice="Internal roles saved.",
+                notice=notice,
             ),
         )
 
@@ -396,17 +411,24 @@ class PermissionsView(PanelViewBase):
             return
         ids = tuple(str(role.id) for role in self.team_roles_select.values)
         await interaction.response.defer()
-        async with policy_write_transaction(
-            self.runtime.sessionmaker, tenant_id=_tenant_id(self.state)
-        ) as session:
-            await lock_access_policy(session, tenant_id=_tenant_id(self.state))
-            policy = await load_access_policy(session, tenant_id=_tenant_id(self.state))
-            if not set(ids) <= set(policy.internal_role_ids):
-                notice = "Choose team roles from your internal roles."
-            else:
-                updated = policy.model_copy(update={"team_role_ids": ids})
-                await set_access_policy(session, tenant_id=_tenant_id(self.state), policy=updated)
-                notice = "Team roles saved."
+        try:
+            async with policy_write_transaction(
+                self.runtime.sessionmaker, tenant_id=_tenant_id(self.state)
+            ) as session:
+                await lock_access_policy(session, tenant_id=_tenant_id(self.state))
+                policy, base = await load_access_policy_to_change(
+                    session, tenant_id=_tenant_id(self.state)
+                )
+                if not set(ids) <= set(policy.internal_role_ids):
+                    notice = "Choose team roles from your internal roles."
+                else:
+                    updated = policy.model_copy(update={"team_role_ids": ids})
+                    await set_access_policy(
+                        session, tenant_id=_tenant_id(self.state), policy=updated, base=base
+                    )
+                    notice = "Team roles saved."
+        except PolicyMovedOn as exc:
+            notice = f"-# {exc}"
         await self.swap_to(
             interaction,
             await build_permissions_view(

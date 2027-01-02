@@ -40,6 +40,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
     load_access_policy_and_revision,
     lock_access_policy,
+    policy_base,
     policy_revision,
     set_access_policy,
 )
@@ -884,6 +885,83 @@ async def test_a_policy_deleted_after_an_edit_s_check_is_not_put_back(
     assert await _committed_state(sessions, tenant_id) == (no_row, (True, 4), latest)
 
 
+async def _no_policy_yet(
+    sessions: async_sessionmaker[AsyncSession],
+) -> tuple[uuid.UUID, PolicyBase]:
+    """A server without a policy whose room facts are complete, and the base an editor reads."""
+    async with sessions.begin() as s:
+        tenant_id = (await make_tenant(s)).id
+        s.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
+    async with sessions() as s:
+        _, base = await load_access_policy_and_revision(s, tenant_id=tenant_id)
+    return tenant_id, base
+
+
+async def _insert_directly(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, policy: str
+) -> None:
+    """A policy row written in the database itself: no policy write lock, no revision."""
+    async with sessions.begin() as direct:
+        await direct.execute(
+            text(
+                "INSERT INTO tenant_access_policies (tenant_id, policy)"
+                " VALUES (:t, CAST(:policy AS jsonb))"
+            ),
+            {"t": tenant_id, "policy": policy},
+        )
+
+
+async def test_a_policy_inserted_after_a_first_edit_s_check_keeps_its_restrictions(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    """No revision tells of the new row: only the insert meets it."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _no_policy_yet(sessions)
+
+    async with sessions() as edit:
+        async with (
+            _edit_past_its_check(sessions, edit, tenant_id, base) as editing,
+            hang_limit("the policy to be inserted"),
+        ):
+            await _insert_directly(sessions, tenant_id, '{"invoker_user_ids": ["u9"]}')
+        with pytest.raises(PolicyMovedOn) as moved:
+            await editing
+        assert (moved.value.base, moved.value.now) == (0, 0)
+        await edit.rollback()
+
+    only_u9, no_revision = '{"invoker_user_ids": ["u9"]}', 0
+    assert await _committed_state(sessions, tenant_id) == (only_u9, (True, 4), no_revision)
+
+
+async def test_a_first_edit_does_not_bring_back_a_name_renamed_after_its_check(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    """A policy that came and went leaves no row to conflict with, only the rename's revision."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id, base = await _no_policy_yet(sessions)
+
+    async with sessions() as edit:
+        async with (
+            _edit_past_its_check(sessions, edit, tenant_id, base) as editing,
+            hang_limit("the policy to come and go"),
+        ):
+            await _insert_directly(sessions, tenant_id, _answers_with("helper").model_dump_json())
+            async with sessions.begin() as rename:
+                await rename_policy_keys(rename, tenant_id=tenant_id, old="helper", new="assistant")
+            async with sessions.begin() as direct:
+                await direct.execute(
+                    text("DELETE FROM tenant_access_policies WHERE tenant_id = :t"),
+                    {"t": tenant_id},
+                )
+        with pytest.raises(PolicyMovedOn) as moved:
+            await editing
+        assert (moved.value.base, moved.value.now) == (0, 1)
+        await edit.rollback()
+
+    no_row = "null"
+    assert await _committed_state(sessions, tenant_id) == (no_row, (True, 4), 1)
+
+
 async def _row_version(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[str, str]:
     row = await session.execute(
         text(
@@ -1169,6 +1247,7 @@ async def _invokers(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) 
             subject=ADMIN,
             platform="discord",
             user_ids=["700000000000000111"],
+            base=await policy_base(session, tenant_id=tenant_id),
         )
 
 
@@ -1198,8 +1277,7 @@ WRITERS: dict[str, str] = {
     "core/daimon/core/channel_settings.py": "thread_rule",
     "core/daimon/core/team_rooms.py": "team_room",
     "core/daimon/core/workspace_settings.py": "invokers",
-    "core/daimon/core/agent_lifecycle.py": "agent_rules",
-    "core/daimon/core/channel_copies.py": "agent_rules",
+    "core/daimon/core/agent_ownership.py": "agent_rules",
     "core/daimon/core/stores/agent_rename.py": "rename",
     "core/daimon/core/connections/access.py": (
         "a connection shared with a Space: that Space's `mcp_servers` alone, by design "

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import settings_panel as panel
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
 from daimon.core.config import ArtifactPagesSettings, GithubReviewsSettings
@@ -16,8 +17,9 @@ from daimon.core.features.service import FeatureActor, read_features
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.surface import choice, listed
 from daimon.testing.factories import make_tenant
+from daimon.testing.policy_races import ASSISTANT, change_during_rename, stored_policy
 from daimon.testing.shared_helpers import settings as _settings
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
 AGENTS = [panel.AgentChoice("a1", "Alpha"), panel.AgentChoice("a2", "Beta")]
@@ -563,3 +565,26 @@ async def test_apply_choice_answers_with_the_change_or_the_refusal(
     )
     assert refused is not None and not refused[0], "a member may not set a channel"
     assert "Ask a server admin" in refused[1], refused[1]
+
+
+async def test_a_choice_that_meets_an_agent_rename_is_refused_in_the_panel(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    actor = _actor(await _tenant(db_session), True)
+
+    said = await change_during_rename(
+        sessions,
+        actor.tenant_id,
+        lambda: panel.apply_choice(
+            sessions, _settings(), actor, "approvals:workspace:off", _place(actor)
+        ),
+    )
+
+    kept = TenantAccessPolicy(agent_rules=ASSISTANT)
+    assert await stored_policy(sessions, actor.tenant_id) == (kept, 2), said
+    assert said == (
+        False,
+        "The access settings changed since you opened them. Open them again and make your "
+        "change there. Nothing was changed.",
+    )

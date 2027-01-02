@@ -61,7 +61,11 @@ from daimon.core.channel_rules import READERS_LABELS, WRITERS_LABELS, ChannelRul
 from daimon.core.connections.rule_names import rule_names
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.platform_names import ChannelStatus
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    PolicyBusyError,
+    PolicyMovedOn,
+)
 from daimon.core.stores.agent_tool_rules import list_channel_rule_history
 from daimon.core.stores.channel_budgets import get_channel_budget
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
@@ -812,7 +816,7 @@ def channel_refusals() -> Iterator[None]:
     """Map a core refusal to the HTTP answer the web gives it."""
     try:
         yield
-    except StaleChannelValue as exc:
+    except (StaleChannelValue, PolicyMovedOn) as exc:
         raise HTTPException(409, str(exc)) from exc
     except ChannelChangeRefused as exc:
         status = (

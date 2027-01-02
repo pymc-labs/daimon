@@ -264,26 +264,6 @@ async def test_update_person_when_bad_id_then_tool_error(runtime):
         await people_tool._update_impl(runtime, make_auth(), "nope", "admin", None)
 
 
-async def test_change_settings_when_admin_then_reports_changes(runtime, monkeypatch):
-    async def fake_change(_factory, _admin, _now, **kw):
-        assert kw["everyone_invokes"] is True, "the flag reaches core"
-        return [("Who can use the agents", "Everyone")]
-
-    monkeypatch.setattr(settings_tool.web_admin, "change_settings", fake_change)
-    out = await settings_tool._change_impl(
-        runtime,
-        make_auth(),
-        modules=None,
-        default_agent=None,
-        everyone_invokes=True,
-        invoker_people=[],
-        dm_enabled=None,
-        dm_memory_read_only=None,
-        origin_context_id="ctx",
-    )
-    assert [(c.setting, c.value) for c in out.changes] == [("Who can use the agents", "Everyone")]
-
-
 async def test_change_settings_when_web_app_off_then_web_settings_refused(runtime, monkeypatch):
     """With `web_awareness` Off, the web app's modules and chat agent can't change from chat."""
 

@@ -56,6 +56,7 @@ from daimon.core.features.surface import (
     tier_options,
     with_pages,
 )
+from daimon.core.stores.access_policy import PolicyMovedOn
 from daimon.core.stores.identity import find_platform_principal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -165,7 +166,7 @@ async def apply_choice(
             place=place,
             locked=choice.locked,
         )
-    except ChannelChangeRefused as exc:
+    except (ChannelChangeRefused, PolicyMovedOn) as exc:
         return False, str(exc)
     return True, change_note(change, place.platform)
 

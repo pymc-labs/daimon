@@ -34,6 +34,7 @@ from daimon.core.features.service import (
 )
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.surface import agent_listed, change_note, view_json
+from daimon.core.stores.access_policy import PolicyMovedOn
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -163,7 +164,7 @@ async def _change_setting_impl(
             place=place,
             locked=locked,
         )
-    except (ChannelChangeRefused, StaleChannelValue) as exc:
+    except (ChannelChangeRefused, StaleChannelValue, PolicyMovedOn) as exc:
         raise ToolError(str(exc)) from exc
     return SettingChanged(
         view_json(change.view, place.platform), change_note(change, place.platform)

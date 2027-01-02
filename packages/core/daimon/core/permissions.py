@@ -129,6 +129,11 @@ def with_team_room(policy: TenantAccessPolicy, channel_id: str, *, on: bool) -> 
     return _rebuilt(policy, team_room_ids=(*kept, channel_id) if on else kept)
 
 
+def without_team_rooms(policy: TenantAccessPolicy) -> TenantAccessPolicy:
+    """The policy with no room marked as a team room."""
+    return _rebuilt(policy, team_room_ids=())
+
+
 def is_team_room(policy: TenantAccessPolicy, channel_id: str) -> bool:
     """Whether an admin marked exactly this room as a team room."""
     return channel_id in policy.team_room_ids

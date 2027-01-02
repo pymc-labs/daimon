@@ -8,6 +8,12 @@ import pytest
 from daimon.core import workspace_settings as ws
 from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.authz import Action, Subject, authorize
+from daimon.core.stores.access_policy import (
+    PolicyMovedOn,
+    policy_base,
+    selfhosted_allowlist,
+    set_selfhosted_models,
+)
 from daimon.core.stores.domain import TenantRow, WebPersonRow
 from daimon.core.workspace_settings import SettingRefused
 from daimon.testing.factories import (
@@ -61,13 +67,23 @@ async def test_invokers_round_trip_and_an_empty_list_opens_the_workspace(
 ) -> None:
     tenant = await make_tenant(db_session)
     stored = await ws.set_invokers(
-        db_session, tenant_id=tenant.id, subject=ADMIN, platform="discord", user_ids=[DISCORD_ID]
+        db_session,
+        tenant_id=tenant.id,
+        subject=ADMIN,
+        platform="discord",
+        user_ids=[DISCORD_ID],
+        base=await policy_base(db_session, tenant_id=tenant.id),
     )
     assert stored == (DISCORD_ID,)
     assert (await ws.load_access(db_session, tenant_id=tenant.id)).invoker_user_ids == (DISCORD_ID,)
 
     stored = await ws.set_invokers(
-        db_session, tenant_id=tenant.id, subject=ADMIN, platform="discord", user_ids=[]
+        db_session,
+        tenant_id=tenant.id,
+        subject=ADMIN,
+        platform="discord",
+        user_ids=[],
+        base=await policy_base(db_session, tenant_id=tenant.id),
     )
     assert stored == ()
 
@@ -76,7 +92,12 @@ async def test_a_member_cannot_change_any_setting(db_session: AsyncSession) -> N
     tenant = await make_tenant(db_session)
     with pytest.raises(SettingRefused, match="admin"):
         await ws.set_invokers(
-            db_session, tenant_id=tenant.id, subject=MEMBER, platform="discord", user_ids=[]
+            db_session,
+            tenant_id=tenant.id,
+            subject=MEMBER,
+            platform="discord",
+            user_ids=[],
+            base=await policy_base(db_session, tenant_id=tenant.id),
         )
     with pytest.raises(SettingRefused, match="admin"):
         await ws.set_dm_memory_read_only(
@@ -146,7 +167,11 @@ async def test_the_allowlist_lists_a_person_by_every_id_they_run_as(
     await _person(db_session, tenant, name="Bo")
 
     named = await ws.set_invoker_people(
-        db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[ada.id]
+        db_session,
+        tenant_id=tenant.id,
+        subject=ADMIN,
+        person_ids=[ada.id],
+        base=await policy_base(db_session, tenant_id=tenant.id),
     )
 
     assert [p.display_name for p in named.people] == ["Ada"]
@@ -166,10 +191,15 @@ async def test_ids_of_people_the_web_app_lacks_survive_a_change(db_session: Asyn
         platform="discord",
         user_ids=[DISCORD_ID, str(ada.id)],
         trusted={str(ada.id)},
+        base=await policy_base(db_session, tenant_id=tenant.id),
     )
 
     named = await ws.set_invoker_people(
-        db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[bo.id]
+        db_session,
+        tenant_id=tenant.id,
+        subject=ADMIN,
+        person_ids=[bo.id],
+        base=await policy_base(db_session, tenant_id=tenant.id),
     )
 
     assert [p.display_name for p in named.people] == ["Bo"]
@@ -183,16 +213,36 @@ async def test_no_one_listed_means_everyone_and_none_picked_is_refused(
 ) -> None:
     tenant = await make_tenant(db_session)
     ada = await _person(db_session, tenant, name="Ada")
-    await ws.set_invoker_people(db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[ada.id])
+    await ws.set_invoker_people(
+        db_session,
+        tenant_id=tenant.id,
+        subject=ADMIN,
+        person_ids=[ada.id],
+        base=await policy_base(db_session, tenant_id=tenant.id),
+    )
 
     with pytest.raises(SettingRefused, match="at least one"):
-        await ws.set_invoker_people(db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[])
+        await ws.set_invoker_people(
+            db_session,
+            tenant_id=tenant.id,
+            subject=ADMIN,
+            person_ids=[],
+            base=await policy_base(db_session, tenant_id=tenant.id),
+        )
     with pytest.raises(SettingRefused, match="from this workspace"):
         await ws.set_invoker_people(
-            db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[uuid.uuid4()]
+            db_session,
+            tenant_id=tenant.id,
+            subject=ADMIN,
+            person_ids=[uuid.uuid4()],
+            base=await policy_base(db_session, tenant_id=tenant.id),
         )
     named = await ws.set_invoker_people(
-        db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=None
+        db_session,
+        tenant_id=tenant.id,
+        subject=ADMIN,
+        person_ids=None,
+        base=await policy_base(db_session, tenant_id=tenant.id),
     )
     assert not named.limited
 
@@ -202,8 +252,33 @@ async def test_a_person_of_another_workspace_cannot_be_listed(db_session: AsyncS
     stranger = await _person(db_session, other, name="Stranger")
     with pytest.raises(SettingRefused, match="from this workspace"):
         await ws.set_invoker_people(
-            db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[stranger.id]
+            db_session,
+            tenant_id=tenant.id,
+            subject=ADMIN,
+            person_ids=[stranger.id],
+            base=await policy_base(db_session, tenant_id=tenant.id),
         )
+
+
+async def test_a_list_made_from_an_older_policy_is_refused(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    ada = await _person(db_session, tenant, name="Ada")
+    bo = await _person(db_session, tenant, name="Bo")
+    read = await policy_base(db_session, tenant_id=tenant.id)
+    await ws.set_invoker_people(
+        db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[ada.id], base=read
+    )
+
+    with pytest.raises(PolicyMovedOn):
+        await ws.set_invoker_people(
+            db_session, tenant_id=tenant.id, subject=ADMIN, person_ids=[bo.id], base=read
+        )
+    with pytest.raises(PolicyMovedOn):
+        await set_selfhosted_models(db_session, tenant_id=tenant.id, patterns=("gw/*",), base=read)
+
+    named = await ws.load_invoker_people(db_session, tenant_id=tenant.id)
+    assert [p.display_name for p in named.people] == ["Ada"]
+    assert await selfhosted_allowlist(db_session, tenant_id=tenant.id) is None
 
 
 @pytest.mark.parametrize(("busy_tries", "saved"), [(2, True), (6, False)])
@@ -237,6 +312,7 @@ async def test_a_save_that_meets_a_short_fence_holder_tries_again(
             subject=ADMIN,
             platform="discord",
             user_ids=[DISCORD_ID],
+            base=await policy_base(db_session, tenant_id=tenant.id),
         )
         assert stored == (DISCORD_ID,)
         assert calls == busy_tries + 2  # the save, then the policy write re-asks
@@ -248,5 +324,6 @@ async def test_a_save_that_meets_a_short_fence_holder_tries_again(
                 subject=ADMIN,
                 platform="discord",
                 user_ids=[DISCORD_ID],
+                base=await policy_base(db_session, tenant_id=tenant.id),
             )
         assert calls == store.POLICY_LOCK_ATTEMPTS
