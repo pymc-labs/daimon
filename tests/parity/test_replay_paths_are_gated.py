@@ -21,6 +21,7 @@ _GATED = {
     ("bot", "_replay_missed_messages"),
     ("bot", "_remember_served_channels"),
     ("bot", "_list_served_guilds"),
+    ("bot", "_may_send"),
     ("app", "catch_up_graph_messages"),
     ("app", "handle_graph_message"),
     ("app", "_reclaim"),
@@ -28,6 +29,12 @@ _GATED = {
     ("message_lifecycle", "may_scan"),
     ("message_lifecycle", "replay"),
     ("app", "on_request"),
+}
+
+# Functions of the same file stem and name in another adapter, and why they need no check.
+_SAME_NAME_ONLY = {
+    ("discord", "message_lifecycle", "may_scan"): "sends nothing; each notice asks `_may_send`",
+    ("discord", "message_lifecycle", "replay"): "replays nothing; `_replay_missed_messages` does",
 }
 
 # What starts a replay: a call to one of these names, or `on_message(..., startup_replay=...)`.
@@ -87,7 +94,8 @@ def test_every_gated_path_calls_the_check() -> None:
     for path in _adapter_files():
         for fn in _functions(path):
             key = (path.stem, fn.name)
-            if key in _GATED:
+            app = path.relative_to(REPO_ROOT / "packages" / "adapters").parts[0]
+            if key in _GATED and (app, *key) not in _SAME_NAME_ONLY:
                 found.add(key)
                 if not _called(fn) & _CHECKS:
                     missing.append(f"{path.name}:{fn.name}")

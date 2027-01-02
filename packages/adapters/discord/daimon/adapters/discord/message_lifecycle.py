@@ -650,7 +650,7 @@ class DiscordMessages:
     def start_pass(self) -> None:
         """Run the pass from now on; a second call does nothing."""
         if self._loop_task is None and not self.stopping:
-            self._loop_task = asyncio.create_task(self._run_pass())
+            self._loop_task = asyncio.create_task(self._run_pass(), name="discord.message_pass")
 
     async def _run_pass(self) -> None:
         while not self.stopping:

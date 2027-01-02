@@ -63,6 +63,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .conftest import make_tenant
 from .discord_wire import wired
 from .harness import make_bot
+from .recorded_room import snowflake
 from .shared_fakes import make_channel_message as _make_channel_message
 from .shared_fakes import make_turn_deps as _make_turn_deps
 
@@ -1183,7 +1184,7 @@ class TestProtectedChannelNotice:
             message = _make_channel_message(channel_id=789, author_id=author_id)
             message.channel.category_id = None
         message.author.send = AsyncMock()
-        message.id = discord.utils.time_snowflake(datetime.now(UTC))  # a replay drops an old one
+        message.id = snowflake()  # a replay drops an old one
         return message
 
     @pytest.mark.parametrize("in_thread", [False, True], ids=["channel", "thread-under-it"])

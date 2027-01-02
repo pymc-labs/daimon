@@ -533,6 +533,7 @@ async def test_a_scan_that_waits_when_the_process_stops_reads_nothing_more(
         room.history_is(message)
         bot: Any = room.bot
         asked: list[int] = []
+        fetched: list[int] = []
         bot._connection._guilds[other.id] = other
 
         async def serves_now(guild_id: int) -> bool:
@@ -541,7 +542,8 @@ async def test_a_scan_that_waits_when_the_process_stops_reads_nothing_more(
                 bot.stop_intake()
             return guild_id == GUILD
 
-        async def fetch(_channel_id: int) -> Any:
+        async def fetch(channel_id: int) -> Any:
+            fetched.append(channel_id)
             bot.stop_intake()
             return message.channel
 
@@ -549,6 +551,7 @@ async def test_a_scan_that_waits_when_the_process_stops_reads_nothing_more(
         await _scan(room)
         message.channel.history.assert_not_called()
         assert asked == [GUILD]
+        assert len(fetched) == (1 if stops == "fetching the channel" else 0)
         assert await room.row(message) == (None if empty else (False, None, False, False))
 
 

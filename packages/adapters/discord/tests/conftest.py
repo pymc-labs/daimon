@@ -25,15 +25,16 @@ _xdist_enabled = False
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _end_audience_renewal() -> AsyncIterator[None]:  # pyright: ignore[reportUnusedFunction]
-    """A bot that got a ready or a resume renews room facts until its process ends. Tests
-    share one event loop, so end that loop with the test: it must not tick and log into a
-    later one."""
+async def _end_endless_loops() -> AsyncIterator[None]:  # pyright: ignore[reportUnusedFunction]
+    """A bot that got a ready or a resume renews room facts, and looks for messages nobody
+    ended, until its process ends. Tests share one event loop, so end those loops with the
+    test: they must not tick and log into a later one."""
     yield
     loops = [
         task
         for task in asyncio.all_tasks()
-        if task.get_name() == "discord.audience_renewal" and not task.done()
+        if task.get_name() in {"discord.audience_renewal", "discord.message_pass"}
+        and not task.done()
     ]
     for task in loops:
         task.cancel()
