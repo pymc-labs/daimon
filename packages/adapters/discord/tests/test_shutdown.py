@@ -272,6 +272,83 @@ async def test_a_signal_drains_a_running_bot_and_ends_a_waiting_one(
         assert events == (["release"] if phase == "acquisition_race" else [])
 
 
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize("way_out", ["an error", "a signal", "two signals"])
+async def test_the_message_record_is_closed_before_the_owner_key_goes_back(
+    db_nullpool_engine: AsyncEngine,
+    process_environment: int,
+    monkeypatch: pytest.MonkeyPatch,
+    way_out: str,
+    switch: str,
+) -> None:
+    """Also with the switch off: its pass finishes what a dead process left. Most errors reach
+    `main()` with the client still open, and no signal ever comes. The second signal arrives
+    while the pass closes."""
+    from daimon.adapters.discord import __main__ as entry
+
+    monkeypatch.setenv("DAIMON_FEATURES__DISCORD_MESSAGE_LIFECYCLE", switch)
+    bots: list[DaimonBot] = []
+    at_release: list[tuple[bool, bool]] = []
+    closed, real_close = asyncio.Event(), discord.Client.close
+
+    def signalled() -> None:
+        os.kill(os.getpid(), signal.SIGINT)
+
+    async def starts(bot: DaimonBot, _token: str, *, reconnect: bool = True) -> None:
+        bots.append(bot)
+        bot._messages.start_pass()
+        await asyncio.sleep(0)  # the loop runs from here on
+        if way_out == "an error":
+            raise RuntimeError("the gateway broke")
+        if way_out == "two signals":
+            message_pass = bot._messages.message_pass
+            real = message_pass.close
+
+            async def close_pass(*, within_s: float) -> Any:
+                stop_intake, seen = bot.stop_intake, asyncio.Event()
+
+                def second() -> None:
+                    stop_intake()
+                    seen.set()
+
+                bot.stop_intake = second  # type: ignore[method-assign]
+                signalled()
+                await seen.wait()
+                await asyncio.sleep(0)  # its drain has begun too
+                return await real(within_s=within_s)
+
+            message_pass.close = close_pass  # type: ignore[method-assign]
+        signalled()
+        await closed.wait()
+
+    async def close(bot: DaimonBot) -> None:
+        await real_close(bot)
+        closed.set()
+
+    def on_statement(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "pg_advisory_unlock" in statement and bots:
+            messages = bots[0]._messages
+            at_release.append((messages.message_pass.closed, not messages.loops()))
+
+    monkeypatch.setattr(discord.Client, "start", starts)
+    monkeypatch.setattr(discord.Client, "close", close)
+    sa_event.listen(Engine, "before_cursor_execute", on_statement)
+    try:
+        ends = (
+            pytest.raises(RuntimeError, match="the gateway broke")
+            if way_out == "an error"
+            else contextlib.nullcontext()
+        )
+        with ends:
+            await asyncio.wait_for(entry.main(), 10)
+    finally:
+        sa_event.remove(Engine, "before_cursor_execute", on_statement)
+    (bot,) = bots
+    assert bot._messages.mode == ("writer" if switch == "on" else "reader")
+    assert at_release and set(at_release) == {(True, True)}
+    assert bot.runtime.turn_deps.running_turns.shutting_down and bot.draining
+
+
 @pytest.mark.asyncio
 async def test_drain_awaits_inflight_then_closes(drain_poll) -> None:
     """_drain_and_close polls _processing until empty, then calls close().

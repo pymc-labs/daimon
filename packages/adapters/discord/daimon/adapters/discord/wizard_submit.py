@@ -93,6 +93,7 @@ from daimon.adapters.discord.provider_actions import (
     discord_provider_action_hook,
     provider_action_options,
 )
+from daimon.adapters.discord.request_guard import while_wanted
 from daimon.adapters.discord.thread_send import safe_thread_send
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.adapters.discord.turn_card_recovery import (
@@ -267,7 +268,14 @@ class WizardSubmitButton(
                     expected_updated_at=row.updated_at,
                     now=now,
                 )
+                if stopped := bot.draining:
+                    # Asked once more before the commit: a stop that began during the claim
+                    # must not spend the form either.
+                    await session.rollback()
 
+            if stopped:
+                await tell_presser(interaction, _DRAINING)
+                return
             if claimed is not None:
                 # The claim is the point of no return, so the turn it paid
                 # for is handed off IMMEDIATELY after it -- nothing that can
@@ -669,6 +677,7 @@ async def run_wizard_submit_turn_observed(
             turn_id: uuid.UUID, on_first_post: Callable[[discord.Message], Awaitable[None]]
         ) -> DiscordTurnLifecycle:
             return DiscordTurnLifecycle(
+                may_show_failure=bot.may_show_failure,
                 sessionmaker=bot.runtime.sessionmaker,
                 alert_webhook_url=bot.runtime.settings.ops.alert_webhook_url,
                 tenant_id=row.tenant_id,
@@ -713,15 +722,15 @@ async def run_wizard_submit_turn_observed(
         async def _end_card(text: str, *, title: str | None = None) -> None:
             """Collapse the card of a turn that never ran, and retire its intent."""
             current = lifecycle_holder[0]
-            if current.message_ref is not None:
-                if title is None:
+            with while_wanted(bot.may_show_failure):
+                if current.message_ref is None:
+                    await channel.send(view=notice_card(text, title=title))
+                elif title is None:
                     await current.end_card(text)
                 else:
                     await _edit_message(
                         current.message_ref, **card_edit(notice_card(text, title=title))
                     )
-            else:
-                await channel.send(view=notice_card(text, title=title))
             await retire_terminal_turn_card(
                 bot.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
@@ -797,6 +806,7 @@ async def run_wizard_submit_turn_observed(
 
         def _recovery_lifecycle(cancel_event: asyncio.Event) -> TurnLifecycle:
             new_lifecycle = DiscordTurnLifecycle(
+                may_show_failure=bot.may_show_failure,
                 sessionmaker=bot.runtime.sessionmaker,
                 alert_webhook_url=bot.runtime.settings.ops.alert_webhook_url,
                 tenant_id=row.tenant_id,
@@ -939,23 +949,25 @@ async def run_wizard_submit_turn_observed(
                 causes=backend_refusal_causes(exc),
             )
         finish_with_error(exc)
-        await _render_wizard_turn_error(
-            bot,
-            interaction,
-            tenant_id=row.tenant_id,
-            rid=rid,
-            exc=exc,
-            post_state=post_state,
-            end_card=end_refused_card,
-        )
+        with while_wanted(bot.may_show_failure):
+            await _render_wizard_turn_error(
+                bot,
+                interaction,
+                tenant_id=row.tenant_id,
+                rid=rid,
+                exc=exc,
+                post_state=post_state,
+                end_card=end_refused_card,
+            )
     except Exception as exc:
         # background-task adapter boundary (see module docstring); nothing above this task will
         # otherwise report the failure
         _log.exception("wizard_submit.turn_failed_unexpected", error=str(exc), short_id=row.id)
         finish_with_error(exc)
-        await _render_wizard_turn_error(
-            bot, interaction, tenant_id=row.tenant_id, rid=rid, exc=exc, post_state=post_state
-        )
+        with while_wanted(bot.may_show_failure):
+            await _render_wizard_turn_error(
+                bot, interaction, tenant_id=row.tenant_id, rid=rid, exc=exc, post_state=post_state
+            )
     finally:
         if ticket is not None:
             ticket.release()

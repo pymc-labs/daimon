@@ -6,15 +6,15 @@ The model has one message, two workers, one crash, one connection loss, and one 
 
 | Model action | Code source |
 | --- | --- |
-| `Restart`, `Replay`, `Gateway` | `packages/adapters/discord/daimon/adapters/discord/bot.py:1695,1782,2176` |
-| `Claim` | `packages/core/daimon/core/stores/discord_message_admissions.py:14-72`; `packages/core/daimon/core/stores/worker_ownership.py:36-42, 60-100` |
-| `Start` | `packages/adapters/discord/daimon/adapters/discord/bot.py:2451,2617`; `packages/core/daimon/core/stores/discord_message_admissions.py:75-96` |
-| `Crash` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:68-117`; `packages/core/daimon/core/stores/worker_ownership.py:60-100` |
-| `ConnectionLoss` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:130-146` (failed owner probe, lock may already be gone) |
-| `Recover` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:77-91,146-163` (check unexpired heartbeat before refreshing it) |
-| `RetryExpired` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:146-166` |
-| `Stop` | `packages/adapters/discord/daimon/adapters/discord/__main__.py:29-38`; `packages/adapters/discord/daimon/adapters/discord/bot.py:797-847` |
-| `GraceElapsed` | `packages/core/daimon/core/stores/worker_ownership.py:36-42, 60-100` (database clock and persisted heartbeat) |
+| `Restart`, `Replay`, `Gateway` | `packages/adapters/discord/daimon/adapters/discord/bot.py` (`on_ready`, `_replay_missed_messages`, `on_message`) |
+| `Claim` | `packages/core/daimon/core/stores/discord_message_admissions.py` (`claim_message`, `_may_claim`); `packages/core/daimon/core/stores/worker_ownership.py` (`alive`) |
+| `Start` | `packages/adapters/discord/daimon/adapters/discord/turn_card_recovery.py` (`post_initial_turn_card`); `packages/core/daimon/core/stores/discord_message_admissions.py` (`finish_messages`); with messages recorded, `packages/core/daimon/core/stores/message_endings.py` (`decide_at_card`) |
+| `Crash` | `packages/adapters/discord/daimon/adapters/discord/runtime.py` (`hold_worker_owner`); `packages/core/daimon/core/stores/worker_ownership.py` (`alive`) |
+| `ConnectionLoss` | `packages/adapters/discord/daimon/adapters/discord/runtime.py` (`hold_worker_owner.probe`: failed owner probe, lock may already be gone) |
+| `Recover` | `packages/adapters/discord/daimon/adapters/discord/runtime.py` (`hold_worker_owner.acquire`: check both unexpired heartbeats before refreshing them) |
+| `RetryExpired` | `packages/adapters/discord/daimon/adapters/discord/runtime.py` (`hold_worker_owner.guard`) |
+| `Stop` | `packages/adapters/discord/daimon/adapters/discord/__main__.py`; `packages/adapters/discord/daimon/adapters/discord/bot.py` (`_drain_and_close`) |
+| `GraceElapsed` | `packages/core/daimon/core/stores/worker_ownership.py` (`alive`: database clock and persisted heartbeat) |
 
 | Bound or assumption | Value and source |
 | --- | --- |

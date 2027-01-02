@@ -5639,6 +5639,17 @@ class DiscordMessageAdmission(Base):
     __table_args__ = (
         Index("ix_discord_admissions_activity", "tenant_id", "created_at"),
         Index("ix_discord_admissions_channel", "tenant_id", "channel_id", "created_at"),
+        # What the pass of `turn/message_endings.py` looks for, every 30 seconds.
+        Index(
+            "ix_discord_message_admissions_open",
+            "created_at",
+            "tenant_id",
+            "message_id",
+            postgresql_where=text(
+                "handled IS FALSE"
+                " OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'))"
+            ),
+        ),
     )
     tenant_id: Mapped[TenantPk]
     message_id: Mapped[str] = mapped_column(primary_key=True)
@@ -5649,6 +5660,15 @@ class DiscordMessageAdmission(Base):
     )
     handled: Mapped[FalseFlag]
     created_at: Mapped[TsNow]
+    # How the message ended and what is still owed for it: `stores/message_endings.py`.
+    # No check on `ending` and no foreign key on the offer: a later release may add a value,
+    # and an offer whose card was pruned must not look like one that was never made.
+    ending: Mapped[str | None]
+    decided_at: Mapped[datetime | None]
+    shown_at: Mapped[datetime | None]
+    offered_intent_id: Mapped[uuid.UUID | None]
+    pass_seen_at: Mapped[datetime | None]
+    picker_id: Mapped[uuid.UUID | None]
 
 
 class DiscordWorkerHeartbeat(Base):

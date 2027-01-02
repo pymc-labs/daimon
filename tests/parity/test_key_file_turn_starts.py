@@ -345,7 +345,7 @@ TABLE: dict[tuple[str, str, str], Row] = {
         "adapters/discord/daimon/adapters/discord/bot.py",
         "DaimonBot._queue_behind_inflight_turn",
         "offer_for_answer",
-    ): Row(1, frozenset(["same turn, already running"]), "Offers to a running reply."),
+    ): Row(2, frozenset(["same turn, already running"]), "Offers to a running reply."),
     (
         "adapters/discord/daimon/adapters/discord/bot.py",
         "DaimonBot._orchestrate_observed_guarded",

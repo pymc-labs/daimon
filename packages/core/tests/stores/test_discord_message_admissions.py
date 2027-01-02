@@ -46,11 +46,12 @@ async def test_two_startup_workers_admit_a_missed_message_once(
                     await session.commit()
                     return result
 
-            assert set(await asyncio.gather(worker(owner_key), worker(owner_key + 1))) == {
-                None,
-                MessageClaim.NEW,
-            }, "only the first claim is new"
-            await finish_messages(db_session, tenant_id=tenant.id, message_ids=("2",))
+            claims = await asyncio.gather(worker(owner_key), worker(owner_key + 1))
+            assert set(claims) == {None, MessageClaim.NEW}, "only the first claim is new"
+            winner = owner_key if claims[0] is MessageClaim.NEW else owner_key + 1
+            await finish_messages(
+                db_session, tenant_id=tenant.id, message_ids=("2",), owner_key=winner
+            )
             await db_session.commit()
         finally:
             await owner_a.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": owner_key})
@@ -108,7 +109,9 @@ async def test_pending_followup_is_reclaimed_only_after_its_process_exits(
         db_session, tenant_id=tenant.id, channel_id="1", message_id="2", owner_key=owner_key + 1
     )
     assert reclaimed is MessageClaim.RECLAIMED, "takeover keeps the original receipt's provenance"
-    await finish_messages(db_session, tenant_id=tenant.id, message_ids=("2",))
+    await finish_messages(
+        db_session, tenant_id=tenant.id, message_ids=("2",), owner_key=owner_key + 1
+    )
     await db_session.commit()
     assert not await claim_message(
         db_session, tenant_id=tenant.id, channel_id="1", message_id="2", owner_key=owner_key + 2
@@ -193,7 +196,7 @@ async def test_new_ledger_channel_does_not_use_an_answer_watermark_to_hide_misse
     assert await claim_message(
         db_session, tenant_id=tenant.id, channel_id="100", message_id="200", owner_key=11
     )
-    await finish_messages(db_session, tenant_id=tenant.id, message_ids=("200",))
+    await finish_messages(db_session, tenant_id=tenant.id, message_ids=("200",), owner_key=11)
     await db_session.execute(
         text("UPDATE discord_message_admissions SET created_at = :old WHERE tenant_id = :tenant"),
         {"old": datetime.now(UTC) - timedelta(minutes=20), "tenant": tenant.id},
@@ -212,7 +215,7 @@ async def test_retention_preserves_channel_boundary_recent_receipts_and_live_pen
     db_nullpool_engine: AsyncEngine,
 ) -> None:
     from daimon.core._models import DiscordMessageAdmission
-    from daimon.core.stores.discord_message_admissions import prune_old_messages
+    from daimon.core.stores.discord_message_admissions import Pruned, prune_old_messages
     from sqlalchemy import select, update
 
     tenant = await make_tenant(db_session)
@@ -245,14 +248,11 @@ async def test_retention_preserves_channel_boundary_recent_receipts_and_live_pen
                     .values(created_at=now - timedelta(minutes=age), handled=handled)
                 )
             await db_session.commit()
-            assert (
-                await prune_old_messages(
-                    db_session,
-                    tenant_id=tenant.id,
-                    cutoff=now - timedelta(minutes=60),
-                )
-                == 2
-            )
+            assert await prune_old_messages(
+                db_session,
+                tenant_id=tenant.id,
+                cutoff=now - timedelta(minutes=60),
+            ) == Pruned(deleted=2, debts=0, reopened=0)
             await db_session.commit()
             remaining = await db_session.scalars(
                 select(DiscordMessageAdmission.message_id).where(

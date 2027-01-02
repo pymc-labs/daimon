@@ -249,7 +249,7 @@ def test_recorded_responder_and_model_owner_are_read_by_id() -> None:
 
 
 OFFER_CALLS = {
-    "packages/adapters/discord/daimon/adapters/discord/bot.py": 1,
+    "packages/adapters/discord/daimon/adapters/discord/bot.py": 2,
     "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py": 1,
     "packages/adapters/slack/daimon/adapters/slack/app.py": 1,
     "packages/adapters/slack/daimon/adapters/slack/direct_messages.py": 1,

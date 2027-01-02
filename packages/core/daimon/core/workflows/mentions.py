@@ -83,10 +83,10 @@ class Mention:
         return {**place.ref(), **({"link": self.link} if self.link else {})}
 
 
-async def claim_mention(
-    sm: Sessions, settings: Settings, mention: Mention, links: WebAt, now: datetime
-) -> Claimed | None:
-    """The started run (or a redelivery's nothing to post), else None: ordinary chat."""
+async def _heard(
+    sm: Sessions, settings: Settings, mention: Mention
+) -> tuple[Mention, list[store.TriggerRow]] | None:
+    """The triggers that listen where `mention` was made, and the mention with its links."""
     features = await gate.features_at(sm, settings, mention.tenant_id, mention.channel_id)
     if features is None or not (features.enabled and features.mentions):
         return None
@@ -100,6 +100,41 @@ async def claim_mention(
     if mention.read_links is not None:
         link, thread_link = await mention.read_links()
         mention = replace(mention, link=link, thread_link=thread_link, read_links=None)
+    return mention, listening
+
+
+async def listens_for(sm: Sessions, settings: Settings, mention: Mention, now: datetime) -> bool:
+    """Whether a workflow listens for `mention`, whoever wrote it. Starts and records nothing.
+
+    For a process that is stopping: it leaves such a message alone. Its author is not looked
+    up, because only `claim_mention` may make a record of somebody new.
+    """
+    heard = await _heard(sm, settings, mention)
+    if heard is None:
+        return False
+    context = heard[0].context()
+    return any(_matches(trigger, context, now) for trigger in heard[1])
+
+
+async def claim_mention(
+    sm: Sessions,
+    settings: Settings,
+    mention: Mention,
+    links: WebAt,
+    now: datetime,
+    *,
+    may_start: Callable[[], bool] = lambda: True,
+) -> Claimed | None:
+    """The started run (or a redelivery's nothing to post), else None: ordinary chat.
+
+    `may_start` is asked before a new event is committed. On a no that event is taken back and
+    nothing is posted, and the mention is still a workflow's, not chat: a later delivery can
+    start it. The record of the person stays, and so does the note of a repeated delivery.
+    """
+    heard = await _heard(sm, settings, mention)
+    if heard is None:
+        return None
+    mention, listening = heard
     context = mention.context()
     async with sm.begin() as session:
         author = await get_or_create_platform_principal(
@@ -120,7 +155,9 @@ async def claim_mention(
                 break
     if winner is None:
         return None
-    started = await _start(sm, settings, winner, mention, author.account_id, now)
+    started = await _start(
+        sm, settings, winner, mention, author.account_id, now, may_start=may_start
+    )
     if not isinstance(started, uuid.UUID):
         return started
     card = await run_card_of(sm, started, links, mention.channel_id, mention.thread_id)
@@ -148,6 +185,8 @@ async def _start(
     mention: Mention,
     author: uuid.UUID,
     now: datetime,
+    *,
+    may_start: Callable[[], bool],
 ) -> uuid.UUID | Claimed | None:
     """Record the event, then start it as the starts loop would; a held key or a refusal
     marks it skipped and leaves the message to chat; a refusal is answered."""
@@ -161,6 +200,9 @@ async def _start(
             verified=True,
             payload={**mention.context(), "origin": mention.origin(), "run_as": str(author)},
         )
+        if first is None and not may_start():
+            await session.rollback()
+            return Claimed()
     if first is not None:
         return Claimed() if first.status in ("accepted", "started") else None
     async with sm.begin() as session:
