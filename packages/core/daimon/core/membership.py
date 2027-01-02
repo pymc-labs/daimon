@@ -90,6 +90,11 @@ class CachedMembershipResolver:
             if key[1] == guild_id:
                 self.invalidate(*key)
 
+    def clear(self) -> None:
+        """Forget everyone: events that would have said otherwise may have been missed."""
+        self._cache.clear()
+        self._flights.clear()
+
     def observe(self, tenant_id: UUID, guild_id: str, user_id: str, facts: Membership) -> None:
         """Record a timestamped gateway event, never an untimestamped SDK cache hit."""
         self._sweep()

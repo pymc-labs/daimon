@@ -7,6 +7,7 @@ attributes its tests read, and a superset would change truthiness branches.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from unittest.mock import MagicMock
 
@@ -17,6 +18,7 @@ from daimon.core.config import TurnQueueSettings
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_queue import TurnQueue
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.settings_mock import with_open_workspace_list
 from daimon.testing.turn_fakes import deps_for
 
@@ -60,3 +62,16 @@ def make_bot(runtime: DiscordRuntime) -> DaimonBot:
     bot._connection.user.id = 999  # pyright: ignore[reportPrivateUsage]
     bot._connection.user.mentioned_in = MagicMock(return_value=True)  # pyright: ignore[reportPrivateUsage]
     return bot
+
+
+async def arrives(bot: DaimonBot, message: discord.Message) -> None:
+    """The message comes in through the gateway's own door, and is handled to the end."""
+    bot.loop = asyncio.get_running_loop()
+    before = asyncio.all_tasks()
+    bot.dispatch("message", message)
+    handlers = [
+        task for task in asyncio.all_tasks() - before if task.get_name() == "discord.py: on_message"
+    ]
+    assert handlers, "nobody heard the message"
+    async with hang_limit("the message's handler"):
+        await asyncio.gather(*handlers)
