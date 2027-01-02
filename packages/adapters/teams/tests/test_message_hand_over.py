@@ -8,7 +8,7 @@ import dataclasses
 import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from daimon.adapters.teams import app as app_module
@@ -456,6 +456,8 @@ async def test_cancel_during_the_hand_over(sessions: Sessions, scripted: Turns, 
         ("group", "cut", "fails"),
         ("group", "cut", "hangs"),
         ("channel", "cut", "fails"),
+        ("channel", "cut", "fails, no Graph"),
+        ("group", "stuck", "lands"),
     ],
 )
 async def test_a_card_whose_id_was_not_stored_is_closed_at_the_next_start(
@@ -463,8 +465,10 @@ async def test_a_card_whose_id_was_not_stored_is_closed_at_the_next_start(
 ) -> None:
     """Teams took the card, and the turn ended before the card's id was stored. Where it cannot
     be stored after all, the next start finds a channel's card through Graph, and the sender in
-    a group chat is told by the pass. Never both."""
+    a group chat is told by the pass. Never both. A `stuck` turn outlives its cancel; where its
+    write lands it is a control."""
     record, storing, tries = app_module.record_turn_card_message, asyncio.Event(), list[int]()
+    over = asyncio.Event()
 
     async def records(*args: Any, **given: Any) -> bool:
         tries.append(1)
@@ -473,31 +477,42 @@ async def test_a_card_whose_id_was_not_stored_is_closed_at_the_next_start(
             if how == "lost":
                 teams.runtime.heartbeat.lost.set()
                 raise LOST
+            while how == "stuck" and not over.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await over.wait()
+        if over.is_set():
+            raise asyncio.CancelledError
         if len(tries) == 1 or write == "hangs":
             await asyncio.Event().wait()
-        if write == "fails":
+        if write.startswith("fails"):
             raise LOST
         return await record(*args, **given)
 
     sender, thread = FakeSender(), GROUP_CHAT_ID if kind == "group" else THREAD_ID
-    teams, asked = app(sessions, sender), ask(kind=kind, thread=thread)
+    graph = None if write == "fails, no Graph" else MagicMock(spec=ThreadReader)
+    teams, asked = app(sessions, sender, reader=graph), ask(kind=kind, thread=thread)
     with (
         patch.object(app_module, "record_turn_card_message", records),
         patch.object(app_module, "PASS_CLOSE_S", 2.0),  # the cut comes 1.5 s before its end
+        patch.object(app_module, "CANCEL_JOIN_S", 0.05 if how == "stuck" else 2.0),
     ):
-        teams.spawn(teams._admit(asked), name="teams.turn")
+        turn = teams.spawn(teams._admit(asked), name="teams.turn")
         async with hang_limit("the card"):
             await storing.wait()
         if how == "lost":
             await settle(teams)
-        await teams.drain(timeout=0.0)
+        try:
+            await teams.drain(timeout=0.0)
+        finally:
+            over.set()
+            await asyncio.wait({turn})
     assert len(tries) == 2 and len(sender.sent) == 1, "the card, and nothing about it"
-    swept = write == "lands" or kind == "channel"
+    swept = write == "lands" or (kind == "channel" and graph is not None)
     assert await row(sessions, asked) == (CARD if swept else OWED)
 
     await end(teams)
     later = FakeSender()
-    successor = app(sessions, later, reader=await _finds_the_card(sessions))
+    successor = app(sessions, later, reader=graph and await _finds_the_card(sessions))
     await successor._recover()
     await rounds(successor, 2)
     if swept:
@@ -508,6 +523,38 @@ async def test_a_card_whose_id_was_not_stored_is_closed_at_the_next_start(
         assert texts(later) == [FAILED_NOTICE]
     assert scripted.seen == [] and await _intents(sessions) == 1
     assert await row(sessions, asked) == (CARD if swept else TOLD)
+
+
+async def test_a_card_that_the_next_process_closed_is_not_told_about_too(
+    sessions: Sessions, scripted: Turns
+) -> None:
+    """Its id was stored and the answer to that lost, with this process. Nobody finds a group
+    chat's card but by its id, so the next process had it, and has closed the card."""
+    record, later, closed = app_module.record_turn_card_message, FakeSender(), list[int]()
+
+    async def records(session: AsyncSession, **given: Any) -> bool:
+        if closed:
+            return await record(session, **given)
+        closed.append(1)
+        assert await record(session, **given)
+        await session.commit()
+        await end(teams)
+        await app(sessions, later)._recover()
+        teams.runtime.heartbeat.lost.set()
+        raise LOST
+
+    sender = FakeSender()
+    teams, asked = app(sessions, sender), ask(kind="group", thread=GROUP_CHAT_ID)
+    with patch.object(app_module, "record_turn_card_message", records):
+        await teams._admit(asked)
+        await settle(teams)
+    await teams.drain(timeout=0.0)
+    await rounds(app(sessions, later), 2)
+
+    assert [(said.id, shown_text(said)) for said in later.activities] == [
+        ("m-1", INTERRUPTED_NOTICE)
+    ]
+    assert await row(sessions, asked) == CARD and len(sender.sent) == 1
 
 
 async def _finds_the_card(sessions: Sessions) -> ThreadReader:
@@ -581,7 +628,8 @@ async def test_a_turn_that_outlives_the_stop_is_recorded_before_it_ends(
                 async with hang_limit("the drain"):
                     await asyncio.wait({drain})
                 assert drain.cancelled()
-            assert not turn.done() and await row(sessions, asked) == OWED
+            assert turn.done() == (at == "commit"), "a turn in its post outlives every cancel"
+            assert await row(sessions, asked) == OWED
             assert teams._pass.closed and not teams._messages.held._tokens
         finally:  # also when this fails, or nothing would end the turn
             over.set()
@@ -593,6 +641,98 @@ async def test_a_turn_that_outlives_the_stop_is_recorded_before_it_ends(
     told = FakeSender()
     await rounds(app(sessions, told), 2)
     assert texts(told) == [FAILED_NOTICE] and await row(sessions, asked) == TOLD
+
+
+async def test_a_stop_that_is_given_up_cuts_the_turns_first(
+    sessions: Sessions, scripted: Turns
+) -> None:
+    """Teams takes the card only now. A turn that went on would store its id, and the next
+    start would close a card whose sender is told as well."""
+    posting, taken = asyncio.Event(), asyncio.Event()
+
+    async def gate(*_: Any) -> None:
+        posting.set()
+        await taken.wait()
+
+    sender = GatedSender(gate=gate)
+    teams, asked = app(sessions, sender), ask(kind="group", thread=GROUP_CHAT_ID)
+    turn = teams.spawn(teams._admit(asked), name="teams.turn")
+    async with hang_limit("the card"):
+        await posting.wait()
+    drain = asyncio.ensure_future(teams.drain(timeout=60))
+    await asyncio.sleep(0)
+    drain.cancel()
+    await asyncio.sleep(0)
+    taken.set()
+    async with hang_limit("the drain"):
+        await asyncio.wait({drain, turn})
+    assert await row(sessions, asked) == OWED
+
+    await end(teams)
+    later = FakeSender()
+    successor = app(sessions, later)
+    await successor._recover()
+    await rounds(successor, 2)
+    assert texts(later) == [FAILED_NOTICE] and await row(sessions, asked) == TOLD
+
+
+async def test_a_stop_given_up_as_a_turns_own_wait_runs_out_still_cuts_the_turn(
+    sessions: Sessions,
+) -> None:
+    """A wait inside a turn that runs out cancels the turn for a moment, and takes that back.
+    The stop must not take it for a cancel of its own."""
+    teams, loop, waits = app(sessions), asyncio.get_running_loop(), asyncio.Event()
+    limit = asyncio.timeout(None)
+
+    async def turn() -> None:
+        with contextlib.suppress(TimeoutError):
+            async with limit:
+                waits.set()
+                await asyncio.Event().wait()
+        await over.wait()  # the turn goes on after its wait
+
+    over, seen = asyncio.Event(), list[int]()
+    task = teams.spawn(turn(), name="teams.turn")
+    await waits.wait()
+    drain = asyncio.ensure_future(teams.drain(timeout=60))
+    await asyncio.sleep(0)
+    loop.call_soon(drain.cancel)
+    limit.reschedule(loop.time() - 1)  # runs out in the same step, after the drain's cancel
+    loop.call_soon(lambda: seen.append(task.cancelling()))
+    async with hang_limit("the drain"):
+        await asyncio.wait({drain})
+    assert seen == [1], "the turn's own wait had cancelled it, before the stop did"
+    await asyncio.sleep(0)
+    still_runs = not task.done()
+    over.set()
+    await asyncio.wait({task})
+    assert not still_runs and task.cancelled()
+    await end(teams)
+
+
+async def test_a_turn_that_the_stop_has_cancelled_is_not_cancelled_again(
+    sessions: Sessions,
+) -> None:
+    """A second cancel would cut what the turn still records. A control against the base."""
+    teams, over, cuts = app(sessions), asyncio.Event(), list[int]()
+
+    async def turn() -> None:
+        while not over.is_set():
+            try:
+                await over.wait()
+            except asyncio.CancelledError:
+                cuts.append(1)
+
+    task = teams.spawn(turn(), name="teams.turn")
+    await asyncio.sleep(0)
+    with patch.object(app_module, "CANCEL_JOIN_S", 0.05):
+        await teams.drain(timeout=0.0)
+    await asyncio.sleep(0)
+    still_runs = not task.done()
+    over.set()
+    await asyncio.wait({task})
+    assert still_runs and cuts == [1]
+    await end(teams)
 
 
 async def test_a_failure_still_being_recorded_is_recorded_before_the_stop_ends(

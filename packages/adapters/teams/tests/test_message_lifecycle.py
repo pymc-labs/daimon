@@ -211,6 +211,7 @@ async def test_workflow_goes_first(
 
     with (
         patch.object(app_module.workflow_asks, "claim_inbound", no_ask),
+        patch.object(app_module.workflow_cards, "listens_for", AsyncMock(return_value=True)),
         patch.object(app_module.workflow_cards, "claim_mention", starts),
     ):
         await (teams._answer_or_admit(asked) if way == "live" else _graph(teams, asked))
@@ -254,13 +255,13 @@ async def test_row_read_fails(
             await asyncio.Event().wait()
         raise LOST
 
-    found: list[bool] = []
+    found: list[bool | None] = []
     with patch.object(TeamsAdmissions, "exists", exists):
         with patch.object(app_module, "CALL_S", 0.01 if how == "hangs" else 5.0):
             found.append(await teams._has_row(ask()))
         with patch.object(TeamsApp, "_has_row", AsyncMock(return_value=found[0])):
             await teams._answer_or_admit(ask())
-    assert found == [False]
+    assert found == [None]
     await settle(teams)
 
     assert workflows == ["ask", "mention"]
