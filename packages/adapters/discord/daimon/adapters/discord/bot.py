@@ -449,6 +449,9 @@ _DRAIN_CARD_EDITS_S: float = 5.0
 _DRAIN_NOTICES_S: float = 10.0
 #: One more try of a claim whose answer was lost.
 _CLAIM_AGAIN_S: float = 5.0
+#: Each of the two reads before a notice nobody will try again. Together well under the
+#: notice's own limit: what is left of that is Discord's.
+_MAY_SEND_ONCE_S: float = 1.5
 #: Loading the files of a message that is offered to the running reply, all of them together.
 _OFFER_FILES_S: float = 60.0
 
@@ -4187,23 +4190,12 @@ class DaimonBot(commands.Bot):
         sent_at = discord.utils.snowflake_time(message.id)
         return datetime.now(UTC) - sent_at > MESSAGE_LEDGER_HORIZON
 
-    async def _routed_as_chat(self, message: discord.Message, guild_id: int) -> bool | None:
+    async def _routed_as_chat(self, message: discord.Message, guild_id: int) -> bool:
         """Whether an earlier delivery of the message went on as chat: then no workflow may
-        take this one. Only a message no workflow took ever gets a row. None when that
-        cannot be read."""
+        take this one. Only a message no workflow took ever gets a row."""
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
-        try:
-            async with self.runtime.sessionmaker() as session:
-                return await routed_as_chat(
-                    session, tenant_id=tenant_id, message_id=str(message.id)
-                )
-        except Exception:
-            log.warning(
-                "discord.admission.look_failed",
-                message_id=str(message.id),
-                exc_info=True,
-            )
-            return None
+        async with self.runtime.sessionmaker() as session:
+            return await routed_as_chat(session, tenant_id=tenant_id, message_id=str(message.id))
 
     async def _workflow_would_take(self, message: discord.Message, *, mentioned: bool) -> bool:
         """For a process that is stopping: whether the message is a workflow's. It starts none,
@@ -4285,7 +4277,8 @@ class DaimonBot(commands.Bot):
             only kept for so long. A message that just arrived is never too old."""
             return (startup_replay or edited) and self._too_old(message)
 
-        routed: bool | None = False
+        routed = False
+        unread: Exception | None = None
         if (
             recorded
             and not storing
@@ -4305,19 +4298,28 @@ class DaimonBot(commands.Bot):
                 )
             )
         ):
-            routed = await self._routed_as_chat(message, message.guild.id)
-            if routed is None and (startup_replay or edited):
-                # It may have run before, as chat or as a workflow's. A row it has is
-                # finished by the pass or the next scan.
-                log.info("discord.admission.delivery_dropped", message_id=str(message.id))
-                return
-            # A live mention is most likely new, and goes on: its claim decides.
+            try:
+                routed = await self._routed_as_chat(message, message.guild.id)
+            except Exception as exc:
+                log.warning(
+                    "discord.admission.look_failed", message_id=str(message.id), exc_info=True
+                )
+                if startup_replay:
+                    # It may have run before, as chat or as a workflow's. A row it has is
+                    # finished by the pass or the next scan.
+                    return
+                if edited:
+                    # It may have run before too, and an edit comes only once: it starts
+                    # nothing, and its sender is told further down.
+                    unread = exc
+                # A live mention is most likely new, and goes on: its claim decides.
         if too_old() or (recorded and only_drops()):
             return
         if (
             not startup_replay
             and not resume_admitted
             and not routed
+            and unread is None
             and not storing
             and not isinstance(message, ButtonMessage)
             and message.guild is not None
@@ -4355,6 +4357,7 @@ class DaimonBot(commands.Bot):
             bot_mentioned
             and not resume_admitted
             and not routed
+            and unread is None
             and not storing
             and not isinstance(message, ButtonMessage)
             and await workflow_cards.claim_mention(
@@ -4449,7 +4452,7 @@ class DaimonBot(commands.Bot):
         ):
             # Not a mention. The only other way a message starts a turn is
             # organic thread participation, which has its own gates.
-            if not (startup_replay or storing) and is_participation_candidate(
+            if not (startup_replay or storing or unread is not None) and is_participation_candidate(
                 # No Discord settings block means no bot to follow anything.
                 may_turn_on=may_turn_on(self.runtime.settings, "participation", "discord"),
                 author_is_bot=message.author.bot,
@@ -4527,7 +4530,13 @@ class DaimonBot(commands.Bot):
             )
 
         try:
+            if unread is not None:
+                raise unread  # reported and told like every other failure before a claim
             tr: TenantRow | None = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
+            if recorded and AllowedWorkspaces.of(self.runtime.settings).refuses_row(
+                "discord", guild_id, tr
+            ):
+                return  # read as a no: nothing that fails later may turn it into an answer
             needs_provisioning = tr is None or tr.archived_at is not None
             if recorded and (only_drops() or (needs_provisioning and storing)):
                 return
@@ -5251,17 +5260,31 @@ class DaimonBot(commands.Bot):
         self, tenant_id: uuid.UUID, place: object, message_id: str
     ) -> Permission:
         """`_may_send` for a notice that is sent now or never, often while the database is away.
-        What cannot be read counts as open, as it did when the message arrived. A server that
-        was read as not served hears nothing."""
+
+        What was read as a no stays a no, confirmed or not. Only what nobody could read, or not
+        in time, counts as open, as it did when the message arrived.
+        """
         guild = self._served().get(tenant_id)
         if guild is None:
             return "no"
-        if self._needs_gate(guild.id) and await self._read_guild_served(guild.id) is False:
-            return "no"
-        rule = await self._rule_on(guild, place, message_id)
-        return "yes" if rule == "unknown" else rule
 
-    async def _rule_on(self, guild: discord.Guild, place: object, message_id: str) -> Permission:
+        async def in_time[T](read: Coroutine[Any, Any, T]) -> T | None:
+            # A limit for each, so that one slow read leaves the other its chance to say no.
+            try:
+                return await within(_MAY_SEND_ONCE_S, read)
+            except Exception as error:
+                log.warning("discord.message.rule_unread", error_type=type(error).__name__)
+                return None
+
+        if self._needs_gate(guild.id) and await in_time(self._read_guild_served(guild.id)) is False:
+            return "no"
+        rule = await in_time(self._rule_on(guild, place, message_id, confirm=False))
+        return "no" if rule == "no" else "yes"
+
+    async def _rule_on(
+        self, guild: discord.Guild, place: object, message_id: str, *, confirm: bool = True
+    ) -> Permission:
+        """`confirm`: a "no" closes the message, so it must be more than a careful guess."""
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
         if not isinstance(place, discord.abc.Messageable):
             return "no"
@@ -5288,6 +5311,8 @@ class DaimonBot(commands.Bot):
         )
         if state is not ProtectionState.PROTECTED:
             return "yes" if state.may_post else "unknown"
+        if not confirm:
+            return "no"
         # It also says so when the category could not be read: a guess, and no reason to close.
         category_id, unresolved = await category()
         rule = await confirmed_protection(

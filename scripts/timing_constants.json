@@ -5,6 +5,7 @@
     "daimon.adapters.discord.bot._DRAIN_CLEANUP_S",
     "daimon.adapters.discord.bot._DRAIN_GRACE_S",
     "daimon.adapters.discord.bot._DRAIN_NOTICES_S",
+    "daimon.adapters.discord.bot._MAY_SEND_ONCE_S",
     "daimon.adapters.discord.bot._OFFER_FILES_S",
     "daimon.adapters.discord.commands.direct_messages._REMIND_SECONDS",
     "daimon.adapters.discord.confirm_click.HANDLER_TIMEOUT_S",

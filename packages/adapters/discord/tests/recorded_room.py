@@ -289,6 +289,20 @@ class Room:
 
             place.history = MagicMock(side_effect=read)
 
+    def edit_of(self, message: Any) -> Any:
+        """The gateway's event for an edit that made this message a mention."""
+        message.channel.fetch_message = AsyncMock(return_value=message)
+        event = MagicMock(spec=discord.RawMessageUpdateEvent)
+        event.message_id, event.channel_id = message.id, message.channel.id
+        event.guild_id, event.cached_message = GUILD, None
+        event.data = {
+            "edited_timestamp": datetime.now(UTC).isoformat(),
+            "author": {"id": str(message.author.id)},
+            "mentions": [{"id": "999"}],
+            "content": message.content,
+        }
+        return event
+
     def told(self, place: Any = None) -> list[str]:
         """Every notice and card sent there, in order."""
         return [words(call) for call in (place or self.channel).send.await_args_list]
