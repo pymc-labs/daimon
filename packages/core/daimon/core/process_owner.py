@@ -3,21 +3,24 @@
 One rule for every platform: the key and the heartbeat share a connection, a process that
 fell silent never comes back, and one that gave up is made to exit.
 
-The exit needs a running event loop. A bound in wall time, for a process that is paused or
-whose loop is blocked, takes a supervisor outside it. A lock ends with its connection as the
-server sees it: cut off by the network, it can outlast the grace, and nobody takes over
-before it is released.
+Noticing a loss needs a running event loop; the exit after it runs in a thread. A paused process
+is bounded only by a supervisor outside it. A lock ends with its connection as the server sees it:
+cut off by the network, it can outlast the grace, and nobody takes over before it is released.
+
+Any process that stops also comes to its end: `close_engine` waits for no silent connection,
+and `HardExit` ends what still hangs.
 """
 
 from __future__ import annotations
 
 import asyncio
 import math
-import os
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Literal
 
 import structlog
@@ -36,6 +39,9 @@ log = structlog.get_logger()
 # How long a task may take to end once its connection is cut. It has nothing left to wait for;
 # one that takes longer is logged and left behind, so that its caller still returns in time.
 CUT_TASK_WAIT_S = 1
+# How long an engine has to close. To close a pooled connection the driver waits, without a
+# limit of its own, until the server hangs up; over a network that went silent that never comes.
+ENGINE_CLOSE_S = 2.0
 
 
 @dataclass
@@ -62,7 +68,7 @@ class OwnerHeartbeat:
         return not self.lost.is_set() and self.silent_for(clock=clock) < within_s
 
 
-async def _ended(task: asyncio.Task[Any]) -> None:
+async def wait_for_end(task: asyncio.Task[Any]) -> None:
     """Wait for a task whose connection is cut: nothing it awaits is left to come.
 
     A caller cancelled meanwhile, again and again too, first waits to the end: what it cleans
@@ -106,8 +112,70 @@ async def _within[T](
         if not task.done():
             cut()
             task.cancel()
-            await _ended(task)
+            await wait_for_end(task)
     raise TimeoutError
+
+
+async def close_engine(engine: AsyncEngine, name: str, *, limit_s: float | None = None) -> None:
+    """Close an engine as its process ends, within `limit_s` or else `ENGINE_CLOSE_S`.
+
+    An engine that fails to close raises nothing: the process keeps the error or the exit code
+    that it ends with. What is still open then closes with the process.
+    """
+    limit = ENGINE_CLOSE_S if limit_s is None else limit_s
+    try:
+        await _within(limit, engine.dispose(), lambda: None, name=f"{name}-engine-close")
+    except TimeoutError:
+        log.warning("process_owner.engine_close_timed_out", engine=name)
+    except Exception:
+        log.warning("process_owner.engine_close_failed", engine=name, exc_info=True)
+
+
+def _in_a_thread(delay_s: float, work: Callable[[], object]) -> None:
+    timer = threading.Timer(delay_s, work)
+    timer.daemon = True  # It must not keep alive the process that it is there to end.
+    timer.start()
+
+
+@dataclass
+class HardExit:
+    """Ends a process that has begun to stop and does not come to its end.
+
+    The last resort, for work without a limit of its own. It runs in a thread: after `main`
+    Python still waits for the tasks and threads that are left, and the event loop's timers are
+    gone by then. Nothing cancels it, and it ends with the process. Without `exit_process` it
+    does nothing: only a service's own start hands in the real one.
+    """
+
+    exit_process: Callable[[int], object] | None = None
+    limit_s: float = OWNER_HARD_EXIT_S
+    later: Callable[[float, Callable[[], object]], object] = _in_a_thread
+    _ends_at: float = math.inf
+
+    def begin(self, limit_s: float | None = None) -> None:
+        """The process stops from now on. Said again, this only ever brings the end forward."""
+        limit = self.limit_s if limit_s is None else limit_s
+        ends_at = time.monotonic() + limit
+        if self.exit_process is None or ends_at >= self._ends_at:
+            return
+        self._ends_at = ends_at
+        self.later(limit, partial(self.exit_process, 1))
+        # After the timer: a log whose reader hangs blocks, and one whose reader is gone raises.
+        with suppress(Exception):
+            log.info("process_owner.stop_began", limit_s=limit)
+
+    def now(self) -> None:
+        """The process ends here, whatever it still runs."""
+        if self.exit_process is not None:
+            self.exit_process(1)
+
+    @asynccontextmanager
+    async def leaving(self) -> AsyncIterator[None]:
+        """However the block is left, by an error too, the process stops from there on."""
+        try:
+            yield
+        finally:
+            self.begin()
 
 
 @dataclass
@@ -160,7 +228,7 @@ class OwnerConnection:
         self.cut()
         connection, self._connection, self._driver = self._connection, None, None
         if connection is not None:
-            await _ended(asyncio.create_task(_release(connection), name="owner-key-release"))
+            await wait_for_end(asyncio.create_task(_release(connection), name="owner-key-release"))
 
     async def close(self) -> None:
         """Give the connection back to the pool, for good: never `open` this handle again (a
@@ -266,12 +334,12 @@ async def hold_owner_key(
     *,
     give_up_s: float,
     silent_for_s: float,
+    hard_exit: HardExit,
     start_s: float = OWNER_RETRY_BUDGET_S,
     interval_s: float = OWNER_PROBE_INTERVAL_S,
     beat_s: float = OWNER_PROBE_TIMEOUT_S,
     stop_s: float = OWNER_PROBE_TIMEOUT_S,
     hard_exit_s: float = OWNER_HARD_EXIT_S,
-    exit_process: Callable[[int], object] = os._exit,
     clock: Callable[[], float] = time.monotonic,
 ) -> AsyncIterator[OwnerHeartbeat]:
     """Hold `owner_key` as a session advisory lock and beat on the same connection, for life.
@@ -290,9 +358,9 @@ async def hold_owner_key(
     run it. Others then see this process alive for the grace after it, and leave what it had
     waiting for that long.
 
-    From the moment of a loss the process has `hard_exit_s` left, whatever it is doing:
-    `exit_process` is set then and never cancelled, because a shutdown can wait on work
-    that has no limit of its own, and must not run on beside its successor. A clean exit
+    From the moment of a loss the process has `hard_exit_s` left at most, whatever it is doing:
+    its `hard_exit` begins then, because a shutdown can wait on work that has no limit of its
+    own, and must not run on beside its successor. A clean exit
     marks the process stopped, so that a successor need not wait out the grace. All of
     the exit, a beat still running included, has `stop_s`: past that the connection is cut,
     and unless the stop had reached the server a successor does wait.
@@ -339,9 +407,10 @@ async def hold_owner_key(
             return await beat_worker(session, owner_key=owner_key, silent_for_s=silent_for_s)
 
     def lose(reason: str) -> None:
-        asyncio.get_running_loop().call_later(hard_exit_s, exit_process, 1)
-        log.error(f"{platform}.owner_key.expired", reason=reason)
         heartbeat.lost.set()
+        hard_exit.begin(hard_exit_s)
+        with suppress(Exception):
+            log.error(f"{platform}.owner_key.expired", reason=reason)
 
     async def watch() -> None:
         while True:
@@ -397,7 +466,7 @@ async def hold_owner_key(
             watcher.cancel()
             line.cut()
             try:
-                await _ended(watcher)
+                await wait_for_end(watcher)
             finally:
                 await line.drop()
 

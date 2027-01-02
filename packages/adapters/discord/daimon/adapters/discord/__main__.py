@@ -18,6 +18,7 @@ from daimon.core.door_registration import door_declaration_digests
 from daimon.core.health import start_liveness_responder
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.observability import init_sentry
+from daimon.core.process_owner import HardExit
 from daimon.core.runtime_health import runtime_health
 from daimon.core.stores import audience_facts as audience_store
 from daimon.core.stores import workspace_members as members_store
@@ -34,16 +35,15 @@ log = structlog.get_logger()
 GATEWAY_CLOSE_WAIT_S = 30
 
 
-async def drain_on_owner_loss(bot: DaimonBot) -> None:
+async def drain_on_owner_loss(bot: DaimonBot, hard_exit: HardExit) -> None:
     await bot.runtime.ownership_lost.wait()
-    deadline = asyncio.get_running_loop().call_later(OWNER_HARD_EXIT_S, os._exit, 1)
+    hard_exit.begin(OWNER_HARD_EXIT_S)  # the message pass can notice a loss before the guard
     try:
         await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]  # entrypoint owns shutdown
     finally:
         # Cancellation cleanup can leave a task running after close(). The
         # heartbeat grace includes this hard exit deadline.
-        deadline.cancel()
-        os._exit(1)
+        hard_exit.now()
 
 
 async def connect_gateway(bot: DaimonBot, token: str) -> None:
@@ -145,22 +145,25 @@ async def _gateway_closed(bot: DaimonBot) -> bool:
     return not bot.runtime.ownership_lost.is_set()
 
 
-async def idle(health_port: int = 8081) -> None:
+async def idle(hard_exit: HardExit, health_port: int = 8081) -> None:
     """Stay up without a bot, answering the health check, until stopped. An exit, even a
     clean one, is restarted for ever by the compose file, which always starts this service."""
     stopped = asyncio.Event()
-    async with await start_liveness_responder(health_port):
+    # Left first: the port waits for a health check that is still open, without a limit.
+    async with await start_liveness_responder(health_port), hard_exit.leaving():
         # As a container's first process it ignores a SIGTERM it does not handle.
         with contextlib.suppress(NotImplementedError):
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
         await stopped.wait()
 
 
-async def main() -> None:
+async def main(*, hard_exit: HardExit | None = None) -> None:
+    """Serve until told to stop. `hard_exit` ends the process when a stop hangs."""
+    hard_exit = hard_exit or HardExit()
     settings = load_settings()
     if settings.discord is None:
         log.info("discord adapter disabled", reason="no bot token")
-        await idle()
+        await idle(hard_exit)
         return
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.
@@ -179,7 +182,7 @@ async def main() -> None:
             "dm.env_policies_set",
             hint="stored access now decides; run `daimon dm import-policies` to move these",
         )
-    async with build_runtime(settings) as runtime:
+    async with hard_exit.leaving(), build_runtime(settings, hard_exit=hard_exit) as runtime:
         intents = discord.Intents.default()
         intents.message_content = True
         # Privileged: the member lists web access follows (member_sync). Dropped at
@@ -190,16 +193,22 @@ async def main() -> None:
         loop = asyncio.get_running_loop()
         stop, started = asyncio.Event(), asyncio.Event()
 
+        def on_signal() -> None:
+            hard_exit.begin()
+            stop_on_signal(bot, stop, started)
+
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, stop_on_signal, bot, stop, started)
+                loop.add_signal_handler(sig, on_signal)
         # OB-3 liveness responder on the loop asyncio.run() created (co-location is
         # the property that a hung loop fails the probe and Fly restarts us).
         health_server = await start_liveness_responder(settings.discord.health_port)
         # Staging test infrastructure; None unless switched on on a staging host.
         confirm_click_server = await start_confirm_click_server(bot, settings)
         log.info("starting_discord_bot")
-        owner_drain = asyncio.create_task(drain_on_owner_loss(bot), name="discord.owner_loss_drain")
+        owner_drain = asyncio.create_task(
+            drain_on_owner_loss(bot, hard_exit), name="discord.owner_loss_drain"
+        )
         try:
             async with runtime_health(
                 "discord",
@@ -214,6 +223,7 @@ async def main() -> None:
                     started=started,
                 )
         finally:
+            hard_exit.begin()  # an error came without a signal, and the steps below can hang
             owner_drain.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await owner_drain
@@ -228,7 +238,7 @@ async def main() -> None:
 
 
 def run() -> None:
-    asyncio.run(main())
+    asyncio.run(main(hard_exit=HardExit(os._exit)))
 
 
 if __name__ == "__main__":

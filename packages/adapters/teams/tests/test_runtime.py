@@ -22,7 +22,7 @@ from daimon.core.channel_budget_notice import spawn_budget_notice
 from daimon.core.config import load_settings
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.process_owner import hold_owner_key
+from daimon.core.process_owner import HardExit, hold_owner_key
 from daimon.core.scope import DeploymentDefault
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.deps import build_turn_deps
@@ -144,17 +144,16 @@ async def test_a_teams_process_gives_up_after_140_seconds_without_a_beat(
     goes_on: bool,
 ) -> None:
     now = [1000.0]
-    exits: list[int] = []
+    limits: list[float] = []
     async with build_runtime(
         load_settings(_env_file=None),
         make_engine=lambda *_, **__: sibling_nullpool_engine(db_nullpool_engine),
         hold_key=functools.partial(
             hold_owner_key,
             interval_s=0.01,
-            hard_exit_s=0,
-            exit_process=exits.append,
             clock=lambda: now[0],
         ),
+        hard_exit=HardExit(pytest.fail, later=lambda after, _: limits.append(after)),
     ) as runtime:
         registry = _Registry(db_nullpool_engine, runtime.owner_key)
         if judge == "database":
@@ -171,6 +170,7 @@ async def test_a_teams_process_gives_up_after_140_seconds_without_a_beat(
         else:
             async with hang_limit("the loss"):
                 await runtime.heartbeat.lost.wait()
+        assert limits == ([] if goes_on else [100])
 
 
 async def test_a_writers_cleanup_gives_every_step_time() -> None:

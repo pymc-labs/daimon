@@ -21,7 +21,7 @@ from daimon.adapters.discord.__main__ import connect_gateway, start_when_leased
 from daimon.adapters.discord.runtime import DiscordRuntime, hold_worker_owner
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import McpSettings
-from daimon.core.process_owner import OwnerConnection
+from daimon.core.process_owner import HardExit, OwnerConnection
 from daimon.core.stores import audience_facts as audience_store
 from daimon.core.stores import discord_gateway_lease
 from daimon.core.stores import workspace_members as members_store
@@ -75,6 +75,7 @@ async def _process(engine: AsyncEngine, lock_key: int, **kwargs: Any):
         engine,
         owner_key=owner_key,
         ownership_lost=lost,
+        hard_exit=HardExit(),
         gateway_lock_key=lock_key,
         **kwargs,
     ) as lease:
