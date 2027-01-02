@@ -63,8 +63,10 @@ def _bot(sm: async_sessionmaker[AsyncSession], listed: tuple[str, ...] | None) -
 async def _load_cogs(bot: DaimonBot) -> None:
     await bot._async_setup_hook()  # pyright: ignore[reportPrivateUsage]  # as login does
     await bot.setup_hook()
-    for task in list(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+    tasks = list(bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+    for task in tasks:
         task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _the_events_the_bot_listens_to(bot: DaimonBot) -> set[str]:
@@ -427,7 +429,9 @@ async def test_what_ends_a_membership_counts_before_the_gate_answers(
     asked = AsyncMock(return_value=now)
     bot.membership_resolver = resolver = CachedMembershipResolver(asked)
     bot._audience_sync = MagicMock(spec=AudienceSync)  # pyright: ignore[reportPrivateUsage]
-    sessions = MagicMock(side_effect=ConnectionError("the database is away"))
+    away = ConnectionError("the database is away")
+    sessions = MagicMock(side_effect=away)
+    sessions.begin.side_effect = away
     bot.runtime = replace(bot.runtime, sessionmaker=sessions)
     at_once = partial(bot._invalidate_admission, pause=AsyncMock())  # pyright: ignore[reportPrivateUsage]
     bot._invalidate_admission = at_once  # pyright: ignore[reportPrivateUsage]
