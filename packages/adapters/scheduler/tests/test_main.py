@@ -6799,6 +6799,62 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
             await replacement.close()
 
 
+@pytest.mark.parametrize("once", [True, False])
+async def test_a_lost_lock_stops_the_process_before_it_is_logged(
+    receiver_startup, monkeypatch, once
+):
+    """The reader of the log can be what ended first: then a write hangs, or raises as here."""
+    startup = receiver_startup(missing=None if once else "jwt")
+    await _receiver_work(startup)
+    await _receiver_work(startup, 2)
+    limits, logged, marked, posts = [], [], [], []
+    hard_exit = HardExit(pytest.fail, limit_s=200, later=lambda after, _: limits.append(after))
+    sweep = scheduler_main.sweep_erasure
+    stopping = None
+
+    async def sweep_and_observe(*args, **kwargs):
+        nonlocal stopping
+        stopping = kwargs["stopping"]
+        return await sweep(*args, **kwargs)
+
+    async def exchange(*, body, **_kwargs):
+        posts.append(json.loads(body)["request_id"])
+        if len(posts) > 1:
+            startup.handlers[signal.SIGTERM]()
+            return _RECEIVER_PREVIEW
+        async with startup.engine.connect() as other:
+            assert await other.scalar(
+                text("""SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
+                        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                        AND classid = CAST(:upper AS oid) AND objid = CAST(:lower AS oid)"""),
+                {"upper": startup.key >> 32, "lower": startup.key & 0xFFFFFFFF},
+            )
+        return _RECEIVER_PREVIEW
+
+    def broken(_logger, _method, line):
+        if line["event"] not in ("scheduler.lock.lost", "scheduler.erasure_lock_lost"):
+            raise structlog.DropEvent
+        logged.append((line["event"], limits.copy(), stopping(), marked.copy()))
+        raise BrokenPipeError
+
+    monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: marked.append(True))
+    monkeypatch.setattr(scheduler_main, "sweep_erasure", sweep_and_observe)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    processors = structlog.get_config()["processors"]  # a bound logger holds this very list
+    was = processors.copy()
+    processors[:] = [broken]
+    try:
+        code = await startup.run(*(["--once"] if once else []), hard_exit=hard_exit)
+    finally:
+        processors[:] = was
+    assert code == 1 and posts == [_RECEIVER_REQUEST]
+    assert limits == [100]
+    assert logged[:2] == [
+        ("scheduler.erasure_lock_lost", [100], True, []),
+        ("scheduler.lock.lost", [100], True, []),
+    ], "stopped first, and not marked as a deploy's stop"
+
+
 @pytest.mark.parametrize("why", ["a signal", "once", "a taken port", "a lost lock"])
 async def test_a_process_whose_engines_never_close_still_ends(receiver_startup, monkeypatch, why):
     """It ends by itself, with its own exit code or error. The last resort of an ordinary stop

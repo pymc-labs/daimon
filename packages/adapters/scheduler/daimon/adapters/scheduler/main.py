@@ -345,13 +345,15 @@ class _SchedulerLock:
     def _lose(self, reason: str, error: Exception | None = None) -> _SchedulerLockLost:
         if not self.lost.is_set():
             self.lost.set()
-            log.error(
-                "scheduler.lock.lost",
-                reason=reason,
-                error_type=type(error).__name__ if error is not None else None,
-            )
             if self._on_lost is not None:
                 self._on_lost()
+            # Last: a log whose reader hangs blocks, and one whose reader is gone raises.
+            with contextlib.suppress(Exception):
+                log.error(
+                    "scheduler.lock.lost",
+                    reason=reason,
+                    error_type=type(error).__name__ if error is not None else None,
+                )
         return _SchedulerLockLost(reason)
 
     def require_live(self) -> asyncpg.Connection:
@@ -2041,11 +2043,13 @@ async def run(
 
         def on_lock_loss() -> None:
             hard_exit.begin(OWNER_HARD_EXIT_S)
-            if args.once or routine_error is not None:
-                log.error("scheduler.erasure_lock_lost")
-            on_signal()
+            # Not `on_signal`: a loss is a fault, and its log lines must not read as a deploy's.
+            stop_event.set()
             if stop_routines is not None:
                 stop_routines()
+            if args.once or routine_error is not None:
+                with contextlib.suppress(Exception):
+                    log.error("scheduler.erasure_lock_lost")
 
         lock_session = _SchedulerLock(lock_conn, key, on_lost=on_lock_loss)
         stack.push_async_callback(lock_session.release)
