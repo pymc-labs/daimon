@@ -1126,16 +1126,12 @@ async def test_the_stream_reconciles_only_on_an_ending_status(setup: Setup) -> N
     assert any(e.type == "session.turn_ended" for e in streamed), [e.type for e in streamed]
 
 
-#: Later than any stamp the turn's own send records, so the fresher read is applied.
-_STAMP = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0).isoformat()
-
-
-def _read_at_stamp(status: str, output_tokens: int) -> Object:
+def _read_at_stamp(status: str, output_tokens: int, *, stamp: str) -> Object:
     """A provider read whose `updated` is the same second as the one recorded."""
     return native(
         status=status,
-        created=_STAMP,
-        updated=_STAMP,
+        created=stamp,
+        updated=stamp,
         usage={
             "total_input_tokens": 10,
             "total_output_tokens": output_tokens,
@@ -1146,15 +1142,15 @@ def _read_at_stamp(status: str, output_tokens: int) -> Object:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stale",
+    ("status", "output_tokens"),
     [
-        pytest.param(_read_at_stamp("in_progress", 120), id="un-finalises"),
-        pytest.param(_read_at_stamp("completed", 100), id="lowers-usage"),
-        pytest.param(_read_at_stamp("in_progress", 200), id="re-opens-the-turn"),
+        pytest.param("in_progress", 120, id="un-finalises"),
+        pytest.param("completed", 100, id="lowers-usage"),
+        pytest.param("in_progress", 200, id="re-opens-the-turn"),
     ],
 )
 async def test_a_stale_read_with_an_equal_stamp_never_undoes_a_fresher_one(
-    setup: Setup, stale: Object
+    setup: Setup, status: str, output_tokens: int
 ) -> None:
     """#1557 review 1: provider reads run outside the records lock, so an older read can
     commit after a fresher one with the same seconds-precision stamp. It must never
@@ -1162,13 +1158,15 @@ async def test_a_stale_read_with_an_equal_stamp_never_undoes_a_fresher_one(
     ma, t, _, _, s, _ = setup
     t.responses.append(native(status="in_progress", steps=[], usage=None))
     await ma.events.send(SCOPE, s.ref, (MESSAGE,), key="first")
-    t.saved["i1"] = _read_at_stamp("completed", 120)
+    # Later than the turn's send so the fresher read is applied.
+    stamp = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0).isoformat()
+    t.saved["i1"] = _read_at_stamp("completed", 120, stamp=stamp)
     await ma.usage.reconcile(SCOPE, s.ref)
     fresher = await ma.usage.list(SCOPE, s.ref, page=PageRequest())
     assert fresher.data[-1].final and fresher.data[-1].output_tokens == 120
     assert (await ma.sessions.retrieve(SCOPE, s.ref)).state == "idle"
 
-    t.saved["i1"] = stale
+    t.saved["i1"] = _read_at_stamp(status, output_tokens, stamp=stamp)
     await ma.usage.reconcile(SCOPE, s.ref)
     assert await ma.usage.list(SCOPE, s.ref, page=PageRequest()) == fresher
     current = await ma.sessions.retrieve(SCOPE, s.ref)
