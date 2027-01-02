@@ -49,6 +49,7 @@ from .message_rows import (
     app,
     ask,
     end,
+    gone,
     idle,
     left_by,
     rounds,
@@ -189,15 +190,25 @@ async def test_words_stay_until_the_card(sessions: Sessions, scripted: Turns) ->
         await asyncio.Event().wait()
 
     with patch.object(app_module, "admit", admit):  # patch-ok: it dies inside the check
-        handling = asyncio.ensure_future(teams._admit(asked))
-        await waiting.wait()
-        assert await row(sessions, asked) == WAITING
-        await end(teams)
-        successor = app(sessions)
+        handling = teams.spawn(teams._admit(asked), name="teams.turn")
+        try:
+            async with hang_limit("the first turn to reach admission"):
+                await waiting.wait()
+            assert await row(sessions, asked) == WAITING
+        finally:
+            teams.runtime.heartbeat.lost.set()
+            handling.cancel()
+            async with hang_limit("the lost turn to end"):
+                await asyncio.wait({handling})
+            await gone(teams)
+    idle(teams)
+    await end(teams)
+    assert await row(sessions, asked) == WAITING
+    successor = app(sessions)
     await rounds(successor)
     assert scripted.given("alpha") == [["alpha"]]
-    handling.cancel()
-    await asyncio.wait({handling})
+    assert await row(sessions, asked) == CARD
+    idle(successor)
 
 
 @pytest.mark.parametrize("where", ["admission", "intent"])
