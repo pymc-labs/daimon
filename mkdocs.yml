@@ -29,6 +29,7 @@ nav:
   - Connect:
       - Discord restarts: discord-restarts.md
       - Slack: slack.md
+      - Recover Slack messages: slack-restarts.md
       - Microsoft Teams: teams.md
       - Teams restarts: teams-restarts.md
       - Web app: web.md

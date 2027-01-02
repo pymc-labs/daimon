@@ -8,6 +8,7 @@ agent's turns are real.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -15,6 +16,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import count
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -34,6 +37,7 @@ from daimon.adapters.slack.credential_submissions import run_env_credential_subm
 from daimon.adapters.slack.direct_messages import handle_direct_message
 from daimon.core import output_delivery
 from daimon.core.config import GithubAppSettings, McpSettings
+from daimon.core.continuity import private_chats
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.timers import TimerError, schedule_timer
 from daimon.core.continuity.wakes import enqueue_wake
@@ -76,10 +80,11 @@ from daimon.testing.sim.slack import SlackAPI
 from mux.errors import ProviderError, ScopeViolation
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import HttpUrl, SecretStr
+from slack_sdk.http_retry import async_handler, builtin_async_handlers
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
 
-from .conftest import shown_text
+from .conftest import CHAT_OK_PAYLOAD, shown_text
 from .credential_helpers import _EPHEMERAL_URL
 from .test_connection_cards import _CARD_TS, _TEAM, _USERS_INFO, ADMIN, MEMBER, Scene, _Private
 from .test_connection_cards import scene as scene
@@ -985,6 +990,68 @@ async def test_queued_work_runs_as_the_next_turn_of_the_direct_message(
     assert await chat.poll() == [ANSWER]
     [asked] = chat.rooms.asked()
     assert "fix the footer" in asked and await waiting(chat) == 0
+
+
+@pytest.mark.parametrize("reason", ["github_access_ready", "timer"])
+async def test_a_process_that_lost_its_messages_leaves_the_work_of_a_direct_message(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, reason: ContinuationReason
+) -> None:
+    chat = await _Private.of(scene)
+    await opened_by_itself(chat)  # A timer runs only there.
+    await queued(chat, reason)
+    messages = chat.app._messages  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(messages, "queue", object())  # It records how its messages end.
+    monkeypatch.setattr(messages, "still_ours", lambda: False)
+    assert await chat.poll() == [] and chat.rooms.asked() == []
+    assert await waiting(chat) == 1, "another process may take it at once"
+    monkeypatch.undo()
+    assert ANSWER in "\n".join(await chat.poll()) and await waiting(chat) == 0
+
+
+@pytest.mark.parametrize(
+    "when", ["the chat is read", "Slack puts the notice off", "the connection breaks"]
+)
+async def test_a_notice_in_a_direct_message_is_left_to_another_process_after_a_loss(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """The work goes back, and the other process says why it can't go on."""
+    chat = await _Private.of(scene)
+    await queued(chat, "github_access_ready", agent="agent_before")
+    messages = chat.app._messages  # pyright: ignore[reportPrivateUsage]
+    lost, reads, real = asyncio.Event(), count(1), private_chats.private_chat_over
+
+    async def over(*given: Any, **named: Any) -> Any:
+        found = await real(*given, **named)
+        if next(reads) == 3:  # Before the decision, before the turn, and before the post.
+            lost.set()
+        return found
+
+    async def waits(_: float) -> None:
+        lost.set()
+
+    async def later(_url: object, **_: object) -> CallbackResult:
+        if when == "the connection breaks":
+            raise aiohttp.ServerDisconnectedError
+        body = {"ok": False, "error": "ratelimited"}
+        return CallbackResult(status=429, payload=body, headers={"Retry-After": "0"}, reason="No")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(messages, "queue", object())  # It records how its messages end.
+        broken.setattr(messages, "still_ours", lambda: not lost.is_set())
+        if when == "the chat is read":
+            broken.setattr(private_chats, "private_chat_over", over)  # patch-ok: a slow read
+        else:
+            scene.slack.answer_with("chat.postMessage", later)
+            # patch-ok: the seconds that Slack's client waits
+            for module in (builtin_async_handlers, async_handler):
+                broken.setattr(module, "asyncio", SimpleNamespace(sleep=waits))
+        sent = await chat.poll()
+    assert lost.is_set() and len(sent) == (0 if when == "the chat is read" else 1)
+    assert await ended(chat) == [("pending", None)]
+    scene.slack.answer("chat.postMessage", CHAT_OK_PAYLOAD)
+    [told] = await chat.poll()
+    assert told.startswith("Work here was queued for helper, but ")
+    assert await ended(chat) == [("skipped", "skip_target_changed")]
 
 
 async def test_queued_work_waits_for_the_reply_that_runs_and_then_runs_once(scene: Scene) -> None:

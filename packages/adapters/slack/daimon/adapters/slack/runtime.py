@@ -9,7 +9,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from secrets import randbits
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 import httpx
@@ -32,6 +32,7 @@ from daimon.core.db import (
 )
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.dm_debounce import DmBursts
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
@@ -196,6 +197,9 @@ class SlackRuntime:
     # This process, as others see it in the database; `hold_owner_key` makes it read as alive.
     owner_key: int = field(default_factory=lambda: randbits(63))
     heartbeat: OwnerHeartbeat = field(default_factory=OwnerHeartbeat)
+    # Whether this process records how its messages end (`message_lifecycle`), as it is
+    # registered. Read once: a registered key never changes its mode.
+    message_mode: Literal["reader", "writer"] = "reader"
     # Started by whoever first learns that the process must stop.
     stop_clock: StopClock = field(default_factory=StopClock)
 
@@ -368,6 +372,9 @@ async def build_runtime(
         resolver_cache = new_resolver_cache()
         billing_config = load_billing_config()
         owner_key = randbits(63)
+        message_mode: Literal["reader", "writer"] = (
+            "writer" if deployment_on(settings, "slack_message_lifecycle", "slack") else "reader"
+        )
         async with (
             # First in, last out: nothing runs under an unregistered key, and others see
             # this process alive until everything below has ended.
@@ -375,7 +382,7 @@ async def build_runtime(
                 lock_engine,
                 owner_key,
                 "slack",
-                "reader",  # no switch yet makes a Slack process write the message record
+                message_mode,
                 give_up_s=OWNER_REVIVAL_LIMIT_S,
                 silent_for_s=OWNER_REVIVAL_LIMIT_S,
             ) as heartbeat,
@@ -435,6 +442,7 @@ async def build_runtime(
                     ),
                     owner_key=owner_key,
                     heartbeat=heartbeat,
+                    message_mode=message_mode,
                     stop_clock=stop,
                 )
             finally:

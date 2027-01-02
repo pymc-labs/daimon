@@ -28,7 +28,7 @@ import sys
 import time
 import uuid
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
@@ -89,6 +89,7 @@ from daimon.core.defaults.provisioning import teardown_slack_install
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.posted_controls import CardKind
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.purge import AccountPurgeResult
 from daimon.core.purge import purge_account as core_purge_account
 from daimon.core.scope import DeploymentDefault
@@ -98,6 +99,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.deps import build_turn_deps
+from daimon.testing.message_processes import register_process
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_leg import turn_leg
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -418,8 +420,9 @@ class SlackDriver:
         billing_config: object | None = None,
         mcp: McpSettings | None = None,
         thread_ts: str | None = None,
+        records: bool = False,
     ) -> list[str]:
-        """`thread_ts`, when given, targets an existing thread (e.g. a
+        """`records` is a process that records how its messages end. `thread_ts`, when given, targets an existing thread (e.g. a
         pre-seeded live `thread_sessions` row) instead of starting a fresh
         one -- the event's own `ts`/`event_ts` stay unique per dispatch
         (mirrors a real follow-up mention), only `thread_ts` is pinned so
@@ -441,6 +444,15 @@ class SlackDriver:
         runtime = self._make_runtime(
             sessionmaker, router, fernet_key=fernet_key, billing_config=billing_config, mcp=mcp
         )
+        if records:
+            async with sessionmaker.begin() as s:
+                owner = await register_process(s, platform="slack", mode="writer")
+            runtime = replace(
+                runtime,
+                owner_key=owner,
+                message_mode="writer",
+                heartbeat=OwnerHeartbeat(confirmed_at=time.monotonic()),
+            )
         app = SlackApp(runtime=runtime)
 
         event_ts = f"{time.time():.6f}"

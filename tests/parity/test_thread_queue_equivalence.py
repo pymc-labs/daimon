@@ -47,7 +47,7 @@ class Replay:
             _typed_stops=TypedStops(),
             user=SimpleNamespace(id=999),
             _deferred_dispatch={},
-            # Discord's record of messages: this is the process that keeps none.
+            # Discord's and Slack's record of messages: this is the process that keeps none.
             _messages=SimpleNamespace(queue=None),
             _inflight={},
             turn_queue=TurnQueue(

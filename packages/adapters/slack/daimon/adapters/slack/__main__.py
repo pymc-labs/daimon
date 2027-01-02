@@ -131,7 +131,7 @@ async def main(
             nonlocal draining
             runtime.stop_clock.begin()
             stop.set()
-            app.draining = True
+            app.begin_stop()
             if draining is None:
                 draining = asyncio.create_task(app.drain_and_close(client), name="slack.shutdown")
 
@@ -173,6 +173,8 @@ async def main(
             # Recovery must take its marker snapshot before any turn can
             # register a new active card. Event handlers wait on this task.
             app.start_orphan_recovery()
+            # Before the socket, whose connect can retry for ever: notices need none.
+            app.start_message_pass()
             await _unless_stopped(client.connect(), stop)
             if stopping():
                 return
@@ -233,6 +235,12 @@ async def main(
                 log.exception("slack.drain_failed")
                 raise
 
+        async def end_messages() -> None:
+            """Whatever became of the drain, a cancel included: the pass is closed before the
+            clients close and the owner key goes back. After a whole drain it already is."""
+            app.give_up()
+            await app.messages_ended()
+
         async def end_health() -> None:
             if health is not None and not health.done():
                 health.cancel()
@@ -252,7 +260,7 @@ async def main(
         )
         try:
             # In this order, whatever fails; the first error leaves `main`.
-            await finish_cleanup(serve, drain, end_health, close_responder)
+            await finish_cleanup(serve, drain, end_messages, end_health, close_responder)
         finally:
             stopper.cancel()
             await asyncio.wait({stopper})

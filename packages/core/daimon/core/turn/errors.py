@@ -293,7 +293,8 @@ class TurnNotStarted(DaimonError):
     """A turn that never got a turn slot: Stop while it waited, the queue's max
     wait, or a full queue (`daimon.core.turn.slots`). Raised for a continuation,
     so its dispatcher never settles work that did not run as delivered: it is
-    offered again after a capacity miss and settled not delivered after Stop."""
+    offered again after a capacity miss and settled not delivered after Stop. `owner_lost`:
+    the process lost its owner key before the work went to the provider; another offers it."""
 
     def __init__(self, result: str) -> None:
         super().__init__(f"turn not started: {result}")
@@ -301,8 +302,8 @@ class TurnNotStarted(DaimonError):
 
     @property
     def capacity(self) -> bool:
-        """The queue was full or the wait ran out: worth offering again."""
-        return self.result in ("queue_full", "timed_out")
+        """Nothing here was against the work itself: worth offering again."""
+        return self.result in ("queue_full", "timed_out", "owner_lost")
 
 
 class SessionBusyError(DaimonError):

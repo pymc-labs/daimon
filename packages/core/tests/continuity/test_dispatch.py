@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -127,6 +128,8 @@ async def _dispatch(
     latest: datetime | None = None,
     target_tenant: uuid.UUID | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    may_start: Callable[[], bool] | None = None,
+    notice_fails: Exception | None = None,
 ) -> tuple[list[str], list[str]]:
     """`target_tenant` owns the target agent: another tenant's means it is gone."""
     seeds: list[str] = []
@@ -138,6 +141,8 @@ async def _dispatch(
             raise run
 
     async def post_notice(text: str) -> None:
+        if notice_fails is not None:
+            raise notice_fails
         notices.append(text)
 
     async def latest_user_message_at(_row: TaskContinuationRow) -> RecentMessages:
@@ -154,8 +159,99 @@ async def _dispatch(
         latest_user_message_at=latest_user_message_at,
         dispatch_errors=(RuntimeError,),
         now=now,
+        may_start=may_start,
+        settle_before_notice=notice_fails is None,
     )
     return seeds, notices
+
+
+@pytest.mark.parametrize("kind", ["wake", "handoff"])
+@pytest.mark.parametrize("asked_before", [0, 1, 2, 3])
+async def test_a_process_that_may_start_nothing_gives_its_claim_back(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    asked_before: int,
+    kind: str,
+) -> None:
+    """It is asked at the claim, after the decision and at the start. After a no the row waits
+    unused for another process, and the next row is not looked at."""
+    due = datetime.now(UTC) - timedelta(seconds=1) if kind == "wake" else None
+    reason: ContinuationReason = "timer" if kind == "wake" else "task_handoff"
+    keys = [
+        await _queue(db_session_factory, caller, work, reason=reason, available_at=due)
+        for work in ("the first", "the second")
+    ]
+    answers = iter([True] * asked_before)
+    seeds, notices = await _dispatch(
+        db_session_factory, caller, may_start=lambda: next(answers, False)
+    )
+    rows = [await _row(db_session_factory, key) for key in keys]
+    assert notices == [] and len(seeds) == (1 if asked_before == 3 else 0)
+    first, second = rows
+    assert (second.status, second.attempts, second.lease_owner) == ("pending", 0, None)
+    if asked_before == 3:
+        assert first.status == "delivered"
+    else:
+        assert (first.status, first.attempts, first.lease_owner) == ("pending", 0, None)
+        assert first.started_at is None
+    seeds, _ = await _dispatch(db_session_factory, caller, may_start=lambda: True)
+    assert len(seeds) == (1 if asked_before == 3 else 2), "another process may use them at once"
+
+
+@pytest.mark.parametrize("why", ["nothing to do", "its agent is gone"])
+async def test_a_decision_against_a_run_is_not_kept_once_nothing_may_start(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    why: str,
+) -> None:
+    """Neither settled nor told: whoever runs it decides again."""
+    gone = why == "its agent is gone"
+    key = await _queue(db_session_factory, caller, "report it" if gone else None)
+    answers = iter([True])  # At the claim, and not after the decision.
+    did = await _dispatch(
+        db_session_factory,
+        caller,
+        target_tenant=uuid.uuid4() if gone else None,
+        may_start=lambda: next(answers, False),
+    )
+    assert did == ([], [])
+    row = await _row(db_session_factory, key)
+    assert (row.status, row.attempts, row.lease_owner) == ("pending", 0, None)
+
+
+@pytest.mark.parametrize("found", ["by the decision", "by the turn"])
+async def test_work_whose_notice_may_not_go_out_any_more_goes_back(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    found: str,
+) -> None:
+    """Also after its start: the turn did not run, and another process says why."""
+    due = datetime.now(UTC) - timedelta(seconds=1)
+    key = await _queue(db_session_factory, caller, "report it", reason="timer", available_at=due)
+    ways: dict[str, Any] = (
+        {"target_tenant": uuid.uuid4()}
+        if found == "by the decision"
+        else {"run": ResponderChanged(target_name="Ada", current_name="Bo")}
+    )
+    with pytest.raises(TurnNotStarted):
+        await _dispatch(
+            db_session_factory, caller, notice_fails=TurnNotStarted("owner_lost"), **ways
+        )
+    row = await _row(db_session_factory, key)
+    assert (row.status, row.attempts, row.lease_owner) == ("pending", 0, None)
+    assert row.started_at is None
+    _, notices = await _dispatch(db_session_factory, caller, **ways)
+    assert len(notices) == 1
+    assert await _status(db_session_factory, key) == ("skipped", "skip_target_changed")
+
+
+async def test_work_that_never_reached_its_provider_is_offered_again(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    due = datetime.now(UTC) - timedelta(seconds=1)
+    key = await _queue(db_session_factory, caller, "report it", reason="timer", available_at=due)
+    _, notices = await _dispatch(db_session_factory, caller, run=TurnNotStarted("owner_lost"))
+    assert notices == [] and await _status(db_session_factory, key) == ("pending", None)
 
 
 async def test_a_dispatched_wake_names_the_turn_it_starts(

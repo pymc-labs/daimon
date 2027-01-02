@@ -39,11 +39,12 @@ from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.room_spaces import put_room_in_space
-from daimon.testing.turn_fakes import run_prepared
+from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from structlog.testing import capture_logs
 
 from .test_action_time_races import _SPACE_ROOM, _mark_shared, give_writable_store, setup
 from .test_session_compat import make_snapshot
@@ -929,6 +930,53 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
         with pytest.raises(AdmissionDenied if change == "pin" else SessionBusyError):
             await run()
         assert not any(sid == "sess_1" for sid, _ in batches), (change, bodies, batches)
+
+
+@pytest.mark.parametrize("may", [True, False])
+async def test_a_caller_has_the_last_word_before_a_recovered_turn_is_sent(
+    db_session, db_committing_engine, may
+):
+    """After the replacement exists and the message was composed again."""
+    tenant, _, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-2", vault=True
+    )
+    reseeded, lifecycle = [], RecordingLifecycle()
+
+    class NotOurs(Exception):
+        pass
+
+    def before_start():
+        if reseeded and not may:
+            raise NotOurs
+
+    async def reseed():
+        reseeded.append(True)
+        return "reseeded member request"
+
+    async def run():
+        return await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-2",
+            reseed_user_message=reseed,
+            lifecycle=lifecycle,
+            recovery_lifecycle=_recovery_lifecycle,
+            before_start=before_start,
+        )
+
+    with capture_logs() as logs:
+        if may:
+            assert (await run()).recovered
+        else:
+            with pytest.raises(NotOurs):
+                await run()
+    # The lost session's failure was held back for the recovery, which did not fail.
+    assert lifecycle.terminal_failures == []
+    [finished] = [log for log in logs if log["event"] == "turn.finished"]
+    assert finished["reason"] == ("completed" if may else "unknown")
+    assert reseeded
+    assert any(sid == "sess_1" for sid, _ in batches) is may
 
 
 @pytest.mark.parametrize("change", ["pin", "seal"])

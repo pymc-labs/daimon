@@ -84,7 +84,11 @@ def _offers(node: ast.AST, source: str) -> list[ast.Call]:
     return _calls(node, "offer")
 
 
-@pytest.mark.parametrize(("source", "function"), ARRIVALS.items())
+# The same arrival where messages are recorded (`slack_message_lifecycle`).
+RECORDED = {"slack/daimon/adapters/slack/app.py": "_offer"}
+
+
+@pytest.mark.parametrize(("source", "function"), [*ARRIVALS.items(), *RECORDED.items()])
 def test_each_arrival_offers_the_message_to_the_running_reply(source: str, function: str) -> None:
     (found,) = [
         node
@@ -94,12 +98,17 @@ def test_each_arrival_offers_the_message_to_the_running_reply(source: str, funct
     assert _offers(found, source), f"{source}:{function} never offers a held message"
 
 
-@pytest.mark.parametrize(("source", "loader"), LOADERS.items())
-def test_each_chat_arrival_offers_a_messages_files_with_it(source: str, loader: str) -> None:
+@pytest.mark.parametrize(
+    ("source", "function", "loader"),
+    [(s, f, LOADERS[s]) for s, f in (*ARRIVALS.items(), *RECORDED.items()) if s in LOADERS],
+)
+def test_each_chat_arrival_offers_a_messages_files_with_it(
+    source: str, function: str, loader: str
+) -> None:
     (found,) = [
         node
         for node in ast.walk(_tree(ADAPTERS / source))
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == ARRIVALS[source]
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == function
     ]
     for call in _offers(found, source):
         names = {getattr(n, "attr", getattr(n, "id", None)) for n in ast.walk(call)}

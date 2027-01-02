@@ -112,6 +112,10 @@ class FakeSlackWebClient:
             self._forget(method), payload=payload, content_type=content_type, repeat=True
         )
 
+    def answer_with(self, method: str, answers: Callable[..., Awaitable[CallbackResult]]) -> None:
+        """Every call of `method` is answered by `answers`."""
+        self.mock.post(self._forget(method), callback=answers, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+
     def hold_post_answers(self) -> asyncio.Event:
         """Answer `chat.postMessage` only once the returned event is set.
 

@@ -213,11 +213,13 @@ async def claim_wake(
     *,
     idempotency_key: uuid.UUID,
     now: datetime,
+    may_start: Callable[[], bool] | None = None,
 ) -> WakeClaim | None:
     """Claim a due row, or take over an expired unstarted claim; None if neither.
 
     Each call gets its own transaction and a fresh owner, so two dispatchers —
-    in one process or two — race on the row lock and exactly one wins.
+    in one process or two — race on the row lock and exactly one wins. `may_start` is asked
+    under that lock; on a no the claim is taken back with its transaction.
     """
     owner = uuid.uuid4().hex
     async with sessionmaker.begin() as session:
@@ -229,8 +231,11 @@ async def claim_wake(
             lease=WAKE_CLAIM_LEASE,
             max_attempts=WAKE_MAX_ATTEMPTS,
         )
-    if row is None:
-        return None
+        if row is None:
+            return None
+        if may_start is not None and not may_start():
+            await session.rollback()
+            return None
     return WakeClaim(idempotency_key=idempotency_key, owner=owner, attempts=row.attempts)
 
 
@@ -239,20 +244,25 @@ async def start_wake(
     claim: WakeClaim,
     *,
     now: datetime,
+    may_start: Callable[[], bool] | None = None,
 ) -> bool:
     """Commit the fence before the turn's first visible effect.
 
-    False means another dispatcher took the row over; the caller must stop
-    without touching the thread.
+    False means another dispatcher took the row over, or that `may_start`, asked under the
+    row's lock, said no; the caller must stop without touching the thread.
     """
     async with sessionmaker.begin() as session:
-        return await start_wake_row(
+        started = await start_wake_row(
             session,
             idempotency_key=claim.idempotency_key,
             owner=claim.owner,
             now=now,
             lease=WAKE_RUN_LEASE,
         )
+        if started and may_start is not None and not may_start():
+            await session.rollback()
+            return False
+        return started
 
 
 #: Skips nobody is waiting on: a newer request, a changed target, save-only work.

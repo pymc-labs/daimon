@@ -7,6 +7,7 @@ connection to Slack is replaced, and the thread that imports the provider runtim
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import os
 import signal
@@ -16,6 +17,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -25,6 +27,7 @@ from aioresponses import aioresponses
 from daimon.adapters.slack import __main__ as entrypoint
 from daimon.adapters.slack.__main__ import main, open_socket
 from daimon.adapters.slack.app import SlackApp
+from daimon.adapters.slack.message_lifecycle import SlackMessages
 from daimon.adapters.slack.runtime import SlackRuntime, StopClock, build_runtime
 from daimon.core.channel_budget_notice import spawn_budget_notice
 from daimon.core.config import Settings, SlackSettings
@@ -37,6 +40,8 @@ from slack_sdk.socket_mode.aiohttp import SocketModeClient
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
+
+from .recorded_slack import mention, open_room
 
 RECOVERY = {"SlackApp._recover_orphaned_turns"}
 POLLERS = {
@@ -76,6 +81,8 @@ class _Process:
         self.engine = engine
         # What happens in a step: "responder", "preload", "connect", "health" or "close".
         self.hooks: dict[str, Hook] = {}
+        # After the last step, right before the clients close and the owner key goes back.
+        self.at_release: Hook = _nothing
         self.reached: list[str] = []
         self.cancelled: list[str] = []
         self.started: Counter[str] = Counter()
@@ -146,7 +153,10 @@ class _Process:
             ),
             stop_clock=self.stop_clock,
         ) as self.runtime:
-            yield self.runtime
+            try:
+                yield self.runtime
+            finally:
+                await self.at_release()
 
     def open(self, settings: SlackSettings, runtime: SlackRuntime) -> SocketModeClient:
         self.client = _Socket(app_token="xapp-test-token")
@@ -455,16 +465,118 @@ async def test_an_error_of_the_drain_ends_the_process(
 
 
 async def test_a_drain_that_never_ends_is_cut_off(process: _Process) -> None:
+    """Nothing is written or told from that step on: the clients close next."""
     process.stop_clock = StopClock(limit_s=0.3, close_s=0.1)
+
+    shut: list[bool] = []
+
+    async def deaf() -> None:
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        await asyncio.sleep(0)  # The drain was given up: its step is over, this one goes on.
+        shut.append(process.app._messages._shut)  # pyright: ignore[reportPrivateUsage]
 
     async def signalled() -> None:
         _terminate()
 
-    process.hooks |= {"health": signalled, "close": asyncio.Event().wait}
+    process.hooks |= {"health": signalled, "close": deaf}
     with capture_logs() as logs:
         await process.run()
     assert [line["event"] for line in logs].count("slack.drain_abandoned") == 1
+    assert shut == [True]
     assert await process.stopped_and_released()
+
+
+@pytest.mark.parametrize("mode", ["reader", "writer"])
+@pytest.mark.parametrize(
+    "way",
+    [
+        "a signal",
+        "a lost key",
+        "an error",
+        "two cancels",
+        "a drain that is cut off",
+        "a drain that is cut off as the close starts",
+    ],
+)
+async def test_the_pass_is_closed_before_the_owner_key_goes_back(
+    process: _Process, monkeypatch: pytest.MonkeyPatch, way: str, mode: str
+) -> None:
+    """Whatever ends the process, and while the pass is at a message that is owed a notice."""
+    if mode == "writer":
+        monkeypatch.setenv("DAIMON_FEATURES__SLACK_MESSAGE_LIFECYCLE", "on")
+    visited, visits, at_release = asyncio.Event(), list[str](), list[object]()
+
+    async def slow(messages: SlackMessages, _: object) -> str:
+        visits.append("begun")
+        visited.set()
+        try:
+            await messages.message_pass._freeze.wait()  # pyright: ignore[reportPrivateUsage]
+            await asyncio.sleep(0.05)  # sleep-ok: the notice under way when the stop comes
+        finally:
+            visits.append("ended")
+        return "unknown"
+
+    async def connect() -> None:
+        await visited.wait()
+        if way == "a signal":
+            _terminate()
+        elif way == "a lost key":
+            await process.lose()
+        elif way == "an error":
+            raise RuntimeError("no connection")
+        elif way == "a drain that is cut off as the close starts":
+            _terminate()
+        else:
+            # A handler that is under way keeps the drain waiting.
+            process.app._mention_acks_pending = 1  # pyright: ignore[reportPrivateUsage]
+            running.cancel() if way == "two cancels" else _terminate()
+        await asyncio.Event().wait()
+
+    async def release() -> None:
+        messages = process.app._messages  # pyright: ignore[reportPrivateUsage]
+        loop = messages._loop  # pyright: ignore[reportPrivateUsage]
+        at_release.append((loop is not None and loop.done(), messages.message_pass._closed))  # pyright: ignore[reportPrivateUsage]
+        assert (messages.queue is None) is (mode == "reader")
+        assert messages.queue is None or messages.queue._closing  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(RuntimeError, match="stopped writing"):
+            async with messages.transaction():
+                pass
+        at_release.append(list(visits))
+
+    real_close, closes = SlackMessages.close, count()
+
+    async def cut(messages: SlackMessages) -> None:
+        if next(closes):
+            return await real_close(messages)
+        closing = asyncio.create_task(real_close(messages))
+        await asyncio.sleep(0)  # The close has a task by now, which took no step yet.
+        messages.give_up()
+        await closing
+
+    if way == "a drain that is cut off as the close starts":
+        monkeypatch.setattr(SlackMessages, "close", cut)  # patch-ok: one step of the loop
+    monkeypatch.setattr(SlackMessages, "may_post", slow)
+    process.hooks["connect"], process.at_release = connect, release
+    if way == "a drain that is cut off":
+        process.stop_clock = StopClock(limit_s=2.3, close_s=2.0)
+
+    async def drains() -> bool:
+        return process.drains > 0
+
+    async def runs() -> None:
+        with contextlib.suppress(SystemExit):  # What a lost key ends with.
+            await process.run()
+
+    async with open_room(process.engine) as room:
+        await room.left_by("writer", mention())
+        running = asyncio.create_task(runs())
+        if way == "two cancels":
+            assert await eventually(drains), "no drain began"
+            running.cancel()
+        await asyncio.wait({running})
+    assert at_release == [(True, True), ["begun", "ended"]]
+    assert running.cancelled() is (way == "two cancels")
 
 
 async def test_a_health_check_left_open_does_not_hold_up_the_stop(process: _Process) -> None:

@@ -620,6 +620,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ): Row(1, frozenset(["same turn, already running"]), "Offers to a running reply."),
     (
         "adapters/slack/daimon/adapters/slack/app.py",
+        "SlackApp._offer",
+        "offer_for_answer",
+    ): Row(1, frozenset(["same turn, already running"]), "Offers to a running reply."),
+    (
+        "adapters/slack/daimon/adapters/slack/app.py",
         "SlackApp._run_continuation_turn_observed",
         "bind_session",
     ): Row(1, frozenset(["chat turn"]), "Chat turn binds the session before sending."),
