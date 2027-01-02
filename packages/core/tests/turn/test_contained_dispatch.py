@@ -1858,15 +1858,12 @@ async def test_a_watch_run_proves_nothing(
         await set_routine_private(db, routine.id)
         private = await get_routine(db, routine.id, tenant_id=run.tenant_id)
         assert private is not None
-        fire = await new_routine_execution(
+        await new_routine_execution(
             db, tenant_id=run.tenant_id, routine_id=routine.id,
             revision=await revision_now(db, private),
             expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            execution_id=run.id,
         )  # fmt: skip
-        await db.execute(
-            text("UPDATE lead_intake_executions SET id = :run WHERE id = :fire"),
-            {"run": run.id, "fire": fire},
-        )
         assert await prove_checked(db, bare_settings(), run, grant)
     async with db_session_factory() as db:
         kept = await read_routine_execution(db, run.tenant_id, routine.id, run.id)
