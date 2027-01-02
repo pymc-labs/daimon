@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -51,13 +52,15 @@ from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access
 from daimon.core.stores.tenants import get_tenant, get_turn_cap, set_provision_status
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
-from daimon.testing.db import limit_retirement_phase_tables
+from daimon.testing.db import limit_retirement_phase_tables, statements
 from daimon.testing.factories import (
     make_account,
     make_erasure_receiver,
     make_tenant,
     make_usage_event,
 )
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.policy_races import BLOCKS_ANOTHER
 from rich.console import Console
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -697,12 +700,21 @@ async def test_clear_drops_the_selfhosted_model_allowlist_only_when_asked(
     db_session_factory: async_sessionmaker[AsyncSession],
     stub_anthropic: AsyncAnthropic,
 ) -> None:
-    from daimon.core.stores.access_policy import selfhosted_allowlist, set_selfhosted_models
+    from daimon.core.stores.access_policy import (
+        policy_base,
+        selfhosted_allowlist,
+        set_selfhosted_models,
+    )
 
     rt = build_cli_runtime(db_session_factory, anthropic=stub_anthropic, settings=_FakeSettings())
     tenant = await provision_tenant(db_session_factory, platform="discord", workspace_id="guild-sh")
     async with db_session_factory() as session, session.begin():
-        await set_selfhosted_models(session, tenant_id=tenant.tenant_id, patterns=("qwen-*",))
+        await set_selfhosted_models(
+            session,
+            tenant_id=tenant.tenant_id,
+            patterns=("qwen-*",),
+            base=await policy_base(session, tenant_id=tenant.tenant_id),
+        )
     args = {"rt": rt, "platform": "discord", "external_id": "guild-sh", "clear": True}
 
     with pytest.raises(typer.BadParameter, match=r"allowlist \(qwen-\*\) and allow every model"):
@@ -931,10 +943,7 @@ async def test_access_policy_rejects_each_bad_id_without_writing(
 @pytest.mark.usefixtures("db_clean")
 @pytest.mark.parametrize("existing", [False, True])
 async def test_concurrent_policy_edits_preserve_both_fields(
-    db_nullpool_engine: AsyncEngine,
-    stub_anthropic: AsyncAnthropic,
-    monkeypatch: pytest.MonkeyPatch,
-    existing: bool,
+    db_nullpool_engine: AsyncEngine, stub_anthropic: AsyncAnthropic, existing: bool
 ) -> None:
     factory = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     rt = build_cli_runtime(factory, anthropic=stub_anthropic, settings=_FakeSettings())
@@ -943,59 +952,32 @@ async def test_concurrent_policy_edits_preserve_both_fields(
         await make_tenant(session, platform="discord", workspace_id="untouched-policy")
     if existing:
         await _store(factory, "race-policy", _RULES)
-    loaded = asyncio.Event()
-    release = asyncio.Event()
-    second_lock_started = asyncio.Event()
-    original_load = tenants_mod.load_access_policy
-    original_transaction = tenants_mod.policy_write_transaction
-    calls = 0
-
-    async def held_load(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
-        nonlocal calls
-        policy = await original_load(session, tenant_id=tenant_id)
-        calls += 1
-        if calls == 1:
-            loaded.set()
-            await release.wait()
-        return policy
-
-    @asynccontextmanager
-    async def observed_transaction(factory, *, tenant_id):
-        if loaded.is_set():
-            second_lock_started.set()
-        async with original_transaction(factory, tenant_id=tenant_id) as session:
-            yield session
-
-    monkeypatch.setattr(tenants_mod, "load_access_policy", held_load)
-    monkeypatch.setattr(tenants_mod, "policy_write_transaction", observed_transaction)
-    first = asyncio.create_task(
-        tenants_access_policy_set(
-            rt=rt,
-            console=_make_console(),
-            platform="discord",
-            external_id="race-policy",
-            invoker=["444444444444444444"],
-        )
+    edit = functools.partial(
+        tenants_access_policy_set, rt=rt, platform="discord", external_id="race-policy"
     )
-    second = None
-    try:
-        await asyncio.wait_for(loaded.wait(), 5)
-        second = asyncio.create_task(
-            tenants_access_policy_set(
-                rt=rt,
-                console=_make_console(),
-                platform="discord",
-                external_id="race-policy",
-                invoker_admin_bypass=False,
+    with statements(db_nullpool_engine) as sent:
+        async with factory() as gate:
+            # Stops the first edit after its read and its write, at the revision it numbers.
+            await gate.execute(text("LOCK TABLE access_policy_revisions IN SHARE MODE"))
+            first = asyncio.create_task(
+                edit(console=_make_console(), invoker=["444444444444444444"])
             )
-        )
-        await asyncio.wait_for(second_lock_started.wait(), 5)
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(second), 0.1)
-        assert calls == 1, "the second connection must not read stale policy"
-    finally:
-        release.set()
-        await asyncio.wait_for(asyncio.gather(first, *([second] if second else [])), 5)
+            async with hang_limit("the first edit to reach its revision"):
+                while not await gate.scalar(BLOCKS_ANOTHER):
+                    assert not first.done(), first.result()
+                    await asyncio.sleep(0)
+            sent.clear()
+            second = asyncio.create_task(edit(console=_make_console(), invoker_admin_bypass=False))
+            async with hang_limit("the second edit to ask for the policy's lock twice"):
+                while sum("pg_try_advisory_xact_lock" in statement for statement in sent) < 2:
+                    assert not second.done(), second.result()
+                    await asyncio.sleep(0)
+            assert not [statement for statement in sent if "tenant_access_policies" in statement], (
+                "the second connection must not read stale policy"
+            )
+            await gate.rollback()
+    async with hang_limit("both edits"):
+        await asyncio.gather(first, second)
     policy = await _policy(factory, workspace_id="race-policy")
     assert policy.invoker_user_ids == ("444444444444444444",)
     assert not policy.invoker_admin_bypass

@@ -54,6 +54,9 @@ AdmissionDenialReason = Literal[
     # A provider resource this turn needs is still being set up (the tenant's
     # first GPT environment): nothing is wrong; the same request works shortly.
     "provider_setup_pending",
+    # Nothing shows that this fire's session took the private list, or the fire is over. Its
+    # owner's access is not in question.
+    "private_job_unconfirmed",
 ]
 # Why a `backend_unsupported` turn refused, for copy that names the fix: the
 # channel's own backend pin, a provider this deployment never set up, or the agent's
@@ -164,6 +167,7 @@ REASON_KINDS: Final[Mapping[AdmissionDenialReason, Literal["who_may", "money", "
     "provider_price_unavailable": "money",
     "backend_unsupported": "setup",
     "provider_setup_pending": "setup",
+    "private_job_unconfirmed": "setup",
     "invoker_not_allowed": "who_may",
     # Could not tell who may (`is_decided`).
     "membership_unavailable": "who_may",

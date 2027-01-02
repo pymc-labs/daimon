@@ -1,4 +1,4 @@
-"""Chat's DM settings: `change_workspace_settings` and `set_agent_web_access` write through
+"""Chat's DM settings and who may start turns: `change_workspace_settings` and `set_agent_web_access` write through
 the core helper the web app uses, with the same audit rows."""
 
 from __future__ import annotations
@@ -18,8 +18,10 @@ from daimon.adapters.mcp.tools.web_people import AgentDmAccess
 from daimon.adapters.mcp.tools.web_workspace_settings import DmRule, WorkspaceSettingsChanged
 from daimon.core.stores import dm_access as dm_store
 from daimon.core.stores import web_audit, web_people, web_roles
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import get_dm_agent_name
-from daimon.testing.factories import make_account, make_tenant
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_account, make_tenant, make_web_person
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,18 +38,17 @@ class Chat:
     agent_id: str
     factory: async_sessionmaker[AsyncSession]
 
-    async def change(self, **dm: Any) -> WorkspaceSettingsChanged:
+    async def change(self, **changes: Any) -> WorkspaceSettingsChanged:
+        unchanged = {"everyone_invokes": None, "invoker_people": []}
         return await settings_tool._change_impl(  # pyright: ignore[reportPrivateUsage]
             self.runtime,
             self.auth,
             modules=None,
             default_agent=None,
-            everyone_invokes=None,
-            invoker_people=[],
             dm_enabled=None,
             dm_memory_read_only=None,
             origin_context_id="ctx",
-            **dm,
+            **(unchanged | changes),
         )
 
     async def trail(self) -> list[tuple[str, str, str | None]]:
@@ -123,6 +124,28 @@ async def test_change_workspace_settings_when_dm_given_then_default_and_rules_ch
         ("Changed DM rules", "Direct messages", "0 rules"),
         ("Changed DM rules", "Direct messages", "2 rules"),
     ], "one row per change, as the web app writes them"
+
+
+async def test_change_workspace_settings_limits_who_may_start_turns_and_opens_it_again(
+    chat: Chat,
+) -> None:
+    async with chat.factory.begin() as db:
+        ada = await make_web_person(db, tenant=await get_tenant(db, chat.auth.tenant_id))
+    limited = await chat.change(everyone_invokes=False, invoker_people=[str(ada.id)])
+    async with chat.factory() as db:
+        policy = await load_access_policy(db, tenant_id=chat.auth.tenant_id)
+    opened = await chat.change(everyone_invokes=True)
+    async with chat.factory() as db:
+        after = await load_access_policy(db, tenant_id=chat.auth.tenant_id)
+
+    assert [(c.setting, c.value) for c in limited.changes] == [
+        ("Who can use the agents", "1 people")
+    ]
+    assert policy.invoker_user_ids == (str(ada.id),)
+    assert [(c.setting, c.value) for c in opened.changes] == [
+        ("Who can use the agents", "Everyone")
+    ]
+    assert after.invoker_user_ids == ()
 
 
 async def test_change_workspace_settings_when_dm_agent_unknown_then_refused_and_unchanged(

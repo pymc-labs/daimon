@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.connections.agent_use import AgentUse
     from daimon.core.connections.model import Reach
+    from daimon.core.contained_run import ContainedGrant
 
 #: Daimon's own tools it keeps. None sends, writes, or runs another tool by name, and
 #: `use_tool` reaches only `attached_reads`.
@@ -81,6 +82,19 @@ def attached_reads(
     }
 
 
+def is_private_surface(settings: Settings | None, grant: ContainedGrant) -> bool:
+    """Whether all that a contained run was given is within what `tools_digest` names: Daimon's
+    tools and built-ins on the list, no server dialled directly, and only attached servers
+    through `use_tool`. Which reads of a server it has is not part of the digest: each is
+    checked against the declaration when it is called."""
+    return (
+        grant.daimon_tools <= PRIVATE_DAIMON_TOOLS
+        and grant.builtins <= _BUILTINS
+        and not grant.servers
+        and frozenset(grant.connection_servers) <= attached_reads(settings).keys()
+    )
+
+
 def private_use(use: AgentUse, attached: Mapping[str, frozenset[str]]) -> AgentUse:
     """What a private job is told of and may reach of `use`: the `attached_reads` servers with a
     read, by registered name. A handle can be an older name, or a person's own."""
@@ -115,6 +129,7 @@ __all__ = [
     "PRIVATE_PROVIDER_REFUSAL",
     "private_destination_refusal",
     "attached_reads",
+    "is_private_surface",
     "private_tools",
     "private_use",
     "tools_digest",

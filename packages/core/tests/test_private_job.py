@@ -16,7 +16,6 @@ from daimon.core.private_job import ONLY_TO_OWNER, attached_reads, private_tools
 from daimon.core.private_job_words import SHARED_JOB_HINT, private_destination_refusal
 from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.execution_grants import record_tools_digest
 from daimon.core.stores.routines import get_routine, update_routine
 from daimon.core.tool_safety import CARDED_TOOLS, ToolCall
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
@@ -58,7 +57,7 @@ def test_private_run_refusals_have_plain_panel_words() -> None:
     )
 
 
-def _settings(name: str = "records") -> Settings:
+def attached_settings(name: str = "records") -> Settings:
     """One attached server that declares a read, a write and a person's own Google tools."""
     found = door_settings(name)
     [door] = found.mcp_identity.doors
@@ -170,10 +169,10 @@ async def test_a_call_off_the_list_is_refused_whatever_the_rules_allow(
 
 def test_the_attached_reads_are_the_declared_ones() -> None:
     """Whatever server is attached: its declaration names them, this code never does."""
-    settings = _settings()
+    settings = attached_settings()
     reads = {"summary"} | PERSONAL_GOOGLE_READS
     assert attached_reads(settings) == {"records": reads}
-    assert attached_reads(_settings("library")) == {"library": reads}
+    assert attached_reads(attached_settings("library")) == {"library": reads}
     assert attached_reads(None) == {}
     assert tools_digest(settings) != tools_digest(None)
     allowed = private_tools(builtins=True).tool_allowlist
@@ -181,7 +180,7 @@ def test_the_attached_reads_are_the_declared_ones() -> None:
 
 
 def test_only_a_proven_run_finds_the_personal_reads_among_its_connections_tools() -> None:
-    [door] = _settings().mcp_identity.doors
+    [door] = attached_settings().mcp_identity.doors
     names = [name for name, _ in door.door.tools]
     proven = {name for name in names if tool_fit(door.door, name, "own_run") == "runs"}
     assert proven == {"summary"} | PERSONAL_GOOGLE_READS
@@ -206,7 +205,7 @@ def test_only_a_proven_run_finds_the_personal_reads_among_its_connections_tools(
 async def test_only_a_contained_run_of_the_job_as_it_started_reads_as_its_owner(
     db_session: AsyncSession, case: str, proven: bool
 ) -> None:
-    db, settings = db_session, _settings()
+    db, settings = db_session, attached_settings()
     tenant = await make_tenant(db, platform="discord", workspace_id="111")
     where = {"destination_kind": "channel", "destination_id": "5"}
     row = await new_routine(
@@ -225,10 +224,10 @@ async def test_only_a_contained_run_of_the_job_as_it_started_reads_as_its_owner(
     execution = await new_routine_execution(
         db, tenant_id=tenant.id, routine_id=row.id, revision=await revision_now(db, await now()),
         expires_at=datetime.now(UTC) + timedelta(minutes=0 if case == "ended" else 5),
+        tools_digest=None
+        if case == "no digest"
+        else tools_digest(None if case == "another version's list" else settings),
     )  # fmt: skip
-    if case != "no digest":
-        digest = tools_digest(None if case == "another version's list" else settings)
-        assert await record_tools_digest(db, tenant.id, row.id, execution, digest)
     if later:
         await set_routine_private(db, row.id)
     if case == "made shared during the run":

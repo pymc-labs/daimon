@@ -34,9 +34,10 @@ from daimon.core.stores.security_audit import list_events
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.policy_races import ASSISTANT, change_during_rename, stored_policy
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from packages.adapters.discord.tests import audience_fakes as fake
 
@@ -406,6 +407,47 @@ async def test_team_role_picker_saves_internal_roles_only_and_follows_the_intern
     await view._on_internal_roles(_interaction(admin=True))  # pyright: ignore[reportPrivateUsage]
     policy = await saved()
     assert policy.internal_role_ids == ("222",) and policy.team_role_ids == ()
+
+
+@pytest.mark.parametrize("control", ["internal roles", "team roles", "team channel off"])
+async def test_a_change_on_this_screen_during_a_rename_is_refused_and_keeps_it(
+    db_clean: None, db_committing_engine: AsyncEngine, control: str
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
+        account = await make_account(session, tenant=tenant)
+        before = TenantAccessPolicy(
+            internal_role_ids=("222", "333"), team_room_ids=(str(CHANNEL_ID),)
+        )
+        await seed_access_policy(session, tenant_id=tenant.id, policy=before)
+    base = _view(_runtime(sessions), account.id)
+    view = PermissionsView(
+        base.state,
+        runtime=base.runtime,
+        allowed_user_id=42,
+        status=ChannelRuleStatus(OPEN_RULE, ()),
+        internal_role_ids=("222", "333"),
+    )
+    chosen = [discord.Object(id=222, type=discord.Role)]
+    view.internal_roles_select._values = chosen  # pyright: ignore[reportPrivateUsage]
+    view.team_roles_select._values = chosen  # pyright: ignore[reportPrivateUsage]
+    press = {
+        "internal roles": view._on_internal_roles,  # pyright: ignore[reportPrivateUsage]
+        "team roles": view._on_team_roles,  # pyright: ignore[reportPrivateUsage]
+        "team channel off": view._on_team_channel_off,  # pyright: ignore[reportPrivateUsage]
+    }[control]
+    click = _interaction()
+
+    ended = await change_during_rename(sessions, tenant.id, lambda: press(click))
+
+    assert ended is None, ended
+    kept = before.model_copy(update={"agent_rules": ASSISTANT})
+    assert await stored_policy(sessions, tenant.id) == (kept, 3)
+    assert (
+        "The access settings changed since you opened them. Open them again and make your "
+        "change there. Nothing was changed."
+    ) in _text(click.response.edit_message.await_args.kwargs["view"])
 
 
 async def test_internal_role_picker_saves_no_automatic_rule_and_loses_none(

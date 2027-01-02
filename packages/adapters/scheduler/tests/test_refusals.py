@@ -95,6 +95,11 @@ def test_every_refusal_site_is_listed() -> None:
             PRIVATE_PROVIDER_REFUSAL,
             "private job needs a different agent",
         ),
+        (
+            "private_job_unconfirmed",
+            "Daimon could not confirm this private job's run.\n\nRun it again.",
+            "private job could not be confirmed",
+        ),
     ],
 )
 async def test_private_job_refusals_keep_panel_words_and_tell_the_owner(

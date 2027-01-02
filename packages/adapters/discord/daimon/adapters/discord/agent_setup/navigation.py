@@ -11,12 +11,13 @@ live view instance, within the panel's ten-minute life.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Final, Self
 
 import anthropic
 import structlog
-from daimon.adapters.discord.agent_setup.door import ask_setup_door
+from daimon.adapters.discord.agent_setup.door import SetupStanding, ask_setup_door
 from daimon.adapters.discord.agent_setup.expiry import ExpiringView
 from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
 from daimon.adapters.discord.agent_setup.state import PanelState
@@ -48,6 +49,10 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
 
     #: Every screen stands behind the set-up door, except one that `/github home` also opens.
     behind_door: ClassVar[bool] = True
+    #: Which press is Done, once the screen has that button.
+    _done_id: str | None = None
+    #: The render number Done took when it was pressed, which ends every other screen and form.
+    _done_seq: int | None = None
 
     def __init__(
         self,
@@ -73,18 +78,55 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
                 view=notice_card(INVOKER_ONLY_MESSAGE), ephemeral=True
             )
             return False
-        standing = await ask_setup_door(interaction) if self.behind_door else None
+        pressed = (interaction.data or {}).get("custom_id")
+        done = self._done_id is not None and pressed == self._done_id
+        if done:
+            if self._is_superseded():
+                await self._say_moved_on(interaction)
+                return False
+            # Before anything is waited for: a form opened from this panel is over with it.
+            self.state.render_seq += 1
+            self._done_seq = self.state.render_seq
+        standing: SetupStanding | None = None
+        try:
+            standing = await ask_setup_door(interaction) if self.behind_door else None
+        finally:
+            if done and self.behind_door and standing is None:
+                await self._stay_open()
         if self.behind_door and standing is None:
             return False
-        if self._is_superseded():
-            await interaction.response.send_message(
-                view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
-            )
+        # Done's own number is the newest, unless another press or the expiry came in between.
+        newest = self.state.render_seq == self._done_seq if done else not self._is_superseded()
+        if not newest:
+            await self._say_moved_on(interaction)
             return False
+        if done:
+            return True
         if standing is not None and standing.is_admin != self.state.is_admin:
             await self.show_roster(interaction, is_admin=standing.is_admin)
             return False
         return True
+
+    async def _stay_open(self) -> None:
+        """Done did not close the panel: this screen goes on under Done's number, unless a newer
+        one took the panel meanwhile. A form that was open asks this page, and works again."""
+        if self._done_seq is None or self.state.render_seq != self._done_seq:
+            return
+        self._render_seq = self._done_seq
+        if self.is_finished():  # its time ran out while Done was being tried
+            await self.on_timeout()
+
+    def on_screen(self) -> bool:
+        """Whether this page is still what the panel shows, for a form opened from it."""
+        return not self._is_superseded()
+
+    async def _say_moved_on(self, interaction: discord.Interaction) -> None:
+        if interaction.response.is_done():
+            await interaction.followup.send(view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
+            )
 
     async def show_roster(self, interaction: discord.Interaction, *, is_admin: bool) -> None:
         """Load the panel's first page again, for the authority this press settled."""
@@ -123,14 +165,7 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         if view.state is not self.state:
             raise ValueError("A panel page must keep its panel state")
         if self._is_superseded():
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
-                )
-            else:
-                await interaction.response.send_message(
-                    view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
-                )
+            await self._say_moved_on(interaction)
             return
         edit = card_edit(view.bind_render_interaction(interaction, panel=self.state))
         if interaction.response.is_done():
@@ -157,8 +192,13 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
 
     async def _on_done(self, interaction: discord.Interaction) -> None:
         """Take the panel off screen and stop this view's timer."""
-        await interaction.response.defer()
-        await interaction.delete_original_response()
+        try:
+            await interaction.response.defer()
+            with contextlib.suppress(discord.NotFound):  # the person took it away themselves
+                await interaction.delete_original_response()
+        except BaseException:
+            await self._stay_open()
+            raise
         self.stop()
 
     def done_button(self) -> discord.ui.Button[Self]:
@@ -166,6 +206,7 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         button: discord.ui.Button[Self] = discord.ui.Button(
             label="Done", style=discord.ButtonStyle.secondary
         )
+        self._done_id = button.custom_id
         button.callback = self._on_done  # type: ignore[method-assign]  # per-instance callback; the class defines no button decorator
         return button
 

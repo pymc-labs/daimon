@@ -69,7 +69,7 @@ from daimon.adapters.mcp.middleware.tool_rule_backstop import (
     needs_host_gate,
     tool_rule_refusal,
 )
-from daimon.core.admin_authority import AuthorityCache, resolve_authority
+from daimon.core.admin_authority import Absence, AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
@@ -585,12 +585,14 @@ class IdentityMiddleware(Middleware):
         is_admin = (role == Role.ADMIN) or (is_admin_claim and internal_claim)
         is_platform_admin = False
         verified_role_ids: tuple[str, ...] = ()
+        absence: Absence | None = None
         # Platform callers never inherit authority from a baked internal claim.
         # Bind to a current principal before the live attestation, also for agent keys.
         async with self._sessionmaker() as session:
             current = await get_account_with_tenant(session, account_id=account_id)
         if current is not None and current.platform in {"discord", "slack", "teams"}:
             platform, external_id = current.platform, current.external_id
+            absence = "unknown"  # until the platform is asked below
             platform_user_id = current.platform_user_id
             is_admin = False
             if (
@@ -608,8 +610,10 @@ class IdentityMiddleware(Middleware):
                 )
                 is_admin, is_platform_admin = authority.daimon_admin, authority.platform_admin
                 verified_role_ids = authority.role_ids
+                absence = authority.absence
             role = Role.ADMIN if is_admin else Role.USER
         elif platform in {"discord", "slack", "teams"}:
+            absence = "unknown"  # no stored account, so nobody to ask the platform about
             is_admin = False
             role = Role.USER
         hold = hold_from_claims(_token.claims if _token else {})
@@ -710,6 +714,7 @@ class IdentityMiddleware(Middleware):
             foreign_home_id=foreign_home_id,
             is_platform_admin=is_platform_admin,
             verified_role_ids=verified_role_ids,
+            absence=absence,
             # Set by the verifier from the token's row; an agent key's only.
             bound_channel_id=(
                 raw_bound_channel
@@ -739,6 +744,7 @@ class IdentityMiddleware(Middleware):
                 is_admin=identity.is_admin,
                 is_platform_admin=identity.is_platform_admin,
                 verified_role_ids=identity.verified_role_ids,
+                absence=identity.absence,
                 platform_user_id=identity.platform_user_id,
                 external_id=identity.external_id,
                 anthropic_disabled=identity.anthropic_disabled,

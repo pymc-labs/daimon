@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -29,7 +30,10 @@ from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.web_workspace_settings import save_settings
 from daimon.testing.access_policy import seed_access_policy
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.policy_races import BLOCKS_ANOTHER
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from sqlalchemy import event
@@ -112,6 +116,12 @@ class Admin:
 
     def as_member(self) -> None:
         self.client.cookies.set(COOKIE, self.member_token, domain="web.example.com")
+
+    async def save_setting(self, **change: object) -> httpx.Response:
+        """Save on the revision read just now, as the settings page does."""
+        url = "/api/admin/settings"
+        revision = (await self.client.get(url)).json()["revision"]
+        return await self.client.patch(url, json={"revision": revision, **change})
 
     async def trail(
         self, factory: async_sessionmaker[AsyncSession]
@@ -615,7 +625,7 @@ async def test_settings_are_read_without_switches_that_are_features(
         ]
         features = (await admin.client.get("/api/features")).json()["features"]
 
-    assert set(before) == {"default_agent", "access", "selfhosted_models"}, before
+    assert set(before) == {"revision", "default_agent", "access", "selfhosted_models"}, before
     assert set(before["access"]) == {"people", "others"}, before["access"]
     assert before["default_agent"] == AGENT_ID, "the workspace default is offered"
     assert [r.status_code for r in refused] == [422] * 5, "a removed field is refused, not ignored"
@@ -658,11 +668,8 @@ async def test_who_can_use_the_agents_changes_with_an_audit_row_each(
     tmp_path: Path,
 ) -> None:
     async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
-        url = "/api/admin/settings"
-        limited = await admin.client.patch(
-            url, json={"invokers": {"people": [str(admin.member.id)]}}
-        )
-        opened = await admin.client.patch(url, json={"invokers": {"everyone": True}})
+        limited = await admin.save_setting(invokers={"people": [str(admin.member.id)]})
+        opened = await admin.save_setting(invokers={"everyone": True})
 
     assert limited.json()["access"]["people"] == [{"id": str(admin.member.id), "name": "Mia"}]
     assert opened.json()["access"] == {"people": None, "others": 0}
@@ -678,14 +685,88 @@ async def test_a_bad_access_change_is_refused_whole(
     tmp_path: Path,
 ) -> None:
     async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
-        url = "/api/admin/settings"
-        nobody = await admin.client.patch(url, json={"invokers": {"people": []}})
-        stranger = await admin.client.patch(url, json={"invokers": {"people": [str(uuid.uuid4())]}})
-        after = (await admin.client.get(url)).json()
+        nobody = await admin.save_setting(invokers={"people": []})
+        stranger = await admin.save_setting(invokers={"people": [str(uuid.uuid4())]})
+        after = (await admin.client.get("/api/admin/settings")).json()
 
     assert (nobody.status_code, stranger.status_code) == (422, 422)
     assert "at least one" in nobody.json()["detail"]
     assert after["access"]["people"] is None, "nothing in a refused change is kept"
+    assert await admin.trail(db_session_factory) == []
+
+
+async def test_of_two_readers_who_save_the_second_is_refused_and_the_first_stands(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
+        url = "/api/admin/settings"
+        await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a", "gw/b")
+        one, two = [(await admin.client.get(url)).json()["revision"] for _ in range(2)]
+        mia = {"invokers": {"people": [str(admin.member.id)]}}
+        people = await admin.client.patch(url, json={"revision": one, **mia})
+        three = people.json()["revision"]
+        models = await admin.client.patch(
+            url, json={"revision": three, "selfhosted_models": ["gw/a"]}
+        )
+        refused = [
+            await admin.client.patch(url, json=body)
+            for body in (
+                {"revision": two, "invokers": {"everyone": True}},
+                {"revision": two, "default_agent": AGENT_ID},
+                {"revision": three, "selfhosted_models": ["gw/b"]},
+                {"invokers": {"everyone": True}},  # a page from before revisions
+            )
+        ]
+        after = (await admin.client.get(url)).json()
+
+    assert (people.status_code, models.status_code) == (200, 200), models.text
+    busy = (409, {"detail": "Settings are being changed. Try again."})
+    assert [(r.status_code, r.json()) for r in refused] == [busy] * 4
+    assert after == models.json(), "nothing of a refused save is stored"
+    assert after["access"] == {"people": [{"id": str(admin.member.id), "name": "Mia"}], "others": 0}
+    assert after["selfhosted_models"]["allowed"] == ["gw/a"]
+
+
+async def test_a_save_of_who_may_use_the_agents_keeps_a_default_agent_chosen_meanwhile(
+    web_client: WebClientFactory,
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    tmp_path: Path,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with signed_in_admin(web_client, sessions, tmp_path) as admin:
+        tenant_id, now = admin.ws.tenant_id, datetime(2026, 1, 1, tzinfo=UTC)
+        async with sessions.begin() as db:
+            await save_settings(db, tenant_id=tenant_id, default_agent="ag_old", now=now)
+        async with sessions() as other:
+            await save_settings(other, tenant_id=tenant_id, default_agent="ag_new", now=now)
+            saving = asyncio.ensure_future(
+                admin.save_setting(invokers={"people": [str(admin.member.id)]})
+            )
+            async with hang_limit("the save to end or to wait for the other admin"):
+                while not (saving.done() or await other.scalar(BLOCKS_ANOTHER)):
+                    await asyncio.sleep(0)
+            await other.commit()
+        saved = await saving
+        after = (await admin.client.get("/api/admin/settings")).json()
+
+    assert saved.status_code == 200, saved.text
+    assert after["default_agent"] == "ag_new"
+    assert after["access"]["people"] == [{"id": str(admin.member.id), "name": "Mia"}]
+
+
+async def test_a_save_changes_one_setting(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """The models are saved after the rest, so two at once could leave half of a refused save."""
+    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
+        both = await admin.save_setting(invokers={"everyone": True}, selfhosted_models="all")
+
+    assert both.status_code == 422
     assert await admin.trail(db_session_factory) == []
 
 
@@ -744,14 +825,13 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
     tmp_path: Path,
 ) -> None:
     async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
-        url = "/api/admin/settings"
         await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a", "gw/b", "loc/c")
-        shown = (await admin.client.get(url)).json()["selfhosted_models"]
-        empty = await admin.client.patch(url, json={"selfhosted_models": []})
-        bad = await admin.client.patch(url, json={"selfhosted_models": ["Bad Id"]})
-        chosen = await admin.client.patch(url, json={"selfhosted_models": ["gw/a", "loc/c"]})
-        pattern = await admin.client.patch(url, json={"selfhosted_models": ["gw/*", "loc/c"]})
-        all_ = await admin.client.patch(url, json={"selfhosted_models": "all"})
+        shown = (await admin.client.get("/api/admin/settings")).json()["selfhosted_models"]
+        empty = await admin.save_setting(selfhosted_models=[])
+        bad = await admin.save_setting(selfhosted_models=["Bad Id"])
+        chosen = await admin.save_setting(selfhosted_models=["gw/a", "loc/c"])
+        pattern = await admin.save_setting(selfhosted_models=["gw/*", "loc/c"])
+        all_ = await admin.save_setting(selfhosted_models="all")
 
     assert [(m["id"], m["group"]) for m in shown["models"]] == [
         ("gw/a", "gw"),

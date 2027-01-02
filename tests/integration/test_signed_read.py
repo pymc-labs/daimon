@@ -117,6 +117,7 @@ from daimon.testing.builders import (
     admit_chat,
     new_routine_execution,
     set_routine_enabled,
+    set_routine_execution_tools_digest,
     set_routine_private,
     set_turn_attendance,
     update_routine_execution,
@@ -1662,9 +1663,12 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch, c
                 event["edited_timestamp"] = datetime.now(UTC).isoformat()
         bot.dispatch("connect")
         if case == "replay":
-            await bot.on_message(
-                discord.Message(state=state, channel=channel, data=event), startup_replay=True
-            )
+            with monkeypatch.context() as patch:
+                # Only a recent message is replayed, and this one's id is from 2020.
+                patch.setattr(discord_bot, "MESSAGE_LEDGER_HORIZON", timedelta.max)
+                await bot.on_message(
+                    discord.Message(state=state, channel=channel, data=event), startup_replay=True
+                )
         else:
             blocker = bot.turn_queue.admit(tenant_id, cap=1) if case == "queued" else None
             try:
@@ -3272,7 +3276,14 @@ async def _private_job_reads(world):
     credential = await _verified_dm_credential(world)
     fire = (credential.tenant_id, *credential.routine_execution)
     async with world.sessions.begin() as db:
-        assert await record_tools_digest(db, *fire, "another list")
+        assert not await record_tools_digest(db, *fire, "another list")
+    names, _ = await listed()
+    assert names == {"read", *PERSONAL}, "the refused list changed what the run may read"
+    async with world.sessions.begin() as db:
+        # No fire's proof is rewritten: this stands for a server that knows another list.
+        await set_routine_execution_tools_digest(
+            db, tenant_id=fire[0], execution_id=fire[2], tools_digest="another list"
+        )
     names, said = await listed()
     assert names == {"read"}, said
     for tool in PERSONAL:

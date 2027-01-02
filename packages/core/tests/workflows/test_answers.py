@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -63,8 +64,13 @@ async def test_a_thread_answer_keeps_its_files_on_the_wait_and_the_step(
         thread_id="T1",
         files=ingest,
     )
+    other = replace(reply, thread_id="T2")
+    replied = replace(reply, thread_id=None, reply_to="M1")
+    asks_here = [await answers.awaits_reply(world.sm, said) for said in (reply, other, replied)]
+    assert asks_here == [True, False, True], "asked only, by thread or by the post replied to"
     claimed = await answers.claim_reply(world.sm, world.settings, reply, now=NOW)
     assert claimed is not None and claimed.status == "answered", claimed
+    assert not await answers.awaits_reply(world.sm, reply), "it is answered"
     [(file_id, (meta, content))] = state.files.items()
     assert (meta.filename, content) == ("notes.txt", b"hello"), "the file is uploaded once"
     async with world.sm() as s:

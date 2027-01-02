@@ -85,7 +85,12 @@ from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.rule_views import binding_refusal, clear_refusal, render_binding_refusal
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
-from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy, lock_access_policy
+from daimon.core.stores.access_policy import (
+    PolicyBusyError,
+    PolicyMovedOn,
+    load_access_policy,
+    lock_access_policy,
+)
 from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
@@ -302,14 +307,14 @@ def system_agent_rejection(agent: BetaManagedAgentsAgent) -> str | None:
     if agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true":
         return (
             f"agent '{agent.name}' is managed by defaults; chat tools cannot modify it. "
-            "Anyone talking to it can make their own editable copy with fork_agent (an "
-            "admin can copy it from anywhere), or create_agent a new one."
+            "Anyone on the team here who talks to it can make their own editable copy with "
+            "fork_agent (an admin can copy it from anywhere), or create_agent a new one."
         )
     if agent.metadata.get(MA_METADATA_KEY_ACCOUNT) is None:
         return (
             f"agent '{agent.name}' is a system agent; chat tools cannot modify it. "
-            "Anyone talking to it can make their own editable copy with fork_agent (an "
-            "admin can copy it from anywhere), or create_agent a new one."
+            "Anyone on the team here who talks to it can make their own editable copy with "
+            "fork_agent (an admin can copy it from anywhere), or create_agent a new one."
         )
     return None
 
@@ -890,6 +895,13 @@ async def set_places(
         raise AgentEditError(str(exc), kind="invalid") from exc
     except PolicyBusyError as exc:
         raise AgentEditError(str(exc), kind="unavailable") from exc
+    except PolicyMovedOn as exc:
+        # The provider may already hold the rest of the edit (`agent_changes._write`).
+        raise AgentEditError(
+            "Where the agent answers wasn't saved. Other changes may already be saved. Reopen the "
+            "agent, check what changed and make any remaining edits in a new draft.",
+            kind="conflict",
+        ) from exc
     turn_on, turn_off = default_changes(before, after)
     async with deps.session_factory.begin() as session:
         # Re-checked at the write: a pick an inside admin made after `check_places`
@@ -966,6 +978,7 @@ async def create_agent(
     async with agent_creation(
         deps.client,
         deps.session_factory,
+        subject=actor.subject,
         tenant_id=actor.tenant_id,
         name=spec.name,
         scope=owned_scope(actor.tenant_id, workspace_account_id),

@@ -403,6 +403,7 @@ _DENIALS: dict[AdmissionDenialReason, str] = {
     "provider_daily_cap_reached": "turn.skipped.provider_daily_cap_reached",
     "provider_daily_ceiling_reached": "turn.skipped.provider_daily_ceiling_reached",
     "provider_price_unavailable": "turn.skipped.provider_price_unavailable",
+    "private_job_unconfirmed": "turn.skipped.private_job_unconfirmed",
 }
 
 

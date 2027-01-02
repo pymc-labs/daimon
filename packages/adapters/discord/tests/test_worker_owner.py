@@ -17,6 +17,7 @@ from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.runtime import hold_worker_owner
 from daimon.core import db
 from daimon.core.config import McpSettings, Settings
+from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.stores.discord_message_admissions import claim_message
 from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
@@ -25,10 +26,11 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.testing.builders import new_thread_session
-from daimon.testing.db import build_test_engine, wipe_schema
+from daimon.testing.db import build_test_engine, statements, wipe_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
@@ -169,9 +171,7 @@ async def test_one_timed_out_heartbeat_recovers_without_stopping(
         self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any
     ) -> Any:
         nonlocal updates
-        if self in owner_connections and str(statement).lstrip().startswith(
-            "UPDATE discord_worker_heartbeats"
-        ):
+        if self in owner_connections and "UPDATE discord_worker_heartbeats" in str(statement):
             updates += 1
             if updates == 1:
                 blocked.set()
@@ -193,10 +193,10 @@ async def test_one_timed_out_heartbeat_recovers_without_stopping(
                 (await owner_probe()).set()
                 await asyncio.wait_for(blocked.wait(), timeout=2)
             heartbeat = await owner_probe()
-            assert updates == 1 and len(owner_connections) == 2, "the timed-out owner was replaced"
+            assert updates == 2 and len(owner_connections) == 2, "the timed-out owner was replaced"
             heartbeat.set()
             await owner_probe()
-            assert updates == 2, "the next heartbeat has committed"
+            assert updates == 3, "the next heartbeat has committed"
         finally:
             release.set()
         assert not lost.is_set()
@@ -248,9 +248,11 @@ async def test_reconnect_after_grace_fails_stop(
             )
             await session.commit()
         allow_reconnect = True
-        retry.set()
-        await asyncio.wait_for(lost.wait(), timeout=5)
+        with statements(db_nullpool_engine) as sent:
+            retry.set()
+            await asyncio.wait_for(lost.wait(), timeout=5)
         assert attempts == 3, "the first retry sees the expired heartbeat"
+        assert not [sql for sql in sent if "pg_try_advisory_lock" in sql], "nor is its key taken"
 
 
 async def test_startup_prunes_only_expired_heartbeats(
@@ -665,3 +667,391 @@ async def test_owner_retries_reconnect_error_but_stops_on_lease_mismatch(
         (await owner_probe(1)).set()
         await asyncio.wait_for(lost.wait(), timeout=3)
     assert verification_attempts == ["verify", "verify", "verify"], "mismatch ends verification"
+
+
+class _Clock:
+    """A process clock that only a test moves."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _beats(engine: AsyncEngine, owner_key: int) -> tuple[datetime | None, datetime | None]:
+    """When each of the two tables last saw the process; None where it has no time."""
+    async with engine.connect() as control:
+        return (
+            await control.scalar(
+                text("SELECT seen_at FROM discord_worker_heartbeats WHERE owner_key = :key"),
+                {"key": owner_key},
+            ),
+            await control.scalar(
+                text("SELECT last_seen_at FROM message_workers WHERE owner_key = :key"),
+                {"key": owner_key},
+            ),
+        )
+
+
+async def _write(engine: AsyncEngine, sql: str, owner_key: int) -> None:
+    async with engine.begin() as control:
+        await control.execute(text(sql), {"key": owner_key})
+
+
+def _aged(seconds: int) -> dict[str, str]:
+    """Statements that make each table's last beat that old."""
+    return {
+        table: f"UPDATE {table} SET {column} = clock_timestamp() - interval '{seconds} seconds' "
+        "WHERE owner_key = :key"
+        for table, column in (
+            ("discord_worker_heartbeats", "seen_at"),
+            ("message_workers", "last_seen_at"),
+        )
+    }
+
+
+@pytest.mark.parametrize("mode", ["reader", "writer"])
+async def test_a_process_registers_and_is_confirmed_before_it_serves(
+    db_nullpool_engine: AsyncEngine, owner_key: int, mode: Any
+) -> None:
+    clock, heartbeat = _Clock(), OwnerHeartbeat()
+    assert heartbeat.confirmed_at is None
+    async with hold_worker_owner(
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=asyncio.Event(),
+        mode=mode,
+        heartbeat=heartbeat,
+        clock=clock,
+        probe_interval_s=3600,
+    ):
+        assert heartbeat.confirmed_at == 1000.0
+        seen, registered = await _beats(db_nullpool_engine, owner_key)
+        assert seen is not None and registered is not None
+        async with db_nullpool_engine.connect() as control:
+            found = await control.execute(
+                text("SELECT platform, mode FROM message_workers WHERE owner_key = :key"),
+                {"key": owner_key},
+            )
+            assert found.all() == [("discord", mode)]
+
+
+async def test_a_process_does_not_start_on_a_key_that_was_used(
+    db_nullpool_engine: AsyncEngine, owner_key: int
+) -> None:
+    await _write(
+        db_nullpool_engine,
+        "INSERT INTO message_workers (owner_key, platform, mode) VALUES (:key, 'discord', 'writer')",
+        owner_key,
+    )
+    owner = hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=asyncio.Event()
+    )
+    with pytest.raises(RuntimeError, match="already registered"):
+        await owner.__aenter__()
+    assert await _beats(db_nullpool_engine, owner_key) == (None, None)
+
+
+async def test_a_beat_counts_from_before_it_was_sent(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, heartbeat = _Clock(), OwnerHeartbeat()
+    execute = AsyncConnection.execute
+
+    async def slow(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "UPDATE discord_worker_heartbeats" in str(statement):
+            clock.now += 3
+        return await execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncConnection, "execute", slow)
+    async with hold_worker_owner(
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=asyncio.Event(),
+        heartbeat=heartbeat,
+        clock=clock,
+    ):
+        before = await _beats(db_nullpool_engine, owner_key)
+        clock.now = 1005.0
+        (await owner_probe()).set()
+        await owner_probe()
+        after = await _beats(db_nullpool_engine, owner_key)
+        assert heartbeat.confirmed_at == 1005.0
+        for earlier, later in zip(before, after, strict=True):
+            assert earlier is not None and later is not None and later > earlier
+
+
+@pytest.mark.parametrize("autocommit", [False, True], ids=["transactions", "autocommit"])
+@pytest.mark.parametrize("table", ["discord_worker_heartbeats", "message_workers"])
+@pytest.mark.parametrize("how", ["deleted", "aged"])
+async def test_a_process_with_half_a_heartbeat_stops_for_good(
+    db_nullpool_engine: AsyncEngine,
+    owner_key: int,
+    owner_probe,
+    autocommit: bool,
+    table: str,
+    how: str,
+) -> None:
+    engine, lost, heartbeat = db_nullpool_engine, asyncio.Event(), OwnerHeartbeat()
+    if autocommit:
+        engine = engine.execution_options(isolation_level="AUTOCOMMIT")
+    async with hold_worker_owner(
+        engine, owner_key=owner_key, ownership_lost=lost, heartbeat=heartbeat
+    ):
+        spoil = f"DELETE FROM {table} WHERE owner_key = :key" if how == "deleted" else None
+        await _write(db_nullpool_engine, spoil or _aged(181)[table], owner_key)
+        before = await _beats(db_nullpool_engine, owner_key)
+        with statements(db_nullpool_engine) as sent:
+            (await owner_probe()).set()
+            async with hang_limit("the loss"):
+                await lost.wait()
+        assert heartbeat.lost.is_set()
+        assert await _beats(db_nullpool_engine, owner_key) == before, "neither beat was refreshed"
+        assert not [sql for sql in sent if "pg_try_advisory_lock" in sql], "no reconnect"
+
+
+@pytest.mark.parametrize("table", ["discord_worker_heartbeats", "message_workers"])
+async def test_a_process_whose_beat_ran_out_while_it_was_away_never_retakes_its_key(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, table: str
+) -> None:
+    lost = asyncio.Event()
+    async with hold_worker_owner(db_nullpool_engine, owner_key=owner_key, ownership_lost=lost):
+        await _terminate_owner(db_nullpool_engine, owner_key)
+        await _write(db_nullpool_engine, _aged(181)[table], owner_key)
+        before = await _beats(db_nullpool_engine, owner_key)
+        with statements(db_nullpool_engine) as sent:
+            (await owner_probe()).set()
+            async with hang_limit("the loss"):
+                await lost.wait()
+        assert not [sql for sql in sent if "pg_try_advisory_lock" in sql]
+        assert await _beats(db_nullpool_engine, owner_key) == before
+
+
+async def test_a_process_away_for_less_than_the_grace_goes_on(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe
+) -> None:
+    lost, heartbeat, clock = asyncio.Event(), OwnerHeartbeat(), _Clock()
+    async with hold_worker_owner(
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=lost,
+        heartbeat=heartbeat,
+        clock=clock,
+    ):
+        await _terminate_owner(db_nullpool_engine, owner_key)
+        for sql in _aged(141).values():
+            await _write(db_nullpool_engine, sql, owner_key)
+        clock.now += 141
+        (await owner_probe()).set()
+        await owner_probe()
+        assert not lost.is_set()
+        assert heartbeat.confirmed_at == 1141.0
+        await _assert_owner_lock(db_nullpool_engine, owner_key)
+
+
+async def test_a_beat_that_runs_out_while_the_key_is_retaken_is_refused(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Others may judge this process dead right before it has its lock again."""
+    lost, judged = asyncio.Event(), []
+    scalar = AsyncConnection.scalar
+
+    async def run_out_first(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any):
+        if "pg_try_advisory_lock" in str(statement) and not judged:
+            for sql in _aged(181).values():
+                await _write(db_nullpool_engine, sql, owner_key)
+            async with async_sessionmaker(db_nullpool_engine)() as session:
+                judged.append(await owner_is_alive(session, owner_key))
+        return await scalar(self, statement, *args, **kwargs)
+
+    async with hold_worker_owner(db_nullpool_engine, owner_key=owner_key, ownership_lost=lost):
+        await _terminate_owner(db_nullpool_engine, owner_key)
+        monkeypatch.setattr(AsyncConnection, "scalar", run_out_first)
+        (await owner_probe()).set()
+        async with hang_limit("the loss"):
+            await lost.wait()
+        assert judged == [False]
+        async with async_sessionmaker(db_nullpool_engine)() as session:
+            assert not await owner_is_alive(session, owner_key), "it is not alive again either"
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_a_process_silent_by_its_own_clock_does_not_even_ask(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, connected: bool
+) -> None:
+    lost, clock = asyncio.Event(), _Clock()
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, clock=clock
+    ):
+        if not connected:
+            await _terminate_owner(db_nullpool_engine, owner_key)
+        before = await _beats(db_nullpool_engine, owner_key)
+        clock.now += 180
+        with statements(db_nullpool_engine) as sent:
+            (await owner_probe()).set()
+            async with hang_limit("the loss"):
+                await lost.wait()
+        assert not [sql for sql in sent if "heartbeats" in sql or "advisory_lock" in sql]
+        assert await _beats(db_nullpool_engine, owner_key) == before
+
+
+async def test_a_loss_noticed_elsewhere_ends_the_beats(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe
+) -> None:
+    lost, heartbeat = asyncio.Event(), OwnerHeartbeat()
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost, heartbeat=heartbeat
+    ):
+        before = await _beats(db_nullpool_engine, owner_key)
+        heartbeat.lost.set()
+        (await owner_probe()).set()
+        async with hang_limit("the loss"):
+            await lost.wait()
+        assert await _beats(db_nullpool_engine, owner_key) == before
+
+
+async def test_a_clean_stop_is_recorded_before_the_key_is_free(
+    db_nullpool_engine: AsyncEngine, owner_key: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at_unlock: list[tuple[datetime | None, datetime | None]] = []
+    execute = AsyncConnection.execute
+
+    async def look(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "pg_advisory_unlock" in str(statement):
+            at_unlock.append(await _beats(db_nullpool_engine, owner_key))
+            await _assert_owner_lock(db_nullpool_engine, owner_key)
+        return await execute(self, statement, *args, **kwargs)
+
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=asyncio.Event(), mode="writer"
+    ):
+        monkeypatch.setattr(AsyncConnection, "execute", look)
+    assert at_unlock == [(None, None)]
+    async with db_nullpool_engine.connect() as control:
+        mode = await control.scalar(
+            text("SELECT mode FROM message_workers WHERE owner_key = :key"), {"key": owner_key}
+        )
+    assert mode == "writer", "the registration outlives the process"
+
+
+async def test_nothing_waits_for_the_pause_between_two_reconnects(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe
+) -> None:
+    owner_engine = MagicMock(spec=AsyncEngine, sync_engine=db_nullpool_engine.sync_engine)
+    owner_engine.connect.side_effect = db_nullpool_engine.connect
+    lost = asyncio.Event()
+    owner = hold_worker_owner(
+        owner_engine,
+        owner_key=owner_key,
+        ownership_lost=lost,
+        gateway_lock_key=owner_key + (1 << 30),
+    )
+    lease = await owner.__aenter__()
+    async with hang_limit("the gateway lease"):
+        await lease.acquire(lost)
+    await _terminate_owner(db_nullpool_engine, owner_key)
+    owner_engine.connect.side_effect = ConnectionRefusedError("database away")
+    (await owner_probe()).set()
+    await owner_probe(1)  # the guard now waits, and its pause never ends by itself
+    async with asyncio.timeout(4):  # sleep-ok: below the five seconds each would give up after
+        await lease.release()
+        await owner.__aexit__(None, None, None)
+    assert not lost.is_set()
+
+
+async def test_a_failed_lease_statement_does_not_cost_the_next_heartbeat(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe
+) -> None:
+    lost = asyncio.Event()
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost
+    ) as lease:
+        connection = lease._line.usable
+        assert connection is not None
+        with pytest.raises(SQLAlchemyError):
+            await connection.execute(text("SELECT 1 / 0"))  # and no rollback
+        before = await _beats(db_nullpool_engine, owner_key)
+        (await owner_probe()).set()
+        await owner_probe()
+        after = await _beats(db_nullpool_engine, owner_key)
+        assert before[1] is not None and after[1] is not None and after[1] > before[1]
+        assert lease._line.usable is connection, "the same connection went on"
+
+
+@pytest.mark.parametrize(("silent_s", "tries_s"), [(0, 40), (10, 30), (35, 5), (39, 5), (141, 5)])
+def test_the_time_for_tries_counts_from_the_last_beat(silent_s: float, tries_s: float) -> None:
+    """Five seconds of pause, five for the beat and thirty for tries: a late start or a late
+    beat does not add to them, and one try is always left."""
+    assert runtime_module.time_for_tries(silent_s, 5.0) == tries_s
+
+
+async def test_the_first_beat_after_a_slow_start_is_not_late_too(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, heartbeat = _Clock(), OwnerHeartbeat()
+    execute = AsyncConnection.execute
+
+    async def slow(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "INSERT INTO discord_worker_heartbeats" in str(statement):
+            clock.now += 20
+        return await execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncConnection, "execute", slow)
+    async with hold_worker_owner(
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=asyncio.Event(),
+        heartbeat=heartbeat,
+        clock=clock,
+    ):
+        assert heartbeat.confirmed_at == 1000.0
+        (await owner_probe(0)).set()
+        await owner_probe()
+        assert heartbeat.confirmed_at == 1020.0
+
+
+@pytest.mark.parametrize("away", [True, False], ids=["reconnecting", "beating"])
+@pytest.mark.parametrize("how", ["noticed elsewhere", "by its clock"])
+async def test_a_loss_during_a_statement_is_seen_right_after_it(
+    db_nullpool_engine: AsyncEngine,
+    owner_key: int,
+    owner_probe,
+    monkeypatch: pytest.MonkeyPatch,
+    away: bool,
+    how: str,
+) -> None:
+    """The lock is not taken again, and the beat does not count."""
+    lost, heartbeat, clock = asyncio.Event(), OwnerHeartbeat(), _Clock()
+    asked = "SELECT EXISTS" if away else "UPDATE discord_worker_heartbeats"
+    real = {name: getattr(AsyncConnection, name) for name in ("scalar", "execute")}
+
+    def patched(name: str) -> Any:
+        async def run(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            if asked in str(statement):
+                if how == "by its clock":
+                    clock.now += 180
+                else:
+                    heartbeat.lost.set()
+            return await real[name](self, statement, *args, **kwargs)
+
+        return run
+
+    async with hold_worker_owner(
+        db_nullpool_engine,
+        owner_key=owner_key,
+        ownership_lost=lost,
+        heartbeat=heartbeat,
+        clock=clock,
+    ):
+        if away:
+            await _terminate_owner(db_nullpool_engine, owner_key)
+        for name in real:
+            monkeypatch.setattr(AsyncConnection, name, patched(name))
+        with statements(db_nullpool_engine) as sent:
+            (await owner_probe()).set()
+            async with hang_limit("the loss"):
+                await lost.wait()
+        assert heartbeat.confirmed_at == 1000.0 and heartbeat.lost.is_set()
+        assert [sql for sql in sent if asked in sql], "it did ask"
+        assert not [sql for sql in sent if "pg_try_advisory_lock" in sql]

@@ -684,17 +684,23 @@ def native_owner_gate(deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID
 
 
 async def _note_private_tools(deps: TurnDeps, tenant_id: uuid.UUID) -> None:
-    """Record on the running fire that its session took the private list. A fire that is gone
-    refuses the send."""
-    from daimon.core.private_job import tools_digest
-    from daimon.core.stores.execution_grants import record_tools_digest
+    """Record on the running fire that its session took the private list. A fire that is gone,
+    or that took another list before, refuses the send."""
+    from daimon.core.routine_approval import note_private_tools
 
     fire = current_routine_fire()
     if fire is not None:
+        routine_id, execution_id = fire
         async with deps.sessionmaker.begin() as db:
-            if await record_tools_digest(db, tenant_id, *fire, tools_digest(deps.settings)):
+            if await note_private_tools(
+                db,
+                deps.settings,
+                tenant_id=tenant_id,
+                routine_id=routine_id,
+                execution_id=execution_id,
+            ):
                 return
-    raise AdmissionDenied(reason="invoker_not_allowed")
+    raise AdmissionDenied(reason="private_job_unconfirmed")
 
 
 async def dm_session_authority(

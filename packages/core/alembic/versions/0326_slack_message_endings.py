@@ -8,8 +8,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0325_slack_message_endings"
-down_revision: str | None = "0324_teams_message_open_idx"
+revision: str = "0326_slack_message_endings"
+down_revision: str | None = "0325_discord_message_endings"
 branch_labels: str | None = None
 depends_on: str | None = None
 

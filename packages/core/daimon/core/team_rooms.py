@@ -24,17 +24,18 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import TEAM_ROOM_TYPES, is_client_name
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.errors import DaimonError
-from daimon.core.permissions import SEALED_REFUSAL, is_team_room, with_team_room
+from daimon.core.permissions import SEALED_REFUSAL, is_team_room, with_team_room, without_team_rooms
 from daimon.core.stores.access_policy import (
-    load_access_policy,
+    load_access_policy_to_change,
     lock_access_policy,
     policy_write_transaction,
     set_access_policy,
 )
-from daimon.core.stores.channel_changes import record_change
+from daimon.core.stores.channel_changes import record_change, record_changes
 from daimon.core.stores.domain import ChangeSurface
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -98,6 +99,14 @@ def check_team_room_target(target: TeamRoomTarget | None) -> None:
         raise TeamRoomRefused("client_name")
 
 
+def _require_may_mark(policy: TenantAccessPolicy, subject: Subject, channel_id: str) -> None:
+    place = Place(channel_id=channel_id)
+    decision = authorize(policy, subject=subject, action=Action.SET_CHANNEL_RULE, place=place)
+    if not decision:
+        sealed = decision.reason == "sealed_channel"
+        raise TeamRoomRefused("sealed_channel" if sealed else "admin_required")
+
+
 async def set_team_room(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -122,23 +131,14 @@ async def set_team_room(
         raise TeamRoomRefused("not_discord")
     async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
         await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
-        decision = authorize(
-            policy,
-            subject=subject,
-            action=Action.SET_CHANNEL_RULE,
-            place=Place(channel_id=channel_id),
-        )
-        if not decision:
-            raise TeamRoomRefused(
-                "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
-            )
+        policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
+        _require_may_mark(policy, subject, channel_id)
         before = is_team_room(policy, channel_id)
         if on and not before:
             check_team_room_target(target)
         updated = with_team_room(policy, channel_id, on=on)
         if updated != policy:
-            await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+            await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
             await record_change(
                 session,
                 tenant_id=tenant_id,
@@ -162,25 +162,31 @@ async def clear_team_rooms(
     actor_account_id: uuid.UUID | None = None,
     surface: ChangeSurface = "cli",
 ) -> tuple[str, ...]:
-    """Clear every team-room mark of the server and return the rooms that had one.
+    """Clear every team-room mark of the server, all or none, and return the rooms that had one.
 
     For an operator before a build that does not know the mark is started again: that
     build cannot read a policy that holds one.
     """
-    cleared: list[str] = []
-    async with sessionmaker() as session:
-        rooms = (await load_access_policy(session, tenant_id=tenant_id)).team_room_ids
-    for channel_id in rooms:
-        change = await set_team_room(
-            sessionmaker,
-            tenant_id=tenant_id,
-            platform=platform,
-            channel_id=channel_id,
-            on=False,
-            subject=subject,
-            actor_account_id=actor_account_id,
-            surface=surface,
-        )
-        if change.changed:
-            cleared.append(channel_id)
-    return tuple(cleared)
+    if platform != "discord":
+        raise TeamRoomRefused("not_discord")
+    async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+        await lock_access_policy(session, tenant_id=tenant_id)
+        policy, base = await load_access_policy_to_change(session, tenant_id=tenant_id)
+        rooms = policy.team_room_ids
+        for channel_id in rooms:
+            _require_may_mark(policy, subject, channel_id)
+        if rooms:
+            updated = without_team_rooms(policy)
+            await set_access_policy(session, tenant_id=tenant_id, policy=updated, base=base)
+            await record_changes(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_ids=rooms,
+                setting=TEAM_ROOM_SETTING,
+                before=True,
+                after=False,
+                actor_account_id=actor_account_id,
+                surface=surface,
+            )
+    return rooms

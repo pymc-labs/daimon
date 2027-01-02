@@ -20,8 +20,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 from alembic import op
 
-revision: str = "0326_slack_open_messages_idx"
-down_revision: str | None = "0325_slack_message_endings"
+revision: str = "0327_slack_open_messages_idx"
+down_revision: str | None = "0326_slack_message_endings"
 branch_labels: str | None = None
 depends_on: str | None = None
 

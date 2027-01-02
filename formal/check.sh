@@ -19,9 +19,10 @@
 # TLC reports a temporal violation without naming the property, so the name is
 # taken from the config's PROPERTY/PROPERTIES list, which must then hold exactly
 # one property; otherwise the verdict is violates:temporal(<p1>|<p2>...).
-# One TLC worker per config keeps the state counts reproducible, which is what
-# lets them be pinned; a multi-worker run stops at a scheduling-dependent point
-# on a violation. Configs are independent, so up to TLC_JOBS of them run at the
+# Pin counts with one TLC worker per config. For expected temporal violations
+# the registry also sets -lncheck final to avoid stopping at a timed check.
+# A multi-worker run stops at a scheduling-dependent point on a violation.
+# Configs are independent, so up to TLC_JOBS of them run at the
 # same time (default: the CPU count, at most 4). Each is still a single-worker
 # TLC, so the verdicts and state counts do not depend on TLC_JOBS. Each config
 # prints one report when it finishes, so reports come in completion order.

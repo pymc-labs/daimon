@@ -440,6 +440,25 @@ async def _private_authority(
     )
 
 
+async def _prove_private(
+    session: AsyncSession, settings: Settings | None, run: RunIdentity, grant: ContainedGrant
+) -> bool:
+    """The proof names the private list, so a request that holds anything else has none."""
+    from daimon.core.private_job import is_private_surface
+    from daimon.core.routine_approval import note_private_tools
+
+    if not is_private_surface(settings, grant):
+        return False
+    routine_id = await private_fire_routine_id(session, tenant_id=run.tenant_id, fire_id=run.id)
+    return routine_id is not None and await note_private_tools(
+        session,
+        settings,
+        tenant_id=run.tenant_id,
+        routine_id=routine_id,
+        execution_id=run.id,
+    )
+
+
 async def _watch_authority(
     session: AsyncSession, settings: Settings | None, run: RunIdentity, session_id: str | None
 ) -> bool:
@@ -524,10 +543,18 @@ class KindRules:
 class _Kind:
     authority: Callable[[AsyncSession, Settings | None, RunIdentity, str | None], Awaitable[bool]]
     rules: KindRules = KindRules()
+    # What a checked request proves of its run, written before the send; None proves nothing.
+    prove: (
+        Callable[
+            [AsyncSession, Settings | None, RunIdentity, ContainedGrant],
+            Awaitable[bool],
+        ]
+        | None
+    ) = None
 
 
 _KINDS: Mapping[str, _Kind] = {
-    "private_job": _Kind(_private_authority, KindRules(dispatched=True)),
+    "private_job": _Kind(_private_authority, KindRules(dispatched=True), prove=_prove_private),
     "watch_report": _Kind(_watch_authority),
 }
 
@@ -563,6 +590,17 @@ async def authority(
         return await authority_or_unread(session, settings, run, session_id=session_id)
     except AUTHORITY_UNREAD:
         return False
+
+
+async def prove_checked(
+    session: AsyncSession, settings: Settings | None, run: RunIdentity, grant: ContainedGrant
+) -> bool:
+    """Write what a request of `run` proves once its tools were found to be exactly `grant`'s,
+    in the caller's transaction. False when it may not be sent."""
+    kind = _KINDS.get(run.kind)
+    if kind is None:
+        return False
+    return kind.prove is None or await kind.prove(session, settings, run, grant)
 
 
 def contained_tool_policy(run: ContainedGrant) -> dict[str, list[str]]:
@@ -612,5 +650,6 @@ __all__ = [
     "kind_rules",
     "outside_grant",
     "parse_contained_claim",
+    "prove_checked",
     "verified_grant",
 ]

@@ -64,6 +64,7 @@ from daimon.adapters.discord.reactions import (
     arrange_reactions,
     remember_model_message,
 )
+from daimon.adapters.discord.request_guard import wanted_now, while_wanted
 from daimon.adapters.discord.split import split_for_discord_safe
 from daimon.adapters.discord.tables import render_discord_tables
 from daimon.adapters.discord.thread_gone import ThreadStopped
@@ -191,6 +192,9 @@ class _TerminalWrite:
 
     edit: EditFn
     kwargs: dict[str, Any]
+    #: A failure asks before each request whether this process may still show it, also when
+    #: the render is sent again later. An answer and a person's Stop are always wanted.
+    wanted: Callable[[], bool]
 
 
 class _CardWriteSequencer:
@@ -249,7 +253,7 @@ class _CardWriteSequencer:
             if "embed" in render:
                 embed = render.pop("embed")
                 render["embeds"] = [embed] if embed is not None else []
-            self.terminal[message_id] = _TerminalWrite(edit, render)
+            self.terminal[message_id] = _TerminalWrite(edit, render, wanted_now())
             self.terminal_version[message_id] = self.terminal_version.get(message_id, 0) + 1
             self.terminal_ready.discard(message_id)
             token = object()
@@ -332,7 +336,8 @@ class _CardWriteSequencer:
     ) -> None:
         try:
             if epoch == self.epoch and version == self.terminal_version.get(self.key(message)):
-                await write.edit(message, _allow_replacement=False, **write.kwargs)
+                with while_wanted(write.wanted):
+                    await write.edit(message, _allow_replacement=False, **write.kwargs)
         except Exception:
             log.warning("turn.terminal_card_reassert_failed", exc_info=True)
         finally:
@@ -528,10 +533,13 @@ class DiscordTurnLifecycle(OutputGate):
         alert_webhook_url: SecretStr | None = None,
         thread_stopped: Callable[[], bool] | None = None,
         stopped_for_switch: Callable[[], bool] | None = None,
+        may_show_failure: Callable[[], bool] = lambda: True,
     ) -> None:
         # Once the turn's thread is gone or closed, nothing more is written:
         # no progress edit, no terminal card, no replacement for a missing card.
         self._thread_stopped = thread_stopped or (lambda: False)
+        # Asked before each request that turns the card into a failure.
+        self._may_show_failure = may_show_failure
         # A stop that makes way for another agent: the message is asked again by itself.
         self._stopped_for_switch = stopped_for_switch or (lambda: False)
         self._requester_id = requester_id
@@ -672,6 +680,7 @@ class DiscordTurnLifecycle(OutputGate):
             )
         # The card's last terminal render (text, embeds, view), for a stale replacement.
         self._terminal_card_render: dict[str, Any] = {}
+        self._terminal_card_wanted = wanted_now()
         self._terminal_reassert_task: asyncio.Task[None] | None = None
         # A terminal render reached Discord (or there was by design nothing to
         # show), so the card is no longer a pending card with a Stop button.
@@ -1121,6 +1130,7 @@ class DiscordTurnLifecycle(OutputGate):
             self._terminal_card_render = {
                 key: kwargs[key] for key in ("content", "embeds", "view") if key in kwargs
             }
+            self._terminal_card_wanted = wanted_now()
         try:
             replacement = await edit(message, **kwargs)
         except discord.HTTPException as err:
@@ -1208,13 +1218,14 @@ class DiscordTurnLifecycle(OutputGate):
         )
         try:
             self._card_writes.track(replacement)
-            await owner._edit_message(
-                replacement,
-                terminal_override=True,
-                recover_missing=False,
-                _allow_replacement=False,
-                **render,
-            )
+            with while_wanted(owner._terminal_card_wanted):
+                await owner._edit_message(
+                    replacement,
+                    terminal_override=True,
+                    recover_missing=False,
+                    _allow_replacement=False,
+                    **render,
+                )
         except Exception:
             log.warning("turn.stale_replacement_reconcile_failed", exc_info=True)
         return True
@@ -1433,6 +1444,7 @@ class DiscordTurnLifecycle(OutputGate):
             if not summary_on_card:
                 self._terminal_shown = True  # the answer that follows is the turn's end
                 return
+            self._terminal_card_wanted = wanted_now()
             self._message_ref = await self._send_message(
                 role="status", **_card_send(content, mention=mention)
             )
@@ -1476,7 +1488,8 @@ class DiscordTurnLifecycle(OutputGate):
             body = "Send your message again." if self._in_dm else "@mention Daimon to try again."
         self._state = update(self._state, EmbedEvent(kind="error", label=title))
         self._state = dataclasses.replace(self._state, notice=body, notice_title=title)
-        await self._flush_terminal()
+        with while_wanted(self._may_show_failure):
+            await self._flush_terminal()
 
     async def _persist_sealed_responses(self, state: TurnState) -> None:
         """Post sealed answers (text blocks a later tool call made immutable)
@@ -1855,8 +1868,8 @@ class DiscordTurnLifecycle(OutputGate):
         # terminal render, which a repair re-sends. Its attachments are already up:
         # the edit leaves them, and its file items point at them again.
         render: dict[str, Any]
+        write = self._card_writes.terminal.get(self._card_writes.key(message))
         if self._summary_on_card:
-            write = self._card_writes.terminal.get(self._card_writes.key(message))
             kept = write.kwargs if write is not None else {}
             files: list[discord.ui.Item[Any]] = [
                 discord.ui.File(f"attachment://{name}") for name in self._summary_files
@@ -1867,9 +1880,14 @@ class DiscordTurnLifecycle(OutputGate):
             }
         else:
             render = _classic_write(shown)
-        return await self._edit_message(
-            message, terminal_override=True, recover_missing=False, **render
-        )
+        if write is not None:
+            wanted = write.wanted
+        else:  # a card that went up with its last render, or an answer's own message
+            wanted = self._terminal_card_wanted if self._summary_on_card else wanted_now()
+        with while_wanted(wanted):
+            return await self._edit_message(
+                message, terminal_override=True, recover_missing=False, **render
+            )
 
     async def _restore_card_summary(self) -> None:
         """Put the summary back on the card when the pinged answer could not carry it.
@@ -1956,7 +1974,8 @@ class DiscordTurnLifecycle(OutputGate):
             if self._thread_stopped():
                 self._skip_terminal()
                 return
-            await self._deliver_failure(state, err)
+            with while_wanted(self._may_show_failure):
+                await self._deliver_failure(state, err)
         finally:
             self._mark_ended()
             self._card_writes.queue_repair()

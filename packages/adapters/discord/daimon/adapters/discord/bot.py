@@ -7,13 +7,21 @@ import contextlib
 import functools
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypedDict, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -88,6 +96,15 @@ from daimon.adapters.discord.lifecycle import (
 )
 from daimon.adapters.discord.member_sync import MemberSync
 from daimon.adapters.discord.membership import GatewayMembershipResolver, member_facts
+from daimon.adapters.discord.message_lifecycle import (
+    HOLD_BACK_S,
+    DiscordMessages,
+    Fetched,
+    HandOver,
+    MessagesLost,
+    NotStarted,
+    key_of,
+)
 from daimon.adapters.discord.names import (
     bot_channel_lookup,
     list_guilds_once,
@@ -110,6 +127,11 @@ from daimon.adapters.discord.provider_actions import (
     provider_action_options,
 )
 from daimon.adapters.discord.reactions import QUEUED, WORKING
+from daimon.adapters.discord.request_guard import (
+    NoLongerWanted,
+    request_trace,
+    while_wanted,
+)
 from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -233,12 +255,15 @@ from daimon.core.stores.audience_facts import FACTS_WAIT_S, list_channel_facts
 from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
+    DISCORD_ROWS,
     MessageClaim,
     claim_message,
+    fail_unfound_card,
     finish_messages,
     has_released_messages,
     prune_old_messages,
     replay_channels,
+    routed_as_chat,
     unposted_thread_for_message,
 )
 from daimon.core.stores.domain import (
@@ -252,6 +277,8 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
+from daimon.core.stores.message_endings import Key
+from daimon.core.stores.message_workers import prune_workers
 from daimon.core.stores.pending_skill_adds import is_affirmative
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
@@ -290,6 +317,7 @@ from daimon.core.thread_naming import (
     naming_text,
     strip_mentions,
 )
+from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
     AdmissionDenied,
@@ -317,11 +345,18 @@ from daimon.core.turn.errors import (
     SessionPreparationFailed,
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.message_endings import within
+from daimon.core.turn.message_queue import Ended, Lease, Leaving, Permission
 from daimon.core.turn.mutation_gate import initial_send_prefix, send_prefix
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
+from daimon.core.turn.notices import (
+    UNSURE_NOTICE,
+    RefusalNouns,
+    admission_refusal_text,
+    short_ref,
+)
 from daimon.core.turn.orphan_card import decide_orphan_card, read_orphan_turn
 from daimon.core.turn.outcomes import observe_turn, record_refusal
-from daimon.core.turn.output import OutputAuthorization
+from daimon.core.turn.output import OutputAuthorization, output_authorization
 from daimon.core.turn.prepare import (
     PreparedTurn,
     admitted_session_scope,
@@ -406,8 +441,16 @@ _DRAIN_GRACE_S: float = 60.0
 _DRAIN_CLEANUP_S: float = 5.0
 _DRAIN_CARD_EDITS_S: float = 5.0
 #: Budget-limit DMs and the named-hold poller share this wait. The maximum
-#: drain is 60 + 10 + 5 + 5 = 80 s, below Docker's 90 s stop grace.
+#: drain is 60 + 10 + 5 + 5 = 80 s, and 83 s where messages are recorded: their record
+#: closes in 8 s beside the last step. The runtime may then wait 5 s more for turns the
+#: drain did not cancel. These limits add up to 88 s. Closing the gateway and giving back its
+#: lease come on top. Docker ends the process after 90 s (`stop_grace_period` in the compose
+#: file); the documented deploy command allows 95 s.
 _DRAIN_NOTICES_S: float = 10.0
+#: One more try of a claim whose answer was lost.
+_CLAIM_AGAIN_S: float = 5.0
+#: Loading the files of a message that is offered to the running reply, all of them together.
+_OFFER_FILES_S: float = 60.0
 
 # Bounded concurrency for the on_ready re-seed sweep. Each tenant reconcile
 # issues roughly two dozen Skills API calls (a read per seeded skill, plus an
@@ -515,6 +558,51 @@ class _ThreadOpenFailed(Exception):
     Raised from the creation error, so the turn boundary logs it without
     posting a second error message.
     """
+
+
+class _RecordedTurn(TypedDict, total=False):
+    """What only a recorded turn is given (`DaimonBot._handle_mention`)."""
+
+    hand: HandOver | None
+    in_thread: discord.Thread | None
+
+
+async def _in_time(load: steering.Load) -> steering.Attached:
+    """Load a message's files for a running reply, all of them within one limit.
+
+    Over it while they are prepared, the next reply has the message. The bytes of clips and
+    workspace files are read later, one by one (`turn_media`): one that comes too late is a
+    link only, like any file that could not be read.
+    """
+    until = asyncio.get_running_loop().time() + _OFFER_FILES_S
+
+    async def timed(read: Callable[[], Awaitable[bytes | None]]) -> bytes | None:
+        async with asyncio.timeout_at(until):
+            return await read()
+
+    async with asyncio.timeout_at(until):
+        files = await load()
+    return replace(
+        files,
+        videos=[replace(v, read=functools.partial(timed, v.read)) for v in files.videos],
+        files=[replace(f, read=functools.partial(timed, f.read)) for f in files.files],
+    )
+
+
+class _Marker:
+    """The reaction on a message for as long as one placement of it waits."""
+
+    #: Set once the reaction is up: only then is there something to take off.
+    shown: str | None = None
+
+
+class _RecordedCard(TypedDict, total=False):
+    """What `post_initial_turn_card` is told about the messages a turn answers."""
+
+    message_ids: tuple[str, ...]
+    hand: HandOver | None
+    may_act: Callable[[], bool]
+    on_card: Callable[[uuid.UUID], None] | None
 
 
 async def _explain_thread_open_failure(message: discord.Message) -> None:
@@ -901,7 +989,12 @@ class DaimonBot(commands.Bot):
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         # Member lists load in the background (MemberSync), so ready is never held for them.
-        super().__init__(command_prefix=[], intents=intents, chunk_guilds_at_startup=False)  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
+        super().__init__(
+            command_prefix=[],  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
+            intents=intents,
+            chunk_guilds_at_startup=False,
+            http_trace=request_trace(),
+        )
         # Explicit in-process ingress only; normal gateway/HTTP and time remain
         # untouched when neither dependency is supplied.
         if http_client is not None:
@@ -1003,6 +1096,8 @@ class DaimonBot(commands.Bot):
         self._pending: dict[int, list[discord.Message]] = {}
         # The queue marker on each queued message: ⌛, or 📨 with status reactions.
         self._queued_reactions: dict[int, str] = {}
+        # Where messages are recorded: the marker of each message's placement in a queue.
+        self._markers: dict[int, _Marker] = {}
         # Threads whose running turn lost its thread (deleted) or its right to write
         # to it (archived), so the card lifecycle and the bot agree on one answer.
         self._thread_stops = ThreadStops()
@@ -1106,6 +1201,34 @@ class DaimonBot(commands.Bot):
         self._turn_card_recovery_lock = asyncio.Lock()
         self._boot_card_recovery_task: asyncio.Task[None] | None = None
         self._live_turn_card_intent_ids: set[uuid.UUID] = set()
+        # The rest of this block is used while messages are recorded (`_messages.queue`).
+        # The running reply of each thread whose card is up, with that card's intent: only
+        # it is offered follow-ups.
+        self._accepting: dict[int, tuple[steering.Reply, uuid.UUID]] = {}
+        # An opening mention waiting in a thread that another turn has: where it runs.
+        self._sent_on: dict[int, discord.Thread] = {}
+        # Messages admitted again after their thread was let go: done once one was placed,
+        # True when it waits in a lease again.
+        self._placing: dict[int, asyncio.Future[bool]] = {}
+        # The handlers of messages that arrived; a shutdown waits for them like for turns.
+        self._intake: set[asyncio.Task[Any]] = set()
+        self._drain_task: asyncio.Task[None] | None = None
+        self._messages = DiscordMessages(
+            runtime,
+            threads=self._processing,
+            served=self._served,
+            channel_of=self._channel_by_id,
+            permission=self._may_send,
+            thread_stops=self._thread_stops,
+            accepts=self._accepts,
+            place_of=lambda message: self._sent_on.get(message.id) or message.channel,
+            ended=self._queue_ended,
+            release=self._release_leased,
+        )
+        # What a dead process left waits for the start's scan, which may answer it.
+        self._start_hold = self._messages.hold_back_for_replay(limit_s=None)
+        #: The `on_ready` calls that can still start that scan. Two can overlap.
+        self._readies_before_scan = 0
         # Set by setup_hook, which runs after login and before the gateway
         # connects, so it is set before any message or interaction can arrive.
         # From then on every turn entry passes the sweep barrier. Left unset
@@ -1290,8 +1413,20 @@ class DaimonBot(commands.Bot):
         card edits, the bug the deferral exists to avoid, and the agent can be
         asked again. The check and the claim have no await between them, so a
         mention arriving during the archive queues; it is handed back to
-        `on_message` afterwards, which gates and counts it like any mention.
+        `on_message` afterwards, which gates and counts it like any mention. A
+        recorded one keeps its row and its place, and runs in this thread.
         """
+        if self._messages.queue is not None:
+            if thread.id in self._processing or thread.id in self._deferred_dispatch:
+                log.info("turn.thread_archive_skipped_busy", thread_id=thread.id)
+                return
+            if (lease := self._claim_thread(thread, new_turn=False)) is None:
+                return
+            try:
+                await archive_thread_quietly(thread)
+            finally:
+                self._let_go(lease, thread, resume=True)
+            return
         if (
             thread.id in self._processing
             or self._pending.get(thread.id)
@@ -1439,24 +1574,49 @@ class DaimonBot(commands.Bot):
             self._room_write_recovery_task.cancel()
 
     async def close(self) -> None:
+        await self.close_record()
+        await super().close()
+
+    async def close_record(self) -> None:
+        """End the intake and the message record while Discord and the database still work.
+
+        A drain has done it already. Without one, as when the gateway gives up, nothing else
+        would. Repeating it is safe.
+        """
+        self.stop_intake()
         self._named_hold_stop.set()
         self._write_cards_closed = True
         self._stop_write_card_refreshes()
-        await super().close()
+        await self._messages.close()
+
+    def stop_intake(self) -> None:
+        """Take no new work from this step on: for a signal, before any task runs again. First,
+        a turn cut short from here on keeps its marker for the next process."""
+        self.runtime.turn_deps.running_turns.begin_shutdown()
+        self.draining = True
+        self._messages.stop()
 
     async def _drain_and_close(self) -> None:
         """Graceful shutdown drain.
 
-        Flips draining=True so on_message rejects new mentions, then waits
+        Flips draining=True so on_message starts nothing new, then waits
         until no turn is running -- no claimed thread, no held turn slot and no
         turn inside `run_prepared_turn`, whichever entry point started it -- or
         the grace window elapses. Then it stops granting turn slots, cancels
         what is left, waits for their cleanup and retained card writes, and
         closes the client. A cancelled turn's provider session is left for
         recovery, not abandoned: see `docs/architecture.md`.
+
+        A signal and a lost owner can both ask for it: there is one drain, every caller
+        waits for it, and a caller that is cancelled does not stop it.
         """
         self.runtime.turn_deps.running_turns.begin_shutdown()
-        self.draining = True
+        self.stop_intake()
+        if self._drain_task is None:
+            self._drain_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._drain_task)
+
+    async def _drain(self) -> None:
         self._named_hold_stop.set()
         self._stop_write_card_refreshes()
         # Held direct messages are answered now, inside the grace window.
@@ -1500,14 +1660,30 @@ class DaimonBot(commands.Bot):
         # marker stays for the next process's orphan sweep, and a DM interrupts
         # its own session (`RunningTurns.is_drain_cancel`).
         self.turn_queue.stop_dispatch()
+        # A message that arrives from here on would have nobody left to finish storing it.
+        self._messages.admitting = False
         cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
-            self._running_turn_tasks(), timeout=_DRAIN_CLEANUP_S
+            self._running_turn_tasks() | self._intake | self._messages.loops(),
+            timeout=_DRAIN_CLEANUP_S,
         )
         if cancelled:
             log.info("discord.drain_cancelling", turns=cancelled)
         if pending:
             log.warning("discord.drain_turn_cleanup_pending", remaining=pending)
 
+        # The message record closes beside the card edits, with limits of its own: one after
+        # the other they would outlast the stop grace.
+        try:
+            ends = await asyncio.gather(
+                self._drain_cards(), self._messages.close(), return_exceptions=True
+            )
+            for error in ends:
+                if error is not None:
+                    log.warning("discord.drain_step_failed", error_type=type(error).__name__)
+        finally:
+            await self.close()
+
+    async def _drain_cards(self) -> None:
         # Both retained lifecycle writes and confirmation edits need the HTTP
         # client. Share one deadline so either kind cannot extend shutdown.
         deadline = asyncio.get_running_loop().time() + _DRAIN_CARD_EDITS_S
@@ -1518,7 +1694,6 @@ class DaimonBot(commands.Bot):
         retained = await drain_retained_card_tasks(remaining_s)
         if retained:
             log.warning("discord.drain_retained_card_tasks_pending", remaining=retained)
-        await self.close()
 
     async def _edit_expired_credential_card(self, row: CredentialRequestRow) -> bool:
         from daimon.adapters.discord.posted_controls import edit_expired_posted_card
@@ -2481,7 +2656,7 @@ class DaimonBot(commands.Bot):
     async def _sealed_forward_sources(
         self,
         forward_messages: Sequence[discord.Message],
-        message: discord.Message,
+        room: discord.abc.MessageableChannel,
         tenant_id: uuid.UUID,
     ) -> frozenset[str]:
         """The source rooms of forwards that stay out of this turn: every sealed one but the
@@ -2489,7 +2664,7 @@ class DaimonBot(commands.Bot):
         fact (narrow) counts."""
         if not any(getattr(m, "message_snapshots", None) for m in forward_messages):
             return frozenset()
-        here = {str(message.channel.id), str(getattr(message.channel, "parent_id", None))}
+        here = {str(room.id), str(getattr(room, "parent_id", None))}
         raw = [getattr(getattr(m, "reference", None), "channel_id", None) for m in forward_messages]
         sources = {str(source) for source in raw if source is not None}
         sources |= {
@@ -2502,12 +2677,31 @@ class DaimonBot(commands.Bot):
 
     async def _prune_message_admissions(self) -> None:
         tenants = await list_tenants_by_platform(self.runtime.sessionmaker, platform="discord")
+        debts = reopened = 0
         async with self.runtime.sessionmaker() as session:
             for tenant in tenants:
-                await prune_old_messages(
-                    session, tenant_id=tenant.id, cutoff=datetime.now(UTC) - MESSAGE_LEDGER_HORIZON
+                pruned = await prune_old_messages(
+                    session,
+                    tenant_id=tenant.id,
+                    cutoff=datetime.now(UTC) - MESSAGE_LEDGER_HORIZON,
+                    departed=self._departed(tenant),
                 )
+                debts += pruned.debts
+                reopened += pruned.reopened
             await session.commit()
+        if debts:
+            log.warning("discord.admissions.debts_expired", messages=debts)
+        if reopened:
+            log.warning("discord.admissions.reopened_after_notice", messages=reopened)
+        # Apart from the prune: its locks make every process's heartbeat wait.
+        async with self.runtime.sessionmaker.begin() as session:
+            await prune_workers(session, platform="discord", rows=DISCORD_ROWS)
+
+    def _departed(self, tenant: TenantRow) -> bool:
+        """Whether the bot is certainly no member of a server it would serve. A server of
+        another deployment, or a connection that is not ready, proves nothing."""
+        guild_id = int(tenant.external_id)
+        return self._allows_guild(guild_id) and self.is_ready() and self.get_guild(guild_id) is None
 
     async def _sweep_aged_turn_cards(self) -> None:
         if self._turn_card_recovery_lock.locked() or (
@@ -2542,29 +2736,61 @@ class DaimonBot(commands.Bot):
         if not intents:
             return
         async with self._turn_card_recovery_lock:
-            await self.wait_until_ready()
-            intent_iter = iter(intents)
-
-            async def worker() -> None:
-                for intent in intent_iter:
-                    try:
-                        await self._reconcile_turn_card_intent(intent, restarted=restarted)
-                    except Exception:
-                        log.warning(
-                            "turn.card_intent_recovery_failed",
-                            intent_id=str(intent.id),
-                            exc_info=True,
-                        )
-
-            await asyncio.gather(
-                *(worker() for _ in range(min(_TURN_CARD_RECOVERY_CONCURRENCY, len(intents))))
+            # Recovery reopens the messages of a card that never went up, for a scan to
+            # answer: until then the pass must not tell their senders that they failed.
+            hold = self._messages.hold_back_for_replay(
+                intent.id for intent in intents if intent.message_id is None
             )
-            async with self.runtime.sessionmaker() as session:
-                released = await has_released_messages(
-                    session, intent_ids=(intent.id for intent in intents)
-                )
-            if released:
-                self._spawn(self._replay_missed_messages())
+            try:
+                scan = await self._reconcile_then_replay(intents, restarted=restarted)
+                if scan is not None and hold is not None:
+                    scan.add_done_callback(hold.open)
+                    hold = None
+            finally:
+                if hold is not None:
+                    hold.open()
+
+    async def _reconcile_then_replay(
+        self, intents: list[TurnCardIntentRow], *, restarted: bool
+    ) -> asyncio.Task[None] | None:
+        """Recover the cards; the scan it started for messages that came free again, if any."""
+        await self.wait_until_ready()
+        intent_iter = iter(intents)
+
+        async def worker() -> None:
+            for intent in intent_iter:
+                try:
+                    await self._reconcile_turn_card_intent(intent, restarted=restarted)
+                except Exception:
+                    log.warning(
+                        "turn.card_intent_recovery_failed",
+                        intent_id=str(intent.id),
+                        exc_info=True,
+                    )
+                if intent.message_id is None:
+                    await self._end_at_unfound_card(intent)
+
+        await asyncio.gather(
+            *(worker() for _ in range(min(_TURN_CARD_RECOVERY_CONCURRENCY, len(intents))))
+        )
+        async with self.runtime.sessionmaker() as session:
+            released = await has_released_messages(
+                session, intent_ids=(intent.id for intent in intents)
+            )
+        if released:
+            return self._spawn(self._replay_missed_messages())
+        return None
+
+    async def _end_at_unfound_card(self, intent: TurnCardIntentRow) -> None:
+        """The pass tells the senders whose card may be up, but could not be closed."""
+        try:
+            async with self.runtime.sessionmaker.begin() as session:
+                ended = await fail_unfound_card(session, intent_id=intent.id)
+        except Exception:
+            log.warning("turn.card_intent_unfound_failed", intent_id=str(intent.id), exc_info=True)
+            return
+        if ended:
+            log.warning("turn.card_intent_unfound", intent_id=str(intent.id), messages=len(ended))
 
     async def _reconcile_turn_card_intent(
         self,
@@ -2736,17 +2962,21 @@ class DaimonBot(commands.Bot):
                 )
 
     async def _guild_is_served(self, guild_id: int) -> bool:
+        """The gate: a server whose row cannot be read is not served either."""
+        return await self._read_guild_served(guild_id) is True
+
+    async def _read_guild_served(self, guild_id: int) -> bool | None:
         """Read this server's row now (never kept between events, so a retire takes effect).
 
-        A server that is archived, retired or unknown to the list is not served; so is one
-        whose row cannot be read.
+        A server that is archived, retired or unknown to the list is not served. None when
+        its row cannot be read.
         """
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
         try:
             row = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
         except Exception:  # an unreadable row is not a reason to answer an unlisted server
             log.warning("workspace_gate_unread", guild_id=str(guild_id))
-            return False
+            return None
         return not AllowedWorkspaces.of(self.runtime.settings).refuses_row(
             "discord", str(guild_id), row
         )
@@ -2888,36 +3118,53 @@ class DaimonBot(commands.Bot):
     async def on_ready(self) -> None:
         """Forward-only reconcile sweep: provision-if-missing, re-seed pending/failed,
         sync the command tree. NO archive-on-absence."""
-        log.info("bot_ready", user=str(self.user))
-        environment_name = self.runtime.settings.environment.name
-        command_guild_ids = (
-            set(self.runtime.settings.discord.command_guild_ids)
-            if self.runtime.settings.discord is not None
-            else set[int]()
-        )
-        non_production = self._non_production
-        log.info(
-            "discord_command_environment",
-            environment=environment_name if non_production else "production",
-            allowlist_size=len(command_guild_ids),
-        )
-        if non_production and not command_guild_ids:
-            log.warning("discord_command_allowlist_empty", environment=environment_name)
-        await self._remember_served_channels()
-        # First, so no slower step of the ready holds up the room facts.
-        self._audience_sync.connected()
-        self._start_audience_renewal()
-        await self._start_room_write_card_recovery()
-        await self._retire_orphaned_turns()
-        # Every ready: events missed while disconnected are not replayed. Without the
-        # members intent there is no list to load.
-        if self.intents.members and (self._member_reload is None or self._member_reload.done()):
-            self._member_reload = self._spawn(
-                self._member_sync.reload_all([g for g in self.guilds if self._allows_guild(g.id)])
+        # First: nothing below that fails may leave what a dead process owes unattended.
+        self._messages.start_pass()
+        if self._start_hold is not None:
+            self._start_hold.limit(HOLD_BACK_S)
+        self._readies_before_scan += 1
+        try:
+            log.info("bot_ready", user=str(self.user))
+            environment_name = self.runtime.settings.environment.name
+            command_guild_ids = (
+                set(self.runtime.settings.discord.command_guild_ids)
+                if self.runtime.settings.discord is not None
+                else set[int]()
             )
-        if not self._startup_replay_started:
-            self._startup_replay_started = True
-            self._spawn(self._replay_missed_messages())
+            non_production = self._non_production
+            log.info(
+                "discord_command_environment",
+                environment=environment_name if non_production else "production",
+                allowlist_size=len(command_guild_ids),
+            )
+            if non_production and not command_guild_ids:
+                log.warning("discord_command_allowlist_empty", environment=environment_name)
+            await self._remember_served_channels()
+            # First, so no slower step of the ready holds up the room facts.
+            self._audience_sync.connected()
+            self._start_audience_renewal()
+            await self._start_room_write_card_recovery()
+            await self._retire_orphaned_turns()
+            # Every ready: events missed while disconnected are not replayed. Without the
+            # members intent there is no list to load.
+            if self.intents.members and (self._member_reload is None or self._member_reload.done()):
+                self._member_reload = self._spawn(
+                    self._member_sync.reload_all(
+                        [g for g in self.guilds if self._allows_guild(g.id)]
+                    )
+                )
+            if not self._startup_replay_started:
+                self._startup_replay_started = True
+                scan = self._spawn(self._replay_missed_messages())
+                # The scan's alone from here on: no ready may open it while the scan reads.
+                hold, self._start_hold = self._start_hold, None
+                if hold is not None:
+                    scan.add_done_callback(hold.open)
+        finally:
+            self._readies_before_scan -= 1
+            if self._start_hold is not None and not self._readies_before_scan:
+                self._start_hold.open()  # No scan was started, and no other ready will.
+                self._start_hold = None
         # The first on_ready's reconcile tasks are watched so the process logs one
         # aggregate event when they have all finished. The watcher only awaits; it
         # never holds on_ready or changes what is reconciled.
@@ -3178,6 +3425,8 @@ class DaimonBot(commands.Bot):
             return
         cutoff = datetime.now(UTC) - timedelta(minutes=settings.startup_replay_minutes)
         for guild in self.guilds:
+            if self._messages.may_not_start():
+                return
             if not self._allows_guild(guild.id) or not await self.serves_now(guild.id):
                 continue
             tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
@@ -3189,11 +3438,15 @@ class DaimonBot(commands.Bot):
                     limit=settings.startup_replay_channels_per_guild,
                 )
             for channel_id, watermark in candidates:
+                if self._messages.may_not_start():
+                    return
                 try:
                     async with asyncio.timeout(30):
                         channel = self.get_channel(int(channel_id)) or await self.fetch_channel(
                             int(channel_id)
                         )
+                        if self._messages.may_not_start():
+                            return
                         if (
                             not isinstance(channel, (discord.TextChannel, discord.Thread))
                             or channel.guild.id != guild.id
@@ -3211,13 +3464,43 @@ class DaimonBot(commands.Bot):
                             )
                         ]
 
-                    async def dispatch(messages: list[discord.Message]) -> None:
+                    async def dispatch(
+                        messages: list[discord.Message], fetched: Fetched | None
+                    ) -> None:
                         for message in messages:
+                            # A long turn before it can outlast the row that proves it was
+                            # answered.
+                            if self._too_old(message):
+                                continue
                             # Preserve each channel's order; other channels do
                             # not wait for a long turn to finish here.
-                            await self.on_message(message, startup_replay=True)
+                            if fetched is None:
+                                await self.on_message(message, startup_replay=True)
+                            elif fetched.begin(message):
+                                try:
+                                    await self.on_message(message, startup_replay=True)
+                                except Exception as exc:  # the next one is somebody else's
+                                    log.exception(
+                                        "startup_replay.message_failed",
+                                        message_id=str(message.id),
+                                        error_type=type(exc).__name__,
+                                    )
+                                finally:
+                                    fetched.done(message)
 
-                    self._spawn(dispatch(messages))
+                    # In the step that ended the read: the scan's hold can open at any time.
+                    fetched = (
+                        None
+                        if self._messages.queue is None
+                        else Fetched(
+                            self._messages.held,
+                            messages,
+                            too_old_s=MESSAGE_LEDGER_HORIZON.total_seconds(),
+                        )
+                    )
+                    handing_on = self._spawn(dispatch(messages, fetched))
+                    if fetched is not None:
+                        handing_on.add_done_callback(fetched.clear)
                     log.info(
                         "startup_replay.channel_scanned",
                         guild_id=str(guild.id),
@@ -3465,7 +3748,7 @@ class DaimonBot(commands.Bot):
             tenant_id=tenant_id,
             default=discord_settings.max_concurrent_turns_per_tenant,
         )
-        if self.draining or thread_id in self._processing:
+        if self.draining or thread_id in self._processing or self._messages.may_not_start():
             return  # protection and cap reads both awaited
         # Nobody asked for this turn, so nobody waits on it: it takes a free
         # slot or is silently refused, and never queues.
@@ -3500,10 +3783,16 @@ class DaimonBot(commands.Bot):
                 )
                 self._report_shed(tenant_id, thread_id, "unprompted_at_cap")
             return
-        self._processing.add(thread_id)
-        self._thread_stops.claim(thread_id)
-        self._track_processing_task(thread_id)
+        lease: Lease[int, discord.Message] | None = None
+        if self._messages.queue is None:
+            self._processing.add(thread_id)
+            self._thread_stops.claim(thread_id)
+            self._track_processing_task(thread_id)
+        else:
+            lease = self._claim_thread(thread)
         with holding(ticket):
+            if lease is None and self._messages.queue is not None:
+                return
             try:
                 # The ledger row is written when the turn is admitted, not when it
                 # answers: spend starts here, and a turn the agent ends in silence
@@ -3517,10 +3806,16 @@ class DaimonBot(commands.Bot):
                 # The newest message is the trigger; the delta context carries the
                 # rest of the batch, since they all landed after the watermark.
                 await self._handle_mention(trigger, guild_id, tenant_id, unprompted=True)
-                await self._drain_pending_mentions(thread_id, guild_id, tenant_id)
+                if lease is None:
+                    await self._drain_pending_mentions(thread_id, guild_id, tenant_id)
+                else:
+                    await self._drain_lease(lease, thread, guild_id, tenant_id)
             finally:
-                await self._release_and_clear(thread_id, tenant_id, clear_reactions=False)
-                self._pending.pop(thread_id, None)
+                if lease is not None:
+                    self._let_go(lease, thread)
+                else:
+                    await self._release_and_clear(thread_id, tenant_id, clear_reactions=False)
+                    self._pending.pop(thread_id, None)
 
     def _plain_text_names(self, guild: discord.Guild | None) -> tuple[str, ...]:
         """The names a typed "@<name>" may use: configured, account and server nickname."""
@@ -3677,7 +3972,10 @@ class DaimonBot(commands.Bot):
                 "protected_notice_reaction",
                 per_agent=True,
             ):
-                await message.add_reaction(PROTECTED_CHANNEL_REACTION)
+                if not self._messages.may_say():
+                    return
+                with while_wanted(self._messages.may_say):
+                    await message.add_reaction(PROTECTED_CHANNEL_REACTION)
                 reacted = True
         except Exception as exc:  # cosmetic: never fails the (already dropped) turn
             log.warning(
@@ -3687,15 +3985,18 @@ class DaimonBot(commands.Bot):
             )
         dm_sent = False
         try:
-            await message.author.send(
-                view=notice_card(
-                    protected_channel_notice(
-                        protection,
-                        channel_id=channel_id,
-                        server=message.guild.name if message.guild is not None else None,
+            if not self._messages.may_say():
+                return
+            with while_wanted(self._messages.may_say):
+                await message.author.send(
+                    view=notice_card(
+                        protected_channel_notice(
+                            protection,
+                            channel_id=channel_id,
+                            server=message.guild.name if message.guild is not None else None,
+                        )
                     )
                 )
-            )
             dm_sent = True
         except Exception as exc:  # DMs closed, or the author is a bot
             log.info(
@@ -3791,7 +4092,7 @@ class DaimonBot(commands.Bot):
             return
         if message.author.bot:
             return
-        await self.on_message(message)
+        await self.on_message(message, edited=True)
 
     async def on_message(
         self,
@@ -3799,19 +4100,88 @@ class DaimonBot(commands.Bot):
         *,
         startup_replay: bool = False,
         resume_admitted: bool = False,
+        edited: bool = False,
+        in_thread: discord.Thread | None = None,
     ) -> None:
+        """`edited`: an edit made an older message a mention. `in_thread`: a message admitted
+        again runs in this thread, which is not its own channel for an opening mention."""
         if not self._allows_guild(message.guild.id if message.guild else None):
             return
+        task = asyncio.current_task()
+        if task is not None and self._messages.queue is not None:
+            self._intake.add(task)
         try:
-            await self._receive_message(
-                message, startup_replay=startup_replay, resume_admitted=resume_admitted
-            )
+            with self._messages.handling(message):
+                await self._receive_message(
+                    message,
+                    startup_replay=startup_replay,
+                    resume_admitted=resume_admitted,
+                    edited=edited,
+                    in_thread=in_thread,
+                )
         finally:
+            if task is not None:
+                self._intake.discard(task)
             if self._unedited.get(message.id) is message:
                 del self._unedited[message.id]
 
+    def _too_old(self, message: discord.Message) -> bool:
+        """Whether the ledger may have forgotten that this message was answered."""
+        sent_at = discord.utils.snowflake_time(message.id)
+        return datetime.now(UTC) - sent_at > MESSAGE_LEDGER_HORIZON
+
+    async def _routed_as_chat(self, message: discord.Message, guild_id: int) -> bool | None:
+        """Whether an earlier delivery of the message went on as chat: then no workflow may
+        take this one. Only a message no workflow took ever gets a row. None when that
+        cannot be read."""
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
+        try:
+            async with self.runtime.sessionmaker() as session:
+                return await routed_as_chat(
+                    session, tenant_id=tenant_id, message_id=str(message.id)
+                )
+        except Exception:
+            log.warning(
+                "discord.admission.look_failed",
+                message_id=str(message.id),
+                exc_info=True,
+            )
+            return None
+
+    async def _workflow_would_take(self, message: discord.Message, *, mentioned: bool) -> bool:
+        """For a process that is stopping: whether the message is a workflow's. It starts none,
+        and must not store such a message as chat. What cannot be read counts as Yes."""
+        guild, reference = message.guild, message.reference
+        if guild is None or isinstance(message, ButtonMessage) or message.author.bot:
+            return False
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
+        try:
+            if await workflow_asks.awaits(self.runtime, message, tenant_id):
+                return True
+            if reference is not None and reference.message_id is not None:
+                async with self.runtime.sessionmaker() as session:
+                    post = await get_post(
+                        session,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        channel_id=str(message.channel.id),
+                        message_id=str(reference.message_id),
+                    )
+                if post is not None and post.source == "workflow":
+                    return True
+            return mentioned and await workflow_cards.listens_for(self.runtime, message)
+        except Exception as exc:
+            log.warning("discord.drain_workflow_check_failed", error_type=type(exc).__name__)
+            return True
+
     async def _receive_message(
-        self, message: discord.Message, *, startup_replay: bool, resume_admitted: bool
+        self,
+        message: discord.Message,
+        *,
+        startup_replay: bool,
+        resume_admitted: bool,
+        edited: bool = False,
+        in_thread: discord.Thread | None = None,
     ) -> None:
         """Gate on mention, resolve TenantContext once + run the non-ready self-heal gate,
         then orchestrate a turn in a thread."""
@@ -3830,29 +4200,38 @@ class DaimonBot(commands.Bot):
             and any(user.id == self.user.id for user in message.mentions)
         )
         bot_mentioned = button_message or listed_mention
-        if self.draining:
+        recorded = self._messages.queue is not None
+        place = in_thread or message.channel
+        # A mention that arrives while a recording process stops is stored for the next one.
+        storing = False
+
+        def only_drops() -> bool:
+            """Asked after every wait before the claim. A process that may start nothing any
+            more runs no workflow and no turn for the message; what may not be stored for the
+            next process is dropped."""
+            nonlocal storing
+            storing = storing or self.draining or self._messages.may_not_start()
+            return storing and (
+                not recorded
+                or not self._messages.admitting
+                or startup_replay
+                or resume_admitted
+                # A command is about now, never about later.
+                or is_stop_request(message.content, bot_id=self.user.id if self.user else None)
+            )
+
+        if only_drops():
             return
         if (
             not startup_replay
             and not resume_admitted
-            and not isinstance(message, ButtonMessage)
-            and message.guild is not None
-            and await workflow_asks.claim_message(
-                self.runtime,
-                message,
-                (derive_tenant_uuid(platform="discord", workspace_id=str(message.guild.id)),),
-            )
-        ):
-            return  # a workflow ask's answer, not a turn
-        if (
-            not startup_replay
-            and not resume_admitted
+            and not storing
             and not isinstance(message, ButtonMessage)
             and message.guild is not None
             and isinstance(message.author, discord.Member)
             and not message.author.bot
         ):
-            # Timestamp actual ingress, before routing/queue waits. A queued
+            # Timestamp actual ingress, before the first wait of any kind. A queued
             # message's old Member snapshot must never restore a revoked role.
             # A button's snapshot predates its seed/switch reads; admission uses
             # current membership evidence instead of re-observing that snapshot.
@@ -3863,6 +4242,55 @@ class DaimonBot(commands.Bot):
                 str(message.author.id),
                 member_facts(message.author),
             )
+
+        def too_old() -> bool:
+            """Asked after every wait before the claim: the row that would prove an answer is
+            only kept for so long. A message that just arrived is never too old."""
+            return (startup_replay or edited) and self._too_old(message)
+
+        routed: bool | None = False
+        if (
+            recorded
+            and not storing
+            and not resume_admitted
+            and not button_message
+            and message.guild is not None
+            and (
+                listed_mention
+                or message.reference is not None
+                or is_plain_text_mention_candidate(
+                    author_is_bot=message.author.bot,
+                    author_is_webhook=isinstance(message.webhook_id, int),
+                    bot_mentioned=bot_mentioned,
+                    guild_id=str(message.guild.id),
+                    content=message.content,
+                    bot_names=self._plain_text_names(message.guild),
+                )
+            )
+        ):
+            routed = await self._routed_as_chat(message, message.guild.id)
+            if routed is None and (startup_replay or edited):
+                # It may have run before, as chat or as a workflow's. A row it has is
+                # finished by the pass or the next scan.
+                log.info("discord.admission.delivery_dropped", message_id=str(message.id))
+                return
+            # A live mention is most likely new, and goes on: its claim decides.
+        if too_old() or (recorded and only_drops()):
+            return
+        if (
+            not startup_replay
+            and not resume_admitted
+            and not routed
+            and not storing
+            and not isinstance(message, ButtonMessage)
+            and message.guild is not None
+            and await workflow_asks.claim_message(
+                self.runtime,
+                message,
+                (derive_tenant_uuid(platform="discord", workspace_id=str(message.guild.id)),),
+            )
+        ):
+            return  # a workflow ask's answer, not a turn
         is_webhook_post = isinstance(message.webhook_id, int)
         live_typed_mention = (
             not startup_replay
@@ -3884,11 +4312,20 @@ class DaimonBot(commands.Bot):
             # From here on it is a mention: the same gates, the same turn, and
             # no participation screening or unmentioned-reply hint for it.
             bot_mentioned = await self._plain_text_mentions_on(message)
+        if too_old() or (recorded and only_drops()):
+            return
         if (
             bot_mentioned
             and not resume_admitted
+            and not routed
+            and not storing
             and not isinstance(message, ButtonMessage)
-            and await workflow_cards.claim_mention(self.runtime, message, self._channel_by_id)
+            and await workflow_cards.claim_mention(
+                self.runtime,
+                message,
+                self._channel_by_id,
+                may_start=lambda: not self._messages.may_not_start(),
+            )
         ):
             return  # a workflow's mention trigger started a run, not a turn
         reply_to_recorded_post = False
@@ -3975,7 +4412,7 @@ class DaimonBot(commands.Bot):
         ):
             # Not a mention. The only other way a message starts a turn is
             # organic thread participation, which has its own gates.
-            if not startup_replay and is_participation_candidate(
+            if not (startup_replay or storing) and is_participation_candidate(
                 # No Discord settings block means no bot to follow anything.
                 may_turn_on=may_turn_on(self.runtime.settings, "participation", "discord"),
                 author_is_bot=message.author.bot,
@@ -3984,6 +4421,9 @@ class DaimonBot(commands.Bot):
                 guild_id=str(message.guild.id) if message.guild else None,
             ):
                 await self._maybe_participate(message)
+            return
+        # Before it is stored as chat; what is no mention and no reply was dropped above.
+        if storing and await self._workflow_would_take(message, mentioned=bot_mentioned):
             return
         assert message.guild is not None
         guild = message.guild
@@ -4010,13 +4450,13 @@ class DaimonBot(commands.Bot):
         # channel, or one whose protection can't be established, hears nothing
         # from this turn, not even the prologue's error reply.
         post_state = await _channel_protection_state(
-            self.runtime.sessionmaker, tenant_id=tenant_id, channel=message.channel
+            self.runtime.sessionmaker, tenant_id=tenant_id, channel=place
         )
         if not post_state.may_post:
             log.info(
                 "turn.skipped.writers_none",
                 guild_id=guild_id,
-                channel_id=str(message.channel.id),
+                channel_id=str(place.id),
                 user_id=str(message.author.id),
                 state=post_state.value,
             )
@@ -4027,14 +4467,33 @@ class DaimonBot(commands.Bot):
                 refused = self._needs_gate(int(guild_id)) and not await self._guild_is_served(
                     int(guild_id)
                 )
-                if not refused:
+                if not refused and self._messages.may_say():
                     await self._signal_protected_channel(message)
             return
         claimed_message = False
         queued_message = False
+        # The message is a turn's or the queue's: they end it, whatever happens here.
+        handed_on = False
+
+        async def failed(exc: Exception) -> None:
+            if not recorded:
+                await self._handle_prologue_failure(message, exc, guild_id, post_state=post_state)
+                return
+            await self._end_prologue_failure(
+                message,
+                place,
+                exc,
+                claimed=claimed_message,
+                # Without a claim this delivery may not know that the message was handled.
+                silent=handed_on
+                or (not claimed_message and (routed or storing or resume_admitted)),
+            )
+
         try:
             tr: TenantRow | None = await get_tenant_liveness(self.runtime.sessionmaker, tenant_id)
             needs_provisioning = tr is None or tr.archived_at is not None
+            if recorded and (only_drops() or (needs_provisioning and storing)):
+                return
             if needs_provisioning:
                 # Unprovisioned OR archived → provision + un-archive + seed in background.
                 await self._ensure_provisioning(guild)
@@ -4042,32 +4501,55 @@ class DaimonBot(commands.Bot):
             if tr is None or tr.archived_at is not None:
                 return  # not provisioned, or refused: this server is not one we serve
 
-            async with self.runtime.sessionmaker() as session:
-                claimed = await claim_message(
-                    session,
-                    tenant_id=tenant_id,
-                    channel_id=str(message.channel.id),
-                    message_id=str(message.id),
-                    owner_key=self.runtime.owner_key,
-                    resume_owned=resume_admitted,
-                )
-                await session.commit()
-            if claimed is None:
+            if too_old() or (recorded and only_drops()):
                 return
+            try:
+                async with self.runtime.sessionmaker() as session:
+                    claimed = await claim_message(
+                        session,
+                        tenant_id=tenant_id,
+                        channel_id=str(message.channel.id),
+                        message_id=str(message.id),
+                        owner_key=self.runtime.owner_key,
+                        resume_owned=resume_admitted,
+                        mode=self._messages.mode,
+                        may_act=self._messages.may_act,
+                    )
+                    if too_old():
+                        # The claim waited, and the row of an answer can be gone by now. Also
+                        # without a claim: a stop stores the message for the next process.
+                        await session.rollback()
+                        return
+                    await session.commit()
+            except Exception as exc:
+                if not recorded:
+                    raise
+                await self._claim_in_doubt(
+                    message,
+                    place,
+                    exc,
+                    tenant_id=tenant_id,
+                    quiet=routed or resume_admitted,
+                    storing=storing,
+                    too_old=too_old,
+                )
+                return
+            if claimed is None or self._messages.may_not_start():
+                return  # a stored message waits for the next process
             claimed_message = True
 
             if needs_provisioning:
-                await message.channel.send(view=notice_card(_setting_up_message(bot_display_name)))
+                await self._refuse_message(message, place, _setting_up_message(bot_display_name))
                 return
             if tr.provision_status == "failed":
                 # Self-heal: re-seed if idle (in-flight guard). NEVER show "failed" to the user.
                 self._spawn(
                     self._seed_tenant_defaults(tenant_id=tr.id, guild=guild, was_ready=False)
                 )
-                await message.channel.send(view=notice_card(_setting_up_message(bot_display_name)))
+                await self._refuse_message(message, place, _setting_up_message(bot_display_name))
                 return
             if tr.provision_status == "pending":
-                await message.channel.send(view=notice_card(_setting_up_message(bot_display_name)))
+                await self._refuse_message(message, place, _setting_up_message(bot_display_name))
                 return
             # Only 'ready' proceeds.
 
@@ -4086,19 +4568,42 @@ class DaimonBot(commands.Bot):
             # An explicit mention supersedes any batch waiting out its quiet
             # period in this thread: this turn's context carries those messages
             # anyway, so judging them separately would only duplicate the reply.
-            if isinstance(message.channel, discord.Thread):
-                self._cancel_participation_batch(message.channel.id)
+            if isinstance(place, discord.Thread):
+                self._cancel_participation_batch(place.id)
 
             # Per-thread mention queueing. Check before claiming an in-flight slot
             # so that queued mentions never consume a slot they won't use.
-            thread_id = message.channel.id
-            if isinstance(message.channel, discord.Thread) and await self._typed_stop(
+            thread_id = place.id
+            if recorded:
+                # A stop from history is about a reply that is over: an ordinary message now.
+                if (
+                    isinstance(place, discord.Thread)
+                    and not (startup_replay or resume_admitted)
+                    and await self._recorded_stop(message, place)
+                ):
+                    return
+                if self._messages.may_not_start():
+                    return
+            elif isinstance(message.channel, discord.Thread) and await self._typed_stop(
                 message, message.channel, mentioned=True
             ):
                 return
             if thread_id in self._processing:
-                queued_message = True
-                await self._queue_behind_inflight_turn(thread_id, message)
+                queued_message = handed_on = True
+                try:
+                    if isinstance(place, discord.Thread) and place is not message.channel:
+                        await self._queue_opening(place, message)
+                    else:
+                        await self._queue_behind_inflight_turn(thread_id, message)
+                except Exception as exc:
+                    if not recorded:
+                        raise
+                    # The queue has the message and ends it; only what it shows is missing.
+                    log.warning(
+                        "discord.queue.after_add_failed",
+                        thread_id=str(thread_id),
+                        err_type=type(exc).__name__,
+                    )
                 return
 
             # --- Turn slots (SCALE-01 per tenant, optional process-wide cap) ---
@@ -4137,7 +4642,7 @@ class DaimonBot(commands.Bot):
                         cap=cap,
                         reason="queue_full",
                     )
-                    await message.channel.send(view=notice_card(TENANT_CAP_NOTICE))
+                    await self._refuse_message(message, place, TENANT_CAP_NOTICE)
                     return
                 log.warning(
                     "turn.shed",
@@ -4147,7 +4652,7 @@ class DaimonBot(commands.Bot):
                     reason="queue_full",
                 )
                 self._report_shed(tenant_id, thread_id, "queue_full")
-                await message.channel.send(view=notice_card(GLOBAL_CAP_NOTICE))
+                await self._refuse_message(message, place, GLOBAL_CAP_NOTICE)
                 return
 
             with holding(ticket):
@@ -4171,6 +4676,10 @@ class DaimonBot(commands.Bot):
                 # in-flight thread turn completes, the queue drains once into a single
                 # composite follow-up turn.
                 direct = claimed is MessageClaim.NEW and live_typed_mention and not ticket.waited
+                if recorded:
+                    handed_on = True
+                    await self._run_recorded(message, place, guild_id, tenant_id, live=direct)
+                    return
                 if not isinstance(message.channel, discord.Thread):
                     created_thread_ids: list[int] = []
                     try:
@@ -4228,9 +4737,9 @@ class DaimonBot(commands.Bot):
                 finally:
                     await self._release_and_clear(thread_id, tenant_id, clear_reactions=True)
         except (DaimonError, _anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
-            await self._handle_prologue_failure(message, exc, guild_id, post_state=post_state)
+            await failed(exc)
         except Exception as exc:  # on_message event-handler boundary
-            await self._handle_prologue_failure(message, exc, guild_id, post_state=post_state)
+            await failed(exc)
         finally:
             if claimed_message and not queued_message:
                 await self._finish_admitted_messages(tenant_id, (str(message.id),))
@@ -4238,6 +4747,8 @@ class DaimonBot(commands.Bot):
     async def _finish_admitted_messages(
         self, tenant_id: uuid.UUID, message_ids: tuple[str, ...], *, discard_committed: bool = True
     ) -> None:
+        if self._messages.queue is not None:
+            return  # every ending is recorded where it happens
         committed = self._committed_message_ids.intersection(message_ids)
         if discard_committed:
             self._committed_message_ids.difference_update(message_ids)
@@ -4250,8 +4761,539 @@ class DaimonBot(commands.Bot):
         if task is not None and task.cancelling():
             return
         async with self.runtime.sessionmaker() as session:
-            await finish_messages(session, tenant_id=tenant_id, message_ids=pending)
+            await finish_messages(
+                session,
+                tenant_id=tenant_id,
+                message_ids=pending,
+                owner_key=self.runtime.owner_key,
+            )
             await session.commit()
+
+    async def _refuse_message(
+        self, message: discord.Message, place: discord.abc.Messageable, text: str
+    ) -> None:
+        """Answer a message no turn is started for, where it would have run."""
+        view = notice_card(text)
+        if self._messages.queue is None:
+            await place.send(view=view)
+            return
+        say = functools.partial(self._messages.say, place, message, view)
+        await self._messages.end([key_of(message)], "refused", say)
+
+    async def _end_prologue_failure(
+        self,
+        message: discord.Message,
+        place: discord.abc.Messageable,
+        exc: Exception,
+        *,
+        claimed: bool,
+        silent: bool,
+    ) -> None:
+        """`_handle_prologue_failure` for a recorded message. Only a delivery that claimed the
+        message ends it; one that did not get that far tells its sender, and records nothing."""
+        log.exception("mention_prologue_failed", channel_id=str(message.channel.id))
+        sentry_sdk.capture_exception(exc)
+        if silent:
+            return
+        view = notice_card(render_error(exc, request_id=generate_request_id()))
+        if claimed:
+            say = functools.partial(self._messages.say, place, message, view)
+            await self._messages.end([key_of(message)], "failed", say)
+        else:
+            await self._say_without_a_row(place, message, view)
+
+    async def _say_without_a_row(
+        self, place: discord.abc.Messageable, message: discord.Message, view: discord.ui.LayoutView
+    ) -> None:
+        """Nobody tries this notice again, and it is not begun once the record closes."""
+        await self._messages.say(
+            place,
+            message,
+            view,
+            live=lambda: not self._messages.closing,
+            permission=self._may_send_once,
+        )
+
+    async def _claim_in_doubt(
+        self,
+        message: discord.Message,
+        place: discord.abc.Messageable,
+        exc: Exception,
+        *,
+        tenant_id: uuid.UUID,
+        quiet: bool,
+        storing: bool,
+        too_old: Callable[[], bool],
+    ) -> None:
+        """The claim or its commit failed, so nobody knows whether the message has a row.
+
+        Ask once more, as a stranger: a row that waits under this process's own key proves
+        nothing about who has the message. Then either the message is this delivery's to end,
+        or another has it, or the database is away and only telling is left.
+        """
+        log.exception("discord.admission.in_doubt", message_id=str(message.id))
+        sentry_sdk.capture_exception(exc)
+        if storing:
+            return  # if it was stored the next process has it
+
+        async def again() -> MessageClaim | None:
+            async with self.runtime.sessionmaker() as session:
+                claim = await claim_message(
+                    session,
+                    tenant_id=tenant_id,
+                    channel_id=str(message.channel.id),
+                    message_id=str(message.id),
+                    owner_key=self.runtime.owner_key,
+                    mode=self._messages.mode,
+                    may_act=self._messages.may_act,
+                )
+                if too_old():
+                    return None  # without a commit, as in the first try
+                await session.commit()
+                return claim
+
+        view = notice_card(render_error(exc, request_id=generate_request_id()))
+        try:
+            claimed = await within(_CLAIM_AGAIN_S, again())
+        except Exception as error:
+            log.warning("discord.admission.still_in_doubt", error_type=type(error).__name__)
+            if not quiet:
+                await self._say_without_a_row(place, message, view)
+            return
+        if claimed is not None:
+            say = functools.partial(self._messages.say, place, message, view)
+            await self._messages.end([key_of(message)], "failed", say)
+
+    async def _run_recorded(
+        self,
+        message: discord.Message,
+        place: object,
+        guild_id: str,
+        tenant_id: uuid.UUID,
+        *,
+        live: bool,
+    ) -> None:
+        """Run a claimed message in its free thread, or open one for it, and then what came
+        in meanwhile. No await may come before the thread is claimed."""
+        if isinstance(place, discord.Thread):
+            if (lease := self._claim_thread(place)) is None:
+                return
+            try:
+                if self._enqueue(place, message, waits=False) == "added":
+                    await self._drain_lease(
+                        lease, place, guild_id, tenant_id, first=message, live=live
+                    )
+            finally:
+                self._let_go(lease, place)
+            return
+        hand = HandOver((key_of(message),), lambda _keys: None)
+        try:
+            await self._handle_mention(
+                message,
+                guild_id,
+                tenant_id,
+                live_typed_mention=live and bool(self.runtime.settings.mcp_identity.doors),
+                hand=hand,
+            )
+            if hand.lease is not None and hand.thread is not None:
+                await self._drain_lease(hand.lease, hand.thread, guild_id, tenant_id)
+        finally:
+            if hand.lease is not None and hand.thread is not None:
+                self._let_go(hand.lease, hand.thread)
+
+    def _claim_thread(
+        self,
+        thread: discord.Thread,
+        *,
+        new_turn: bool = True,
+        task: asyncio.Task[Any] | None = None,
+    ) -> Lease[int, discord.Message] | None:
+        """Take a free thread and the lease of its messages. None, with nothing taken, when a
+        turn has it or this process may start no more work. `new_turn` forgets that an
+        earlier turn found the thread closed."""
+        queue = self._messages.queue
+        assert queue is not None
+        # Asked first: taking the thread already starts a reply in it.
+        if thread.id in self._processing or not self._messages.may_act():
+            return None
+        self._processing.add(thread.id)
+        if new_turn:
+            self._thread_stops.claim(thread.id)
+        owner = task or asyncio.current_task()
+        if owner is not None:
+            self._processing_tasks[thread.id] = owner
+        lease = queue.own(thread.id, task=task)
+        if lease is None:
+            self._release_thread(thread.id)
+        return lease
+
+    def _enqueue(
+        self, thread: discord.Thread, message: discord.Message, *, waits: bool = True
+    ) -> str:
+        """Give a message to the thread's lease; the answer is `MessageQueue.add`'s. Any other
+        than `added` leaves it stored, for whoever has its row."""
+        queue = self._messages.queue
+        assert queue is not None
+        before, marker = self._markers.get(id(message)), _Marker()
+        if before is not None:  # admitted again: what is up now belongs to this placement
+            marker.shown, before.shown = before.shown, None
+        if waits or before is not None:
+            self._markers[id(message)] = marker  # the queue may end it at once
+        answer = queue.add(thread.id, message)
+        if answer == "added":
+            if thread.id != message.channel.id:
+                self._sent_on[message.id] = thread
+        else:
+            self._retire_marker(message)
+            if answer == "unowned":
+                log.error("discord.queue.thread_without_lease", thread_id=str(thread.id))
+        placed = self._placing.pop(id(message), None)
+        if placed is not None and not placed.done():
+            placed.set_result(answer == "added")
+        return answer
+
+    async def _queue_opening(self, thread: discord.Thread, message: discord.Message) -> None:
+        """Let an opening mention wait in a thread that another turn has. It is never offered
+        to the running reply, which may be another agent's than its own channel chose."""
+        if self._enqueue(thread, message) == "added":
+            await self._show_marker(message, self._markers.get(id(message)), "⌛")
+
+    async def _show_marker(
+        self, message: discord.Message, marker: _Marker | None, emoji: str, *, promise: bool = True
+    ) -> bool:
+        """Show that a message waits. Nothing when that placement is over, or when this process
+        may no longer keep the promise of a turn. 👀 promises none: the reply has it."""
+
+        def waits() -> bool:
+            return marker is not None and self._markers.get(id(message)) is marker
+
+        may = self._messages.may_act if promise else self._messages.owns
+        if marker is None or not waits() or not may() or self._thread_lost(message):
+            return False
+        try:
+            with while_wanted(lambda: waits() and may()):
+                await message.add_reaction(emoji)
+        except Exception as exc:
+            log.warning("mention_queue.reaction_failed", err_type=type(exc).__name__)
+            return waits()
+        if waits():
+            before, marker.shown = marker.shown, emoji
+            if before is not None and before != emoji:
+                self._spawn(self._remove_mention_reaction(message, before))
+            return True
+        # Its turn came while Discord was asked. A later placement may show the same by now.
+        later = self._markers.get(id(message))
+        if later is None or later.shown != emoji:
+            await self._remove_mention_reaction(message, emoji)
+        return False
+
+    def _retire_marker(self, message: discord.Message) -> None:
+        """A placement is over, in this step; what it shows comes off in the background."""
+        marker = self._markers.pop(id(message), None)
+        if marker is not None and marker.shown is not None:
+            self._spawn(self._remove_mention_reaction(message, marker.shown))
+
+    def _take_opened(
+        self,
+        thread: discord.Thread,
+        message: discord.Message,
+        hand: HandOver,
+        parent: asyncio.Task[Any] | None,
+    ) -> None:
+        """Take the thread an opening mention runs in, in the step that made it known. Another
+        turn can have it first: then the mention waits behind that one."""
+        if thread.id in self._processing:
+            queued = self._enqueue(thread, message) == "added"
+        else:
+            hand.lease, queued = self._claim_thread(thread, task=parent), False
+        if hand.lease is None:
+            hand.left = True  # said here: a cancel can come before the turn hears of it
+            raise NotStarted(queued=queued)
+        hand.thread = thread
+
+    async def _drain_lease(
+        self,
+        lease: Lease[int, discord.Message],
+        thread: discord.Thread,
+        guild_id: str,
+        tenant_id: uuid.UUID,
+        *,
+        first: discord.Message | None = None,
+        live: bool = False,
+    ) -> None:
+        async def run(
+            messages: list[discord.Message], handed: Callable[[Collection[Key]], None]
+        ) -> Collection[Key]:
+            return await self._run_turn(
+                thread, guild_id, tenant_id, messages, handed, first=first, live=live
+            )
+
+        # A stop that reached the turn before its card: the lease still has its messages.
+        with contextlib.suppress(NotStarted):
+            await lease.drain(compose=self._compose_turns, run=run)
+
+    async def _run_turn(
+        self,
+        thread: discord.Thread,
+        guild_id: str,
+        tenant_id: uuid.UUID,
+        messages: list[discord.Message],
+        handed: Callable[[Collection[Key]], None],
+        *,
+        first: discord.Message | None,
+        live: bool,
+    ) -> Collection[Key]:
+        """One turn of a leased thread. Returns the messages that were somebody else's: then
+        nothing ran. `NotStarted` when this process may start nothing any more."""
+        hand = HandOver(tuple(key_of(m) for m in messages), handed, thread=thread)
+        for message in messages:
+            self._retire_marker(message)  # it waits no longer
+        # The turn before this one is over; this one registers its own Stop and its own card.
+        self._typed_stops.release(thread.id)
+        self._accepting.pop(thread.id, None)
+        try:
+            if self._thread_stops.get(thread.id) is not None:
+                # Checked before every turn, so a thread lost mid-drain starts nothing more.
+                await self._messages.end(hand.keys, "refused", None)
+                hand.settle()
+            elif len(messages) == 1 and messages[0] is first:
+                await self._handle_mention(
+                    messages[0],
+                    guild_id,
+                    tenant_id,
+                    live_typed_mention=live,
+                    hand=hand,
+                    in_thread=thread,
+                )
+            else:
+                await self._handle_mention(
+                    messages[0],
+                    guild_id,
+                    tenant_id,
+                    content_override=compose_queued_content(messages),
+                    attachments_override=[a for m in messages for a in m.attachments],
+                    admitted_message_ids=tuple(str(m.id) for m in messages),
+                    query_messages=tuple(messages),
+                    hand=hand,
+                    in_thread=thread,
+                )
+            if hand.left:
+                raise NotStarted(queued=False)
+            return hand.lost
+        finally:
+            if hand.settled:  # else the queue still has some of them, for a later turn
+                for message in messages:
+                    self._sent_on.pop(message.id, None)
+
+    def _let_go(
+        self, lease: Lease[int, discord.Message], thread: discord.Thread, *, resume: bool = False
+    ) -> None:
+        """Free the thread in this step; the queue ends what still waits, in the background.
+        `resume`: nothing ran here, so what came meanwhile is admitted again instead."""
+        stopped = self._thread_stops.get(thread.id) is not None
+        leaving: Leaving[int, discord.Message] | None = None
+
+        async def say(message: discord.Message) -> bool:
+            return leaving is not None and await self._messages.say_not_handled(
+                thread, message, live=lambda: leaving is not None and leaving.live
+            )
+
+        leaving = lease.release(
+            say=None if stopped else say,
+            resume=self._resumer(thread) if resume and not stopped else None,
+        )
+
+    def _resumer(self, thread: discord.Thread) -> Callable[[discord.Message], asyncio.Task[None]]:
+        """Admit messages again in the order they came: each waits until the one before it
+        was placed or ended, also when one in between is cancelled while it waits."""
+        last: asyncio.Future[bool] | None = None
+
+        def resume(message: discord.Message) -> asyncio.Task[None]:
+            nonlocal last
+            before = last
+            placed: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+            last = placed
+            self._placing[id(message)] = placed
+
+            async def admit_again() -> None:
+                if before is not None:
+                    await asyncio.wait({before})
+                await self.on_message(message, resume_admitted=True, in_thread=thread)
+
+            def over(_: object) -> None:
+                if self._placing.get(id(message)) is placed:
+                    del self._placing[id(message)]
+                if placed.done() and placed.result():
+                    return  # it waits in a lease again, whose queue clears up after it
+                self._sent_on.pop(message.id, None)
+                self._retire_marker(message)
+
+                def pass_on(_: object = None) -> None:
+                    if not placed.done():
+                        placed.set_result(False)
+
+                if before is None or before.done():
+                    pass_on()
+                else:
+                    before.add_done_callback(pass_on)
+
+            task = self._spawn(admit_again())
+            self._intake.add(task)
+            task.add_done_callback(self._intake.discard)
+            task.add_done_callback(over)
+            return task
+
+        return resume
+
+    def _accepts(self, thread_id: int, reply: steering.Reply) -> uuid.UUID | None:
+        """The card of that very reply; None while it has none that is up and recorded."""
+        found = self._accepting.get(thread_id)
+        return found[1] if found is not None and found[0] is reply else None
+
+    def _recorded_on_card(
+        self, thread_id: int, message_ids: tuple[str, ...], *, hand: HandOver | None
+    ) -> _RecordedCard:
+        """What the card's transaction writes about messages, and what follows once it is up."""
+        if self._messages.queue is None:
+            return {"message_ids": message_ids}
+        running = self._processing.reply(thread_id)
+
+        def accept_follow_ups(intent_id: uuid.UUID) -> None:
+            # The card's id can be recorded late, and then belongs to no later reply.
+            if running is not None and self._processing.reply(thread_id) is running:
+                self._accepting[thread_id] = (running, intent_id)
+
+        if hand is None:
+            # Nobody asked for this turn. Its message can have been edited into a mention
+            # meanwhile, and has an owner and an ending of its own then.
+            return {"message_ids": (), "on_card": accept_follow_ups}
+        return {
+            "message_ids": message_ids,
+            "hand": hand,
+            "may_act": self._messages.may_act,
+            "on_card": accept_follow_ups,
+        }
+
+    def _check_may_start(self) -> None:
+        """Asked after the waits of a turn that is about to begin something: a recording
+        process that stops or lost its messages leaves them to the next one."""
+        if self._messages.may_not_start():
+            raise NotStarted(queued=False)
+
+    def _queue_ended(self, message: discord.Message, how: Ended) -> None:
+        place = self._sent_on.pop(message.id, None) or message.channel
+        if how == "left" and self._thread_stops.get(place.id) is not None:
+            self._messages.refuse_left(message)
+        self._retire_marker(message)
+
+    def _release_leased(self, thread_id: int) -> None:
+        self._accepting.pop(thread_id, None)
+        self._release_thread(thread_id)
+
+    def _served(self) -> dict[uuid.UUID, discord.Guild]:
+        """The servers this process answers in, by tenant. No I/O."""
+        return {
+            derive_tenant_uuid(platform="discord", workspace_id=str(guild.id)): guild
+            for guild in self.guilds
+            if self._allows_guild(guild.id)
+        }
+
+    async def _may_send(self, tenant_id: uuid.UUID, place: object, message_id: str) -> Permission:
+        """Whether a notice about a message may be posted in `place`, a channel or a thread.
+
+        "no" closes the message for good and in silence, so it is only said of what is
+        certain: a rule that was read, a thread that is gone, a room that takes no messages.
+        """
+        guild = self._served().get(tenant_id)
+        # The gate is also shut when its own read failed, so neither proves anything.
+        if guild is None or not await self.serves_now(guild.id):
+            return "unknown"
+        return await self._rule_on(guild, place, message_id)
+
+    async def _may_send_once(
+        self, tenant_id: uuid.UUID, place: object, message_id: str
+    ) -> Permission:
+        """`_may_send` for a notice that is sent now or never, often while the database is away.
+        What cannot be read counts as open, as it did when the message arrived. A server that
+        was read as not served hears nothing."""
+        guild = self._served().get(tenant_id)
+        if guild is None:
+            return "no"
+        if self._needs_gate(guild.id) and await self._read_guild_served(guild.id) is False:
+            return "no"
+        rule = await self._rule_on(guild, place, message_id)
+        return "yes" if rule == "unknown" else rule
+
+    async def _rule_on(self, guild: discord.Guild, place: object, message_id: str) -> Permission:
+        tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild.id))
+        if not isinstance(place, discord.abc.Messageable):
+            return "no"
+        if getattr(getattr(place, "guild", None), "id", None) != guild.id:
+            return "no"
+        place_id = int(getattr(place, "id", 0))
+        if isinstance(place, discord.Thread):
+            channel_id, thread_id = str(place.parent_id), str(place.id)
+        else:
+            # A thread opened on the message has its id, and can have a rule of its own.
+            channel_id, thread_id = str(place_id), message_id
+
+        async def category() -> tuple[str | None, bool]:
+            return await _resolve_category(place)
+
+        if self._thread_stops.get(place_id) is not None:
+            return "no"
+        state = await protection_state(
+            self.runtime.sessionmaker,
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            resolve_category=category,
+        )
+        if state is not ProtectionState.PROTECTED:
+            return "yes" if state.may_post else "unknown"
+        # It also says so when the category could not be read: a guess, and no reason to close.
+        category_id, unresolved = await category()
+        rule = await confirmed_protection(
+            self.runtime.sessionmaker,
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            category_id=None if unresolved else category_id,
+        )
+        return "unknown" if rule is None else "no"
+
+    async def _recorded_stop(self, message: discord.Message, thread: discord.Thread) -> bool:
+        """`_typed_stop` for a recorded mention: recorded first, so that nobody else can also
+        act on it, and then only the reply that ran at that moment is stopped."""
+        bot_id = self.user.id if self.user is not None else None
+        if thread.id not in self._processing or not is_stop_request(message.content, bot_id=bot_id):
+            return False
+        is_admin = isinstance(message.author, discord.Member) and (
+            admin_caller(message.author).is_server_admin
+        )
+        outcome, cancel = self._typed_stops.find(
+            thread.id, author_id=message.author.id, is_admin=is_admin
+        )
+        log.info(
+            "turn.stop_typed",
+            platform="discord",
+            thread_id=str(thread.id),
+            pressed_by=str(message.author.id),
+            outcome=outcome,
+        )
+        if outcome == "no_running_turn":
+            return False
+        if not await self._messages.end([key_of(message)], "refused", None):
+            return True
+        if outcome == "stopped" and cancel is not None:
+            cancel.set()
+        text = {
+            "stopped": STOPPED,
+            "already_stopping": ALREADY_STOPPING,
+            "not_allowed": STOP_NOT_ALLOWED,
+        }[outcome]
+        await self._messages.say(thread, message, notice_card(text), reply=True)
+        return True
 
     async def _typed_stop(
         self, message: discord.Message, thread: discord.Thread, *, mentioned: bool
@@ -4294,6 +5336,9 @@ class DaimonBot(commands.Bot):
     async def _queue_behind_inflight_turn(self, thread_id: int, message: discord.Message) -> None:
         """Queue ``message`` behind the thread's in-flight turn, then mark it ⌛.
 
+        Where messages are recorded it goes to the thread's lease, or stays
+        stored when that takes nothing any more, and then nothing is shown.
+
         The append happens before the first await. The in-flight turn's drain
         loop and ``finally`` can run while this coroutine is suspended in
         ``add_reaction``; a message appended only after the reaction would land
@@ -4305,8 +5350,17 @@ class DaimonBot(commands.Bot):
         retry) is logged and swallowed rather than dropping the queued message
         into the prologue error path.
         """
-        self._queued_reactions[id(message)] = "⌛"
-        self._thread_queue.enqueue(thread_id, message)
+        queue = self._messages.queue
+        if queue is None:
+            self._queued_reactions[id(message)] = "⌛"
+            self._thread_queue.enqueue(thread_id, message)
+        elif (
+            not isinstance(message.channel, discord.Thread)
+            or self._enqueue(message.channel, message) != "added"
+        ):
+            return
+        # Read in the step of the add: a later placement has a marker of its own.
+        marker = None if queue is None else self._markers.get(id(message))
         generation = self._processing.generation(thread_id)
         notify = self._processing.should_notify(thread_id)
         # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
@@ -4336,14 +5390,31 @@ class DaimonBot(commands.Bot):
                 event_role_ids=roles,
             )
 
-        steered = await self._processing.offer_for_answer(
-            thread_id,
-            str(message.author.id),
-            message.content,
-            str(message.id),
-            answer=answer_name,
-            load=functools.partial(attached, message) if message.attachments else None,
-        )
+        if queue is None:
+            steered = await self._processing.offer_for_answer(
+                thread_id,
+                str(message.author.id),
+                message.content,
+                str(message.id),
+                answer=answer_name,
+                load=functools.partial(attached, message) if message.attachments else None,
+            )
+        else:
+            offered = await queue.offer_for_answer(
+                thread_id,
+                str(message.author.id),
+                message.content,
+                str(message.id),
+                answer=answer_name,
+                load=(
+                    functools.partial(_in_time, functools.partial(attached, message))
+                    if message.attachments
+                    else None
+                ),
+            )
+            if offered == "stopping":
+                return  # the next process has it, and this one promises nothing more
+            steered = offered in ("taken", "offered")
         # 📨 says it joins the next turn, whose ⏳ replaces it; no notice is posted.
         mail = message.guild is not None and await self._message_feature_on(
             message,
@@ -4352,6 +5423,17 @@ class DaimonBot(commands.Bot):
             per_agent=True,
         )
         emoji = "👀" if steered else QUEUED if mail else "⌛"
+        if queue is not None:
+            waits = await self._show_marker(message, marker, emoji, promise=not steered)
+
+            def queued() -> bool:
+                current = self._processing.is_current(thread_id, generation)
+                return current and self._messages.may_act()
+
+            if waits and notify and not mail and not steered and queued():
+                with while_wanted(queued):
+                    await message.channel.send(QUEUE_NOTICE)
+            return
         if id(message) in self._queued_reactions:
             self._queued_reactions[id(message)] = emoji
         try:
@@ -4400,8 +5482,9 @@ class DaimonBot(commands.Bot):
     async def _add_mention_reaction(self, message: discord.Message, emoji: str) -> None:
         """A cosmetic marker on the trigger: its failure is logged, never raised."""
         try:
-            if not self._thread_lost(message):
-                await message.add_reaction(emoji)
+            if not self._thread_lost(message) and self._messages.may_say():
+                with while_wanted(self._messages.may_say):
+                    await message.add_reaction(emoji)
         except Exception as exc:
             log.warning("mention.reaction_failed", emoji=emoji, err_type=type(exc).__name__)
 
@@ -4441,6 +5524,7 @@ class DaimonBot(commands.Bot):
         self, thread_id: int, tenant_id: uuid.UUID, *, clear_reactions: bool
     ) -> None:
         """Release a thread's turn slot; messages that arrived after the last drain go with it.
+        For a process that keeps no record; with one, `_let_go` does this.
 
         A stopped thread's leftover queue is dropped (admissions finished);
         otherwise the callers' own cleanup stands. The stop is read before the
@@ -4484,6 +5568,26 @@ class DaimonBot(commands.Bot):
     def _thread_queue(self) -> ThreadQueue[int, discord.Message]:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
 
+    @staticmethod
+    def _compose_turns(queued: list[discord.Message]) -> list[list[discord.Message]]:
+        """One turn for each person, and for each button press and plain "yes" on its own."""
+        groups: list[list[discord.Message]] = []
+        for author_messages in group_by_author(
+            queued, lambda m: m.author.id, separate=lambda m: isinstance(m, ButtonMessage)
+        ):
+            pending: list[discord.Message] = []
+            for queued_message in author_messages:
+                if is_affirmative(queued_message.content):
+                    if pending:
+                        groups.append(pending)
+                        pending = []
+                    groups.append([queued_message])
+                else:
+                    pending.append(queued_message)
+            if pending:
+                groups.append(pending)
+        return groups
+
     async def _drain_pending_mentions(
         self, thread_id: int, guild_id: str, tenant_id: uuid.UUID
     ) -> None:
@@ -4491,22 +5595,7 @@ class DaimonBot(commands.Bot):
 
         def compose(queued: list[discord.Message]) -> list[list[discord.Message]]:
             draining.update((id(message), message) for message in queued)
-            groups: list[list[discord.Message]] = []
-            for author_messages in group_by_author(
-                queued, lambda m: m.author.id, separate=lambda m: isinstance(m, ButtonMessage)
-            ):
-                pending: list[discord.Message] = []
-                for queued_message in author_messages:
-                    if is_affirmative(queued_message.content):
-                        if pending:
-                            groups.append(pending)
-                            pending = []
-                        groups.append([queued_message])
-                    else:
-                        pending.append(queued_message)
-                if pending:
-                    groups.append(pending)
-            return groups
+            return DaimonBot._compose_turns(queued)
 
         async def run(messages: list[discord.Message]) -> None:
             # The turn before this one is over; this group's turn registers its own Stop.
@@ -4557,6 +5646,8 @@ class DaimonBot(commands.Bot):
         query_messages: tuple[discord.Message, ...] = (),
         unprompted: bool = False,
         live_typed_mention: bool = False,
+        hand: HandOver | None = None,
+        in_thread: discord.Thread | None = None,
     ) -> None:
         """Orchestrate thread creation/lookup, session lifecycle, and turn execution.
 
@@ -4579,10 +5670,18 @@ class DaimonBot(commands.Bot):
 
         ``unprompted`` marks a turn nobody @mentioned (organic thread
         participation) so the context tells the agent it chose to speak.
+
+        ``hand`` carries a recorded turn's messages: each way out of here ends them, hands
+        them to the card or says why it left them. ``in_thread`` is the thread such a turn
+        runs in, which is not ``message.channel`` for an opening mention that waited there.
         """
         rid = generate_request_id()
         structlog.contextvars.bind_contextvars(rid=rid)
-        surface = _TurnFailureSurface()
+        surface = _TurnFailureSurface(thread=in_thread)
+        # Given on only when set: whoever stands in for `_orchestrate` need not know them.
+        recorded: _RecordedTurn = {}
+        if hand is not None:
+            recorded = {"hand": hand, "in_thread": in_thread}
         working = "👀"
         try:
             # Before admit(): resolving seeded agents/environments can take tens
@@ -4602,7 +5701,16 @@ class DaimonBot(commands.Bot):
                 unprompted=unprompted,
                 live_typed_mention=live_typed_mention,
                 failure_surface=surface,
+                **recorded,
             )
+        except MessagesLost:
+            log.info("discord.turn.messages_lost", message_id=str(message.id))
+        except NotStarted as exc:
+            log.info("discord.turn.not_started", message_id=str(message.id), queued=exc.queued)
+            if hand is not None:
+                hand.left = True
+            if exc.queued:
+                await self._show_marker(message, self._markers.get(id(message)), "⌛")
         except _ThreadOpenFailed as exc:
             # Already answered in the channel; only record it.
             log.warning(
@@ -4611,6 +5719,13 @@ class DaimonBot(commands.Bot):
             _capture_turn_error(
                 exc.__cause__ or exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id
             )
+            if hand is not None:
+                failed = notice_card(THREAD_OPEN_FAILED_NOTICE)
+                say = functools.partial(
+                    self._messages.say, message.channel, message, failed, reply=True
+                )
+                await self._messages.end(hand.keys, "failed", say)
+                hand.settle()
         except (
             DaimonError,
             _anthropic.APIError,
@@ -4619,8 +5734,8 @@ class DaimonBot(commands.Bot):
             SQLAlchemyError,
         ) as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
-                await self._render_turn_error(
-                    message, tenant_id, guild_id, rid, exc, surface=surface
+                await self._show_turn_error(
+                    message, tenant_id, guild_id, rid, exc, surface=surface, hand=hand
                 )
                 return
             log_anthropic_overload(
@@ -4635,23 +5750,36 @@ class DaimonBot(commands.Bot):
                 channel_id=str(message.channel.id),
                 causes=backend_refusal_causes(exc),
             )
-            await self._render_turn_error(message, tenant_id, guild_id, rid, exc, surface=surface)
-            if isinstance(exc, AdmissionDenied) and surface.private_offer is not None:
+            shown = await self._show_turn_error(
+                message, tenant_id, guild_id, rid, exc, surface=surface, hand=hand
+            )
+            if (
+                shown
+                and isinstance(exc, AdmissionDenied)
+                and surface.private_offer is not None
+                and self._messages.may_say()
+            ):
                 await self._offer_after_refusal(message, exc, surface)
         except Exception as exc:  # mention-turn adapter boundary
             log.exception(
                 "turn.failed.unexpected", error=str(exc), channel_id=str(message.channel.id)
             )
-            await self._render_turn_error(message, tenant_id, guild_id, rid, exc, surface=surface)
-        finally:
-            await self._retire_gone_thread(
-                tenant_id,
-                created_thread_ids[0]
-                if created_thread_ids
-                else message.channel.id
-                if isinstance(message.channel, discord.Thread)
-                else None,
+            await self._show_turn_error(
+                message, tenant_id, guild_id, rid, exc, surface=surface, hand=hand
             )
+        finally:
+            if hand is None:
+                ran_in = (
+                    created_thread_ids[0]
+                    if created_thread_ids
+                    else message.channel.id
+                    if isinstance(message.channel, discord.Thread)
+                    else None
+                )
+            else:
+                ran_in = None if hand.thread is None or hand.left else hand.thread.id
+                self._check_settled(hand, message)
+            await self._retire_gone_thread(tenant_id, ran_in)
             await self._finish_admitted_messages(
                 tenant_id,
                 admitted_message_ids or (str(message.id),),
@@ -4664,6 +5792,101 @@ class DaimonBot(commands.Bot):
             # With status reactions the turn's card has put ✅ in its place, or no turn ran.
             if not unprompted and content_override is None:
                 await self._remove_mention_reaction(message, working)
+
+    def _check_settled(self, hand: HandOver, message: discord.Message) -> None:
+        """Every way out of a turn says what became of its messages; one that did not is a
+        bug. They are let go of, and the pass tells their sender."""
+        if hand.settled or hand.lost or hand.left:
+            return
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            return  # the thread's lease ends them, or the next process
+        log.error("discord.turn.unsettled", message_id=str(message.id), stage=hand.stage)
+        hand.settle()
+
+    async def _show_turn_error(
+        self,
+        message: discord.Message,
+        tenant_id: uuid.UUID,
+        guild_id: str,
+        rid: str,
+        exc: Exception,
+        *,
+        surface: _TurnFailureSurface,
+        hand: HandOver | None,
+    ) -> bool:
+        """Show a failed turn's error, and end its messages when no card has them yet.
+
+        False when somebody else has the messages: then nothing was said, and the caller
+        adds nothing. An error after the card is up goes onto that card, which is the ending.
+        """
+        if hand is None:
+            await self._render_turn_error(message, tenant_id, guild_id, rid, exc, surface=surface)
+            return True
+        if hand.stage == "carded":
+            if not self.may_show_failure():
+                return False
+            with while_wanted(self.may_show_failure):
+                await self._render_turn_error(
+                    message, tenant_id, guild_id, rid, exc, surface=surface
+                )
+            return True
+        if self._messages.closing:
+            log.info("discord.turn.left_at_close", message_id=str(message.id), stage=hand.stage)
+            hand.settle()
+            return False
+        thread = hand.thread
+        # A failure that is itself the thread's loss counts like one a notice met.
+        if thread is not None and (stop := stop_reason_of(exc)) is not None:
+            self._thread_stops.signal(thread.id, reason=stop[0], code=stop[1], phase="failure")
+        place: discord.abc.Messageable = thread if thread is not None else message.channel
+        text = self._turn_error_text(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
+
+        async def say(kind: Literal["failed", "uncertain"] = "failed") -> bool:
+            words = UNSURE_NOTICE if kind == "uncertain" else text
+            return await self._messages.say(place, message, notice_card(words))
+
+        if hand.stage != "before":
+            work = self._messages.fail_live(hand, say)
+            hand.settle()  # the work has tokens of its own
+            await asyncio.shield(work)
+            return True
+        if thread is not None and self._thread_stops.get(thread.id) is not None:
+            ended = await self._messages.end(hand.keys, "refused", None)
+        elif isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+            ended = await self._messages.end(hand.keys, "refused", say)
+        else:
+            ended = await self._messages.end(hand.keys, "failed", say)
+        hand.settle()
+        return ended
+
+    def _turn_error_text(
+        self, exc: Exception, *, rid: str, tenant_id: uuid.UUID, guild_id: str
+    ) -> str:
+        if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+            return admission_refusal_message(exc.reason, self.runtime.settings)
+        _capture_turn_error(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
+        return render_error(exc, request_id=rid)
+
+    async def _refuse_turn(
+        self,
+        hand: HandOver | None,
+        message: discord.Message,
+        target: discord.abc.Messageable,
+        text: str | None,
+    ) -> bool:
+        """Answer a turn that admission turned away; None when nothing may be posted. False
+        when this process did not end its messages: then nothing more may be shown either."""
+        if hand is None:
+            if text is not None:
+                await target.send(view=notice_card(text))
+            return True
+        say = None
+        if text is not None:
+            say = functools.partial(self._messages.say, target, message, notice_card(text))
+        ended = await self._messages.end(hand.keys, "refused", say)
+        hand.settle()
+        return ended and self._messages.owns()
 
     async def _offer_after_refusal(
         self, message: discord.Message, exc: AdmissionDenied, surface: _TurnFailureSurface
@@ -4685,15 +5908,44 @@ class DaimonBot(commands.Bot):
 
         async def send(card: discord.ui.LayoutView) -> object:
             if isinstance(target, discord.Thread):
-                return await safe_thread_send(target, view=card, transport=transport)
+                return await safe_thread_send(
+                    target, view=card, transport=transport, before_retry=self._still_may_say
+                )
             return await transport.send(view=card)
 
-        await show_private_offer(
-            self,
-            replace(offer, thread_id=str(thread.id) if thread is not None else None),
-            send=send,
-            refused=True,
-        )
+        with self._while_may_say():
+            await show_private_offer(
+                self,
+                replace(offer, thread_id=str(thread.id) if thread is not None else None),
+                send=send,
+                refused=True,
+            )
+
+    def may_show_failure(self) -> bool:
+        """Whether a card may be turned into a failure. Whoever takes the card over shows its
+        answer if there is one: no late failure of a process that lost it may overwrite that."""
+        return self._messages.may_say()
+
+    async def _still_may_say(self) -> bool:
+        return self._messages.may_say()
+
+    @contextlib.contextmanager
+    def _while_may_say(self) -> Iterator[None]:
+        """Every send of a `DiscordPostTransport` in here asks `may_say` in the step before, and
+        every request again that discord.py repeats by itself."""
+        if self._messages.queue is None:
+            yield
+            return
+
+        async def check() -> None:
+            if not self._messages.may_say():
+                raise discord.ClientException("this process may no longer post")
+
+        with (
+            output_authorization(OutputAuthorization(check)),
+            while_wanted(self._messages.may_say),
+        ):
+            yield
 
     async def _offer_after_answer(
         self,
@@ -4718,13 +5970,16 @@ class DaimonBot(commands.Bot):
             )
 
             async def post(card: discord.ui.LayoutView) -> object:
-                return await safe_thread_send(thread, view=card, transport=transport)
+                return await safe_thread_send(
+                    thread, view=card, transport=transport, before_retry=self._still_may_say
+                )
         else:
 
             async def post(card: discord.ui.LayoutView) -> object:
                 return await send(view=card)
 
-        await show_private_offer(self, offer, send=post, refused=refused and not answered)
+        with self._while_may_say():
+            await show_private_offer(self, offer, send=post, refused=refused and not answered)
 
     async def _render_turn_error(
         self,
@@ -4757,11 +6012,7 @@ class DaimonBot(commands.Bot):
                 log.info("turn.error_not_posted", reason="thread_stopped", thread_id=thread.id)
                 return
         try:
-            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
-                error_text = admission_refusal_message(exc.reason, self.runtime.settings)
-            else:
-                _capture_turn_error(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
-                error_text = render_error(exc, request_id=rid)
+            error_text = self._turn_error_text(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
             if surface is not None and surface.end_card is not None:
                 try:
                     await surface.end_card(error_text)
@@ -4833,6 +6084,9 @@ class DaimonBot(commands.Bot):
         self, *, tenant_id: uuid.UUID, thread: discord.Thread, guild_id: str
     ) -> None:
         await self._wait_for_orphan_recovery()
+        if self._messages.queue is not None:
+            await self._dispatch_leased(tenant_id=tenant_id, thread=thread, guild_id=guild_id)
+            return
         if not claim_dispatch(
             self._processing,
             thread.id,
@@ -4853,6 +6107,26 @@ class DaimonBot(commands.Bot):
             )
         finally:
             await self._release_and_clear(thread.id, tenant_id, clear_reactions=False)
+
+    async def _dispatch_leased(
+        self, *, tenant_id: uuid.UUID, thread: discord.Thread, guild_id: str
+    ) -> None:
+        """`dispatch_continuations_in_thread` where the thread's messages have a lease."""
+        if thread.id in self._processing:
+            self._deferred_dispatch[thread.id] = (tenant_id, thread, guild_id)
+            return
+        if (lease := self._claim_thread(thread)) is None:
+            return  # the pending rows wait for the next process
+        try:
+            await dispatch_and_drain(
+                lambda: self._dispatch_continuations(
+                    tenant_id=tenant_id, thread=thread, guild_id=guild_id
+                ),
+                lambda: self._drain_lease(lease, thread, guild_id, tenant_id),
+                drain_on_error=True,
+            )
+        finally:
+            self._let_go(lease, thread)
 
     async def turn_model_marks(
         self, admission: Admission, *, tenant_id: uuid.UUID, thread_id: int | str
@@ -5413,15 +6687,17 @@ class DaimonBot(commands.Bot):
         if watch_delivery_scope(watch) != "new_thread":
             raise AdmissionDenied(reason="runs_elsewhere")
         thread = await open_report_thread(self.runtime.sessionmaker, row, client=self)
-        if thread.id in self._processing:
+        lease = None if self._messages.queue is None else self._claim_thread(thread)
+        if lease is None and (thread.id in self._processing or self._messages.queue is not None):
             # Someone is already talking in it; the report waits for that turn.
             raise SessionBusyError(
                 pending_reasons=("watch_report",),
                 retry_after=datetime.now(UTC) + timedelta(seconds=30),
             )
-        self._processing.add(thread.id)
-        self._thread_stops.claim(thread.id)
-        self._track_processing_task(thread.id)
+        if lease is None:
+            self._processing.add(thread.id)
+            self._thread_stops.claim(thread.id)
+            self._track_processing_task(thread.id)
         try:
             # The normal continuation path, in the thread this firing made.
             await self._run_continuation_turn(
@@ -5432,7 +6708,10 @@ class DaimonBot(commands.Bot):
                 guild_id=str(thread.guild.id),
             )
         finally:
-            await self._release_and_clear(thread.id, row.tenant_id, clear_reactions=False)
+            if lease is not None:
+                self._let_go(lease, thread, resume=True)
+            else:
+                await self._release_and_clear(thread.id, row.tenant_id, clear_reactions=False)
 
     def _release_thread(self, thread_id: int) -> None:
         self._processing_tasks.pop(thread_id, None)
@@ -5748,6 +7027,7 @@ class DaimonBot(commands.Bot):
                 agent_name=admission.display_name(agent.name),
                 fallback_active=lambda: transport.fallback_used,
                 thread_stopped=watch.is_stopped,
+                may_show_failure=self.may_show_failure,
                 model_id=shown_model(admission).id,
                 turn_id=turn_id,
                 markup=self.runtime.turn_deps.markup,
@@ -5782,10 +7062,11 @@ class DaimonBot(commands.Bot):
             current = lifecycle_holder[0]
             if current.ended:
                 return  # the card already became the answer or its own error
-            if current.message_ref is not None:
-                await current.end_card(text)
-            else:
-                await transport.send(view=notice_card(text))
+            with while_wanted(self.may_show_failure):
+                if current.message_ref is not None:
+                    await current.end_card(text)
+                else:
+                    await transport.send(view=notice_card(text))
             shown_on = current.message_ref
             if shown_on is not None and str(shown_on.id) != current.card_message_id:
                 return  # an earlier card still shows its Stop button; recovery retires it
@@ -5938,6 +7219,7 @@ class DaimonBot(commands.Bot):
                 agent_name=admission.display_name(agent.name),
                 fallback_active=lambda: transport.fallback_used,
                 thread_stopped=watch.is_stopped,
+                may_show_failure=self.may_show_failure,
                 model_id=shown_model(admission).id,
                 turn_id=turn_card_intent.id,
                 markup=self.runtime.turn_deps.markup,
@@ -6444,6 +7726,8 @@ class DaimonBot(commands.Bot):
         unprompted: bool = False,
         live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
+        hand: HandOver | None = None,
+        in_thread: discord.Thread | None = None,
     ) -> None:
         with observe_turn(
             self.runtime.sessionmaker,
@@ -6466,6 +7750,8 @@ class DaimonBot(commands.Bot):
                     unprompted=unprompted,
                     live_typed_mention=live_typed_mention,
                     failure_surface=failure_surface,
+                    hand=hand,
+                    in_thread=in_thread,
                 )
 
     async def _orchestrate_observed(
@@ -6483,20 +7769,17 @@ class DaimonBot(commands.Bot):
         unprompted: bool = False,
         live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
+        hand: HandOver | None = None,
+        in_thread: discord.Thread | None = None,
     ) -> None:
         author = newest_message(query_messages or (message,)).author
+        room = in_thread or message.channel
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
             tenant_id=tenant_id,
             platform="discord",
-            channel_id=str(
-                message.channel.parent_id
-                if isinstance(message.channel, discord.Thread)
-                else message.channel.id
-            ),
-            thread_id=str(message.channel.id)
-            if isinstance(message.channel, discord.Thread)
-            else None,
+            channel_id=str(room.parent_id if isinstance(room, discord.Thread) else room.id),
+            thread_id=str(room.id) if isinstance(room, discord.Thread) else None,
             caller_id=str(author.id),
             event_role_ids=event_roles(author),
             default=self.runtime.deployment_default,
@@ -6515,6 +7798,8 @@ class DaimonBot(commands.Bot):
                 unprompted=unprompted,
                 live_typed_mention=live_typed_mention,
                 failure_surface=failure_surface,
+                hand=hand,
+                in_thread=in_thread,
             )
 
     async def _opened_thread_facts(
@@ -6583,6 +7868,8 @@ class DaimonBot(commands.Bot):
         unprompted: bool = False,
         live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
+        hand: HandOver | None = None,
+        in_thread: discord.Thread | None = None,
     ) -> None:
         """Core orchestration logic extracted for clean error boundary.
 
@@ -6602,6 +7889,9 @@ class DaimonBot(commands.Bot):
         ``failure_surface``, when provided, receives the turn's thread and a way
         to end its status card, so an error raised past this point is shown
         there (see `_render_turn_error`).
+
+        ``hand`` and ``in_thread`` belong to a recorded turn (see ``_handle_mention``): the
+        turn runs in ``in_thread``, whose history it reads, whatever channel ``message`` is in.
         """
         if origins is None:
             async with contextlib.AsyncExitStack() as owned_origins:
@@ -6619,6 +7909,8 @@ class DaimonBot(commands.Bot):
                     unprompted=unprompted,
                     live_typed_mention=live_typed_mention,
                     failure_surface=failure_surface,
+                    hand=hand,
+                    in_thread=in_thread,
                 )
         surface = failure_surface if failure_surface is not None else _TurnFailureSurface()
         # Serialize every turn against the boot snapshot, including a turn
@@ -6627,13 +7919,16 @@ class DaimonBot(commands.Bot):
         await self._wait_for_orphan_recovery()
         if self.user is None:
             log.warning("orchestrate_called_before_ready")
+            if hand is not None:
+                hand.settle()  # left waiting: the pass tells their sender
             return
         # --- Thread classification (no DB lookup — respond to all mentions) ---
-        if isinstance(message.channel, discord.Thread):
-            parent_channel_id = str(message.channel.parent_id)
-            thread = message.channel
+        room = in_thread or message.channel
+        if isinstance(room, discord.Thread):
+            parent_channel_id = str(room.parent_id)
+            thread = room
         else:
-            parent_channel_id = str(message.channel.id)
+            parent_channel_id = str(room.id)
             thread = None
 
         # Queued messages are one turn, admitted as the newest one alone would be: every fact
@@ -6646,18 +7941,19 @@ class DaimonBot(commands.Bot):
         role = Role.ADMIN if is_admin else Role.USER
         # Cache-only: on_message's protection check already fetched an uncached
         # parent when a category is protected, and cached it.
-        category_id, category_unresolved = await _resolve_category(message.channel, fetch=False)
+        category_id, category_unresolved = await _resolve_category(room, fetch=False)
 
         # --- Stage one: admission (identity, config cascade, missing-config
         # bail, MA resolve/retrieve, balance gate, cap gate) -- admit(). ---
         async def show_typing_while_waiting() -> None:
             # Admission waits for room facts: show activity once; a failure changes nothing.
             try:
-                async with message.channel.typing():
+                async with room.typing():
                     pass
             except Exception as exc:
                 log.debug("discord.facts_wait_typing_failed", error=str(exc))
 
+        self._check_may_start()
         try:
             request_roles = event_roles(author)
             admission = await admit(
@@ -6689,7 +7985,7 @@ class DaimonBot(commands.Bot):
             if unprompted:
                 return  # nobody asked; a notice per quiet burst would spam the thread
             target = thread or message.channel
-            await target.send(view=notice_card(NOT_SET_UP_NOTICE))
+            await self._refuse_turn(hand, message, target, NOT_SET_UP_NOTICE)
             return
         except MAResolverMissError as err:
             log.warning(
@@ -6701,7 +7997,7 @@ class DaimonBot(commands.Bot):
             if unprompted:
                 return
             target = thread or message.channel
-            await target.send(view=notice_card(SETUP_OUT_OF_DATE_NOTICE))
+            await self._refuse_turn(hand, message, target, SETUP_OUT_OF_DATE_NOTICE)
             return
         except AdmissionDenied as err:
             if unprompted:
@@ -6725,7 +8021,8 @@ class DaimonBot(commands.Bot):
                     channel_id=parent_channel_id,
                     user_id=str(message.author.id),
                 )
-                await self._signal_protected_channel(message)
+                if await self._refuse_turn(hand, message, target, None):
+                    await self._signal_protected_channel(message)
             elif err.reason in ("invoker_not_allowed", "membership_unavailable"):
                 log.info(
                     f"turn.skipped.{err.reason}",
@@ -6784,19 +8081,20 @@ class DaimonBot(commands.Bot):
                     ref=short_ref(bound_request_id()),
                 )
             if err.reason != "writers_none":
-                await target.send(
-                    view=notice_card(
-                        admission_refusal_message(
-                            err.reason,
-                            self.runtime.settings,
-                            cause=err.cause,
-                            provider=err.provider,
-                            # A provider refusal is the one an admin looks up.
-                            request_id=bound_request_id()
-                            if err.reason == "backend_unsupported"
-                            else None,
-                        )
-                    )
+                await self._refuse_turn(
+                    hand,
+                    message,
+                    target,
+                    admission_refusal_message(
+                        err.reason,
+                        self.runtime.settings,
+                        cause=err.cause,
+                        provider=err.provider,
+                        # A provider refusal is the one an admin looks up.
+                        request_id=bound_request_id()
+                        if err.reason == "backend_unsupported"
+                        else None,
+                    ),
                 )
             return
         is_admin = admission.is_admin
@@ -6826,9 +8124,14 @@ class DaimonBot(commands.Bot):
         )
         is_thread_mention = thread is not None
         if thread is None:
+            # `_open_thread` runs in a task of its own, which ends long before the turn.
+            turn_task = asyncio.current_task()
 
             def _answer_in(opened: discord.Thread) -> discord.Thread:
                 # Not recorded as an `auto_thread` post: it is not our thread to tidy.
+                if hand is not None:
+                    self._take_opened(opened, message, hand, turn_task)
+                    return opened
                 self._processing.add(opened.id)
                 self._thread_stops.claim(opened.id)
                 self._track_processing_task(opened.id)
@@ -6853,6 +8156,9 @@ class DaimonBot(commands.Bot):
                         isinstance(existing, discord.Thread)
                         and existing.parent_id == message.channel.id
                     ):
+                        if hand is not None:
+                            self._take_opened(existing, message, hand, turn_task)
+                            return existing
                         self._processing.add(existing.id)
                         self._thread_stops.claim(existing.id)
                         if created_thread_ids is not None:
@@ -6909,6 +8215,7 @@ class DaimonBot(commands.Bot):
                                     settings=self.runtime.settings,
                                 )
                             )
+                            self._check_may_start()
                             thread_name = await generate_thread_name(
                                 fallback=thread_name,
                                 message_text=opening_text,
@@ -6927,19 +8234,36 @@ class DaimonBot(commands.Bot):
                                 openai_project=self.runtime.turn_deps.openai_project,
                                 selfhosted=selfhosted,
                             )
-                    opened = await message.create_thread(
-                        name=thread_name,
-                        auto_archive_duration=archive_after,
-                    )
+                    self._check_may_start()
+                    with while_wanted(lambda: not self._messages.may_not_start()):
+                        opened = await message.create_thread(
+                            name=thread_name,
+                            auto_archive_duration=archive_after,
+                        )
+                except NotStarted:
+                    raise
+                except NoLongerWanted as exc:
+                    raise NotStarted(queued=False) from exc
                 except Exception as exc:
                     # Another bot may have threaded this message first; answer there.
                     opened = await self._thread_started_from(message)
                     if opened is None:
                         # Only a failure before the thread exists is "couldn't open".
-                        await _explain_thread_open_failure(message)
+                        if hand is None:  # a recorded message is ended first, then told
+                            await _explain_thread_open_failure(message)
                         raise _ThreadOpenFailed(str(exc)) from exc
                     log.info("discord.thread_reused_foreign", thread_id=opened.id)
                     return _answer_in(opened)
+                if hand is not None:
+                    try:
+                        self._take_opened(opened, message, hand, turn_task)
+                    except NotStarted:
+                        # Daimon's own thread all the same. A failed note changes nothing now.
+                        with contextlib.suppress(Exception):
+                            await recorder.opened_thread(opened)
+                        raise
+                    await recorder.opened_thread(opened)
+                    return opened
                 # No await between creation and registration: follow-ups must queue
                 # behind this turn. The channel branch owns the eventual cleanup.
                 self._processing.add(opened.id)
@@ -6958,6 +8282,9 @@ class DaimonBot(commands.Bot):
                 after_s=discord_settings.thread_open_notice_after_s,
                 acknowledged=not unprompted,
             )
+            # The reply is bound to the task that runs the turn: here, not in the opener's.
+            if hand is not None and hand.lease is not None and not hand.lease.start_turn():
+                raise NotStarted(queued=False)
 
         surface.thread = thread
         self._processing.set_responder(thread.id, admission.config.agent_name or agent.name)
@@ -7048,6 +8375,7 @@ class DaimonBot(commands.Bot):
                 agent_name=admission.display_name(agent.name),
                 fallback_active=lambda: transport.fallback_used,
                 thread_stopped=watch.is_stopped,
+                may_show_failure=self.may_show_failure,
                 model_id=shown_model(admission).id,
                 turn_id=turn_id,
                 markup=self.runtime.turn_deps.markup,
@@ -7065,12 +8393,15 @@ class DaimonBot(commands.Bot):
             self.runtime.sessionmaker,
             tenant_id=tenant_id,
             thread_id=str(thread.id),
-            message_ids=admitted_message_ids or (str(message.id),),
             channel_id=parent_channel_id,
             make_lifecycle=_make_lifecycle,
             owner_key=self.runtime.owner_key,
+            **self._recorded_on_card(
+                thread.id, admitted_message_ids or (str(message.id),), hand=hand
+            ),
         )
-        self._committed_message_ids.update(admitted_message_ids or (str(message.id),))
+        if self._messages.queue is None:
+            self._committed_message_ids.update(admitted_message_ids or (str(message.id),))
         self._track_live_turn_card(turn_card_intent.id)
         turn_send = recorder.sender(
             thread, turn_card_intent_id=turn_card_intent.id, transport=transport
@@ -7088,12 +8419,13 @@ class DaimonBot(commands.Bot):
                 # The card already became the answer or its own error card:
                 # never overwrite it. The caller posts the error under it.
                 raise RuntimeError("turn card already ended")
-            if current.message_ref is not None:
-                # No replacement post: retiring the intent below is only right
-                # when the card itself now shows the error.
-                await current.end_card(text)
-            else:
-                await turn_send(view=notice_card(text))
+            with while_wanted(self.may_show_failure):
+                if current.message_ref is not None:
+                    # No replacement post: retiring the intent below is only right
+                    # when the card itself now shows the error.
+                    await current.end_card(text)
+                else:
+                    await turn_send(view=notice_card(text))
             shown_on = current.message_ref
             if shown_on is not None and str(shown_on.id) != current.card_message_id:
                 # An earlier edit replaced the card; the original may still show
@@ -7110,6 +8442,14 @@ class DaimonBot(commands.Bot):
                 log.warning("turn.error_card_retire_failed", error_type=type(exc).__name__)
 
         surface.end_card = _end_card_with_error
+
+        async def _show_ending(card: discord.ui.LayoutView) -> None:
+            """End the card of a turn that did not run."""
+            with while_wanted(self.may_show_failure):
+                if lifecycle.message_ref is not None:
+                    await lifecycle.edit_card(**card_edit(card))
+                else:
+                    await turn_send(view=card)
 
         # Over a cap the turn waits here, behind its ordinary card, with the
         # same ⌛ a mention queued behind its thread's turn gets (a drained
@@ -7152,10 +8492,7 @@ class DaimonBot(commands.Bot):
                 "queue_full": TENANT_CAP_NOTICE,
             }[slot]
             ended_card = notice_card(ended, title="Stopped." if slot == "cancelled" else None)
-            if lifecycle.message_ref is not None:
-                await lifecycle.edit_card(**card_edit(ended_card))
-            else:
-                await turn_send(view=ended_card)
+            await _show_ending(ended_card)
             await retire_terminal_turn_card(
                 self.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
@@ -7339,10 +8676,7 @@ class DaimonBot(commands.Bot):
                 controls=controls,
                 timeout=None,
             )
-            if lifecycle.message_ref is not None:
-                await lifecycle.edit_card(**card_edit(handoff_card))
-            else:
-                await turn_send(view=handoff_card)
+            await _show_ending(handoff_card)
             await retire_terminal_turn_card(
                 self.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
@@ -7355,10 +8689,7 @@ class DaimonBot(commands.Bot):
             # against a configuration nobody asked for, so no turn to render
             # here either; the copy says what was preserved and asks for a retry.
             failure_card = notice_card(render_preparation_failed(agent.name))
-            if lifecycle.message_ref is not None:
-                await lifecycle.edit_card(**card_edit(failure_card))
-            else:
-                await turn_send(view=failure_card)
+            await _show_ending(failure_card)
             await retire_terminal_turn_card(
                 self.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
@@ -7381,10 +8712,7 @@ class DaimonBot(commands.Bot):
                 if access_changed(busy.pending_reasons)
                 else render_current_work_must_finish(agent.name, handoff=True)
             )
-            if lifecycle.message_ref is not None:
-                await lifecycle.edit_card(**card_edit(busy_card))
-            else:
-                await turn_send(view=busy_card)
+            await _show_ending(busy_card)
             await retire_terminal_turn_card(
                 self.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
@@ -7489,7 +8817,7 @@ class DaimonBot(commands.Bot):
                 self.runtime.sessionmaker, self.runtime.anthropic, tenant_id
             )
 
-            if isinstance(message.channel, discord.Thread):
+            if isinstance(room, discord.Thread):
                 if prepared.reused and prepared.watermark is not None:
                     user_message, _ = await build_delta_xml(
                         thread,
@@ -7560,9 +8888,7 @@ class DaimonBot(commands.Bot):
             attachment_prefix, image_blocks = await prepare_attachments(attachments)
             forward_messages = query_messages or (message,)
             # A forward from a sealed channel stays out of every turn but that channel's own.
-            sealed_sources = await self._sealed_forward_sources(
-                forward_messages, message, tenant_id
-            )
+            sealed_sources = await self._sealed_forward_sources(forward_messages, room, tenant_id)
 
             def _prefix_with_forwards(*, omit_oversized_image_urls: bool) -> str:
                 # A forwarded message's content is untrusted text the person could see.
@@ -7671,6 +8997,7 @@ class DaimonBot(commands.Bot):
                     agent_name=admission.display_name(agent.name),
                     fallback_active=lambda: transport.fallback_used,
                     thread_stopped=watch.is_stopped,
+                    may_show_failure=self.may_show_failure,
                     model_id=shown_model(admission).id,
                     turn_id=turn_card_intent.id,
                     markup=self.runtime.turn_deps.markup,

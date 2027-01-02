@@ -38,10 +38,14 @@ actions until `Dispatch` has run.
 set -eu
 : "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to the path of tla2tools.jar}"
 cd formal/turn_queue
-run() { java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 1 -metadir "${TMPDIR:-/tmp}/daimon-turn-queue-tlc/$1" -config "$1.cfg" TurnQueue.tla; }
+run() {
+    cfg=$1
+    shift
+    java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 1 "$@" -metadir "${TMPDIR:-/tmp}/daimon-turn-queue-tlc/$cfg" -config "$cfg.cfg" TurnQueue.tla
+}
 for c in TurnQueueSafe TurnQueueThreeTenants TurnQueueFull TurnQueueProgress FollowUpsReadmit CapChangeFixed CapChangeRaised; do run $c; done
 for c in TurnQueueFullWitness LeakOnFailure GlobalFifoStarves GrantThenPop DispatchGrantsLate FollowUpKeepsSlot FollowUpReusesTicket CapChangeStaleFollowUp; do run $c || test $? -eq 12; done
-run LeakStallsQueue || test $? -eq 13
+run LeakStallsQueue -lncheck final || test $? -eq 13
 ```
 
 `formal/check.sh` runs them all against the verdicts and state counts pinned
@@ -90,8 +94,8 @@ bind; `TurnQueueFullWitness` shows refusal is reachable there. The follow-up
 configs use a global cap of 1, where keeping a slot across follow-ups shows
 most clearly. The progress config uses three turns from the busy tenant and
 no max wait to keep liveness checking fast. `TurnQueueThreeTenants` checks
-round-robin with three tenants. `LeakStallsQueue` has one tenant, so TLC
-explores every state before its liveness check and the count is stable.
+round-robin with three tenants. `LeakStallsQueue` has one tenant and uses
+`-lncheck final` so TLC explores all 823 states before checking liveness.
 
 ## Results
 

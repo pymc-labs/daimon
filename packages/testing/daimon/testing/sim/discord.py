@@ -16,7 +16,8 @@ HOST = "discord.com"
 
 
 class DiscordAPI(StrictFake):
-    """One guild that `owner` owns: everyone asked about is a member with no roles.
+    """One guild that `owner` owns: everyone asked about is a member, with the roles
+    `member_roles` names for them, unless they have `left`.
 
     The listing routes the room-fact reader uses (`discord_rest`) answer from
     `channels`, `threads` and `members` (user id to whether it is a bot); the owner is
@@ -28,6 +29,8 @@ class DiscordAPI(StrictFake):
         self.channels: list[dict[str, Any]] = []
         self.threads: Callable[[], list[dict[str, Any]]] = lambda: []
         self.members: dict[str, bool] = {}
+        self.member_roles: dict[str, list[str]] = {}
+        self.left: set[str] = set()
         #: Discord cannot answer a member lookup (a server error).
         self.down = False
         base = f"/api/v10/guilds/{self.guild}"
@@ -52,8 +55,9 @@ class DiscordAPI(StrictFake):
         return httpx.Response(200, json=body)
 
     def _guild(self) -> dict[str, Any]:
-        everyone = {"id": self.guild, "permissions": "0"}
-        return {"id": self.guild, "owner_id": self.owner, "roles": [everyone]}
+        held = {role for roles in self.member_roles.values() for role in roles}
+        roles = [{"id": role, "permissions": "0"} for role in (self.guild, *sorted(held))]
+        return {"id": self.guild, "owner_id": self.owner, "roles": roles}
 
     def _channel(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         """The bot's own read of one channel or thread, as `bot_access_wait` makes it."""
@@ -70,15 +74,21 @@ class DiscordAPI(StrictFake):
     def _member(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         if self.down:
             return httpx.Response(503, json={"message": "Service unavailable", "code": 0})
-        return self._json({"user": {"id": match[1]}, "roles": []})
+        if match[1] in self.left:
+            return httpx.Response(404, json={"message": "Unknown Member", "code": 10007})
+        roles = self.member_roles.get(match[1], [])
+        return self._json({"user": {"id": match[1]}, "roles": roles})
 
     def _members(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
         listed = {self.owner: False, **self.members}
         after = int(request.url.params.get("after", "0"))
         limit = int(request.url.params.get("limit", "1"))
         ids = sorted(int(user_id) for user_id in listed if int(user_id) > after)[:limit]
-        no_roles: list[str] = []
         page: list[dict[str, object]] = [
-            {"user": {"id": str(i), "bot": listed[str(i)]}, "roles": no_roles} for i in ids
+            {
+                "user": {"id": str(i), "bot": listed[str(i)]},
+                "roles": self.member_roles.get(str(i), []),
+            }
+            for i in ids
         ]
         return self._json(page)

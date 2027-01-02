@@ -32,6 +32,10 @@ daimon.adapters.mcp.contained_access._agent_kept_elsewhere
 daimon.core.signed_server_access.caller_refusal
 daimon.core.signed_server_access.list_refusal
 daimon.adapters.mcp.connector_relay.run_credential
+daimon.core.contained_run.prove_checked
+daimon.core.private_job.is_private_surface
+daimon.core.routine_approval.note_private_tools
+daimon.core.stores.execution_grants.record_tools_digest
 daimon.adapters.mcp.contained_access.decide_contained
 daimon.adapters.mcp.contained_access.decision_claims
 daimon.adapters.mcp.contained_access.admitted_identity

@@ -321,6 +321,9 @@ _REFUSALS: dict[AdmissionDenialReason, _Copy] = {
         "Couldn't set up GPT for this {scope} yet.",
         "Try again shortly.",
     ),
+    "private_job_unconfirmed": _Copy(
+        "Daimon could not confirm this private job's run.", "Run it again."
+    ),
     "provider_price_unavailable": _Copy(
         "Daimon can't price {model} right now, so it won't run it.",
         "Use another model, or try again later.",

@@ -443,38 +443,60 @@ __all__ = [
     "WorkflowCardControl",
     "card_editor",
     "card_text",
+    "listens_for",
     "press_card",
     "web_at",
     "workflows_panel",
 ]
 
 
-async def claim_mention(
-    runtime: DiscordRuntime, message: discord.Message, fetch_channel: ChannelFetcher
-) -> bool:
-    """Start the workflow a tag of Daimon triggers here; True when it did (no turn follows)."""
+def _mention(message: discord.Message) -> Mention | None:
+    """A tag of Daimon as a workflow sees it; None for one no workflow listens to."""
     channel = message.channel
     guild = message.guild
     if guild is None or message.author.bot:
-        return False
+        return None
     thread = channel if isinstance(channel, discord.Thread) else None
+    return Mention(
+        tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(guild.id)),
+        platform="discord",
+        author=str(message.author.id),
+        message_id=str(message.id),
+        text=strip_mentions(message.content),
+        channel_id=str(thread.parent_id if thread else channel.id),
+        thread_id=str(thread.id) if thread else None,
+        files=tuple(a.filename for a in message.attachments),
+        link=message.jump_url,
+        thread_link=thread.jump_url if thread else None,
+    )
+
+
+async def listens_for(runtime: DiscordRuntime, message: discord.Message) -> bool:
+    """Whether a workflow listens for this tag of Daimon, whoever wrote it. Starts nothing."""
+    mention = _mention(message)
+    return mention is not None and await mentions.listens_for(
+        runtime.sessionmaker, runtime.settings, mention, datetime.now(UTC)
+    )
+
+
+async def claim_mention(
+    runtime: DiscordRuntime,
+    message: discord.Message,
+    fetch_channel: ChannelFetcher,
+    *,
+    may_start: Callable[[], bool] = lambda: True,
+) -> bool:
+    """Start the workflow a tag of Daimon triggers here; True when it did (no turn follows).
+    `may_start`: see `mentions.claim_mention`."""
+    if (mention := _mention(message)) is None:
+        return False
     claimed = await mentions.claim_mention(
         runtime.sessionmaker,
         runtime.settings,
-        Mention(
-            tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(guild.id)),
-            platform="discord",
-            author=str(message.author.id),
-            message_id=str(message.id),
-            text=strip_mentions(message.content),
-            channel_id=str(thread.parent_id if thread else channel.id),
-            thread_id=str(thread.id) if thread else None,
-            files=tuple(a.filename for a in message.attachments),
-            link=message.jump_url,
-            thread_link=thread.jump_url if thread else None,
-        ),
+        mention,
         web_at(runtime, fetch_channel),
         datetime.now(UTC),
+        may_start=may_start,
     )
     if claimed is None:
         return False

@@ -25,7 +25,7 @@ from daimon.core.mcp_identity import routine_revision
 from daimon.core.private_job import tools_digest
 from daimon.core.stores import routine_approvals
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.execution_grants import read_routine_execution
+from daimon.core.stores.execution_grants import read_routine_execution, record_tools_digest
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ROUTINE_APPROVABLE_TOOLS, ToolCall
@@ -125,6 +125,24 @@ async def _private_run(
     )
 
 
+async def note_private_tools(
+    session: AsyncSession,
+    settings: Settings | None,
+    *,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    execution_id: uuid.UUID,
+) -> bool:
+    """Write the proof `private_run` asks for; False when the fire ended or took another list
+    before, so a change of the list ends the fire's sends and never rewrites its proof.
+
+    The only writer. The check that compared the run's tools with the private list calls it,
+    and commits before anything is sent, whichever provider runs the job."""
+    return await record_tools_digest(
+        session, tenant_id, routine_id, execution_id, tools_digest(settings)
+    )
+
+
 async def proven_private_run(
     session: AsyncSession, settings: Settings, credential: SessionCredential
 ) -> bool:
@@ -185,6 +203,7 @@ def approval_for(
 __all__ = [
     "ApprovalCheck",
     "approval_for",
+    "note_private_tools",
     "private_run",
     "private_run_authority",
     "proven_private_run",

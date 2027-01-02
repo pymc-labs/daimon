@@ -28,6 +28,7 @@ from daimon.core.agent_ownership import (
     agent_records_in_transaction,
     names_used_after_archive,
     own_agent_names,
+    remove_archived_agent_rules,
 )
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.authz import Action, AgentRef, Subject, authorize
@@ -39,7 +40,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_compat import archive_agent
-from daimon.core.permissions import SEALED_REFUSAL, without_agent_rules
+from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
 from daimon.core.space_agents import refuse_archive_of_a_spaces_agent
 from daimon.core.stores.access_policy import (
@@ -47,7 +48,6 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive_retrying,
-    set_access_policy,
 )
 from daimon.core.stores.mcp_tokens import revoke_agent_tokens
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
@@ -233,9 +233,7 @@ async def archive_channel_copy(
             before=active,
         )
         remaining = tuple(alias for alias in names if alias not in used)
-        updated = without_agent_rules(policy, remaining)
-        if updated != policy:
-            await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+        await remove_archived_agent_rules(session, tenant_id=tenant_id, names=remaining)
         used_avatars = {normalize_agent_name(alias) for alias in used}
         for each in remaining:
             await clear_agent_references(

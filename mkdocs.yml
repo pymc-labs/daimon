@@ -27,6 +27,7 @@ nav:
       - Allowed workspaces: allowed-workspaces.md
       - Compute sessions: compute.md
   - Connect:
+      - Discord restarts: discord-restarts.md
       - Slack: slack.md
       - Recover Slack messages: slack-restarts.md
       - Microsoft Teams: teams.md

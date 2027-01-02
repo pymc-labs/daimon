@@ -7,6 +7,7 @@ import uuid
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from daimon.core.admin_authority import Absence, AdminAuthority, AuthorityCache, resolve_authority
 from daimon.core.approval_admin import approval_admin
 from daimon.core.config import (
     AnthropicSettings,
@@ -18,7 +19,10 @@ from daimon.core.config import (
 )
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
+from daimon.testing.sim.network import ProviderNetwork
+from daimon.testing.sim.slack import SlackAPI
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -151,6 +155,83 @@ async def test_slack_does_not_trust_foreign_or_deleted_admins(
             http_client=http,
         )
     assert subject.is_admin is (signal in ("admin", "owner"))
+
+
+@pytest.mark.parametrize(
+    ("said", "absence"),
+    [
+        ({}, None),
+        ({"deleted": True}, "not_a_member"),
+        ({"team_id": "T2"}, "not_a_member"),
+        ({"is_stranger": True}, "not_a_member"),
+        ({"error": "user_not_found"}, "not_a_member"),
+        ({"is_bot": True}, "not_a_member"),
+        ({"error": "ratelimited"}, "unknown"),
+    ],
+)
+async def test_slack_says_who_is_no_member_and_no_answer_stays_unknown(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    said: dict[str, object],
+    absence: Absence | None,
+) -> None:
+    key = Fernet.generate_key()
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id="T1")
+        await upsert_slack_bot_token(
+            session, team_id="T1", encrypted_token=Fernet(key).encrypt(b"bot-token")
+        )
+    slack = SlackAPI(team="T1")
+    slack.people["U1"] = said
+    with ProviderNetwork({slack.host: slack}).installed():
+        found = await resolve_authority(
+            db_session_factory,
+            settings(crypto=CryptoSettings(keys=(SecretStr(key.decode()),))),
+            tenant_id=tenant.id,
+            platform_user_id="U1",
+        )
+    assert found == AdminAuthority(absence=absence)
+
+
+@pytest.mark.parametrize("why", ["no Slack token", "no Discord bot", "archived"])
+async def test_a_platform_that_cannot_be_asked_leaves_a_person_unknown(
+    db_session_factory: async_sessionmaker[AsyncSession], why: str
+) -> None:
+    platform = "discord" if why == "no Discord bot" else "slack"
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform=platform, workspace_id="1")
+    if why == "archived":
+        await set_provision_status(db_session_factory, tenant_id=tenant.id, archive=True)
+    found = await resolve_authority(
+        db_session_factory, settings(), tenant_id=tenant.id, platform_user_id="1"
+    )
+    assert found == AdminAuthority(absence="unknown")
+
+
+async def test_slack_is_asked_as_soon_as_its_token_is_back(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """That it could not be asked is no answer, so it is not kept like one."""
+    key = Fernet.generate_key()
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id="T1")
+    slack, cache = SlackAPI(team="T1"), AuthorityCache()
+
+    async def asked() -> AdminAuthority:
+        return await resolve_authority(
+            db_session_factory,
+            settings(crypto=CryptoSettings(keys=(SecretStr(key.decode()),))),
+            tenant_id=tenant.id,
+            platform_user_id="U1",
+            cache=cache,
+        )
+
+    with ProviderNetwork({slack.host: slack}).installed():
+        assert await asked() == AdminAuthority(absence="unknown")
+        async with db_session_factory.begin() as session:
+            await upsert_slack_bot_token(
+                session, team_id="T1", encrypted_token=Fernet(key).encrypt(b"bot-token")
+            )
+        assert await asked() == AdminAuthority()
 
 
 @pytest.mark.parametrize("signal", ["owner", "member", "error"])

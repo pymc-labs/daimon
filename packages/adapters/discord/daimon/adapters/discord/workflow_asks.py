@@ -40,7 +40,7 @@ import discord
 if TYPE_CHECKING:
     from daimon.adapters.discord.runtime import DiscordRuntime
 
-__all__ = ["AskButton", "ask_view", "claim_message", "post_words", "settled_words"]
+__all__ = ["AskButton", "ask_view", "awaits", "claim_message", "post_words", "settled_words"]
 
 log = structlog.get_logger(__name__)
 LIMITS = PLATFORM_LIMITS["discord"]
@@ -314,20 +314,36 @@ async def _claim(
     reply_to: int | None,
     files: answers.Ingest | None,
 ) -> answers.Claimed | None:
-    in_thread = isinstance(message.channel, discord.Thread)
     return await answers.claim_reply(
-        runtime.sessionmaker,
-        runtime.settings,
-        answers.Reply(
-            platform="discord",
-            tenant_ids=tenant_ids,
-            author=str(message.author.id),
-            message_id=str(message.id),
-            text=strip_mentions(message.content),
-            thread_id=str(message.channel.id) if in_thread else None,
-            reply_to=None if reply_to is None else str(reply_to),
-            files=files,
-        ),
+        runtime.sessionmaker, runtime.settings, _reply(message, tenant_ids, reply_to, files)
+    )
+
+
+def _reply(
+    message: discord.Message,
+    tenant_ids: tuple[UUID, ...],
+    reply_to: int | None,
+    files: answers.Ingest | None,
+) -> answers.Reply:
+    in_thread = isinstance(message.channel, discord.Thread)
+    return answers.Reply(
+        platform="discord",
+        tenant_ids=tenant_ids,
+        author=str(message.author.id),
+        message_id=str(message.id),
+        text=strip_mentions(message.content),
+        thread_id=str(message.channel.id) if in_thread else None,
+        reply_to=None if reply_to is None else str(reply_to),
+        files=files,
+    )
+
+
+async def awaits(runtime: DiscordRuntime, message: discord.Message, tenant_id: UUID) -> bool:
+    """Whether an open ask waits where a server's `message` was written. Decides nothing."""
+    reference = message.reference
+    reply_to = None if reference is None else reference.message_id
+    return await answers.awaits_reply(
+        runtime.sessionmaker, _reply(message, (tenant_id,), reply_to, None)
     )
 
 

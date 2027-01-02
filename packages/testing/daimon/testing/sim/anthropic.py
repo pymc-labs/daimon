@@ -192,18 +192,21 @@ class AnthropicAPI(StrictFake):
         return response
 
     def _echo(self, agent: Json) -> Json:
-        """Fill the defaults the API adds to a stored agent: skill versions, tool policies."""
+        """Fill the defaults the API adds to a stored agent: skill versions, tool policies.
+
+        A toolset comes back with its list of settings and the resolved default, as the
+        API answered in `packages/mux/tests/fixtures/anthropic_retrieved_builtin_tools.json`."""
         for skill in cast("list[Json]", agent.get("skills") or []):
             if skill.get("version") in (None, "latest"):
                 known = self.skills.get(skill["skill_id"], {})
                 skill["version"] = known.get("latest_version", "1")
         for tool in cast("list[Json]", agent.get("tools") or []):
-            if "default_config" not in tool and "configs" not in tool:
+            if tool["type"] not in ("agent_toolset_20260401", "mcp_toolset"):
                 continue
             default: Json = tool.setdefault("default_config", {})
             default.setdefault("enabled", True)
             default.setdefault("permission_policy", {"type": "always_allow"})
-            for config in cast("list[Json]", tool.get("configs") or []):
+            for config in cast("list[Json]", tool.setdefault("configs", [])):
                 config.setdefault("enabled", default["enabled"])
                 config.setdefault("permission_policy", default["permission_policy"])
         return agent

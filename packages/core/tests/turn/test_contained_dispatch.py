@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +24,7 @@ import pytest
 from daimon.core._models import (
     Account,
     ContainedSession,
+    ExecutionGrant,
     GeminiRecord,
     McpToken,
     PlatformPrincipal,
@@ -31,20 +32,27 @@ from daimon.core._models import (
     Tenant,
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.config import Settings
 from daimon.core.contained_run import (
     ContainedGrant,
     KindRules,
     RunIdentity,
     authority,
+    prove_checked,
 )
 from daimon.core.execution_grant import current_execution, current_routine_start_private
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.membership import Membership
-from daimon.core.routine_approval import revision_now
+from daimon.core.routine_approval import private_run, revision_now
 from daimon.core.session_mutation import session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import contained_sessions
+from daimon.core.stores.execution_grants import (
+    read_routine_execution,
+    record_tools_digest,
+    retire_routine_execution,
+)
 from daimon.core.stores.gemini_runtime_state import delete_records_for_account
 from daimon.core.stores.mux_state import PostgresStateStore, get_binding, put_binding
 from daimon.core.stores.routines import get_routine
@@ -85,6 +93,7 @@ from structlog.typing import EventDict
 
 from ..conftest import wait_for_pg_blocker
 from ..test_contained_run import WATCH_SESSION, watch_run
+from ..test_private_job import attached_settings
 
 SECRET = b"s" * 32
 OWN, RECORDS = "https://mcp.invalid/mcp", "https://mcp.invalid/mcp/connectors/case-records"
@@ -96,6 +105,12 @@ STAND_IN = {
     "description": "No tools are available. Never call this; answer directly.",
     "parameters": {"type": "object", "properties": {}},
 }
+_RECORDS: dict[str, Any] = {
+    "servers": (("case-records", RECORDS),),
+    "connector_reads": (("case-records", frozenset({"read"})),),
+    "definition_urls": (("case-records", "https://records.example.test/mcp"),),
+}
+"""A server the run dials itself, which only a kind other than a private job may have."""
 PRIVATE_JOB = KindRules(dispatched=True)
 ONE_REQUEST = KindRules(continued=False, dispatched=True)
 
@@ -111,6 +126,9 @@ class Rig:
     transport: Callable[[ContainedDispatch], SDKTransport]
     owner_gate: SharedGate
     edge: Edge
+    settings: Settings | None = field(default_factory=bare_settings)
+    arrived: Callable[[], Awaitable[None]] | None = None
+    """Runs when a request reaches the provider, before it answers."""
 
     @property
     def posts(self) -> list[tuple[str, dict[str, Any]]]:
@@ -130,7 +148,7 @@ class Rig:
         """A new check object, as another worker would build for this run."""
         return made(
             self.sessions,
-            bare_settings(),
+            self.settings,
             rules=rules,
             hold=ContainedHold(self.run, VerifiedGrant(grant or self.grant), listed),
             secret=SECRET,
@@ -173,6 +191,8 @@ class Rig:
 
     def body(self, token: str | None = None) -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {token or self.token}"}
+        servers = [("daimon_mcp", OWN, sorted(self.grant.daimon_tools, reverse=True))]
+        servers += [("case_records", url, ["read"]) for _, url in self.grant.servers]
         return {
             "agent": "antigravity-preview-09-2026",
             "agent_config": {"type": "antigravity", "model": FLASH_PRIMARY},
@@ -181,20 +201,20 @@ class Rig:
             "tools": [
                 {
                     "type": "mcp_server",
-                    "name": "daimon_mcp",
-                    "url": OWN,
-                    "allowed_tools": [{"mode": "auto", "tools": ["now", "convert"]}],
+                    "name": name,
+                    "url": url,
+                    "allowed_tools": [{"mode": "auto", "tools": tools}],
                     "headers": dict(headers),
-                },
-                {
-                    "type": "mcp_server",
-                    "name": "case_records",
-                    "url": RECORDS,
-                    "allowed_tools": [{"mode": "auto", "tools": ["read"]}],
-                    "headers": dict(headers),
-                },
+                }
+                for name, url, tools in servers
             ],
         }
+
+    async def given(self, grant: ContainedGrant) -> Rig:
+        """This run with another grant, and a credential signed for exactly that one."""
+        async with self.sessions.begin() as db:
+            token = await _credential(db, self.run, self.routine, grant)
+        return replace(self, grant=grant, token=token)
 
     async def send(
         self,
@@ -243,6 +263,49 @@ class Rig:
         async with self.sessions.begin() as db:
             await set_routine_private(db, self.routine, private=False)
 
+    async def proven(self) -> bool:
+        """Whether a call with this run's credential would read as its owner now."""
+        async with self.sessions() as db:
+            live = await get_routine(db, self.routine, tenant_id=self.run.tenant_id)
+            assert live is not None
+            return await private_run(db, self.settings, live, self.run.id, started_private=True)
+
+    async def digest(self) -> str | None:
+        async with self.sessions() as db:
+            fire = await read_routine_execution(db, self.run.tenant_id, self.routine, self.run.id)
+        assert fire is not None
+        return fire.tools_digest
+
+
+async def _credential(
+    db: AsyncSession, run: RunIdentity, routine: uuid.UUID | None, grant: ContainedGrant
+) -> str:
+    """The credential of a contained run, signed for `grant`: a private job's names its fire."""
+    fire = None if routine is None else (routine, run.id)
+    held = current_execution.set(fire)
+    private = current_routine_start_private.set(None if fire is None else True)
+    try:
+        return await mint_agent_mcp_token(
+            db,
+            account_id=run.account_id,
+            tenant_id=run.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=run.tenant_id, ma_agent_id=run.agent_id),
+            label="turn",
+            secret=SECRET,
+            now=datetime.now(UTC),
+            ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True,
+            surface="provider_turn",
+            platform=run.platform,
+            channel_id=run.channel_id,
+            routine_fire=fire,
+            contained_grant=grant,
+            contained_id=run.id,
+        )
+    finally:
+        current_routine_start_private.reset(private)
+        current_execution.reset(held)
+
 
 @asynccontextmanager
 async def _rig(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[Rig]:
@@ -279,61 +342,48 @@ async def _rig(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[Rig]
             tenant.platform,
         )
         grant = ContainedGrant(
-            "private_job",
-            frozenset({"now", "convert"}),
-            frozenset(),
-            (),
-            (("case-records", RECORDS),),
-            (("case-records", frozenset({"read"})),),
-            "agent_one",
-            OWN,
-            (("case-records", "https://records.example.test/mcp"),),
+            "private_job", frozenset({"now", "convert"}), frozenset(), (), (), (), "agent_one", OWN
         )
-        tokens: list[str] = []
-        for execution in executions:
-            held = current_execution.set((routine.id, execution))
-            private = current_routine_start_private.set(True)
-            try:
-                tokens.append(
-                    await mint_agent_mcp_token(
-                        db,
-                        account_id=account.id,
-                        tenant_id=tenant.id,
-                        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_one"),
-                        label="turn",
-                        secret=SECRET,
-                        now=now,
-                        ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
-                        chat_execution=True,
-                        surface="provider_turn",
-                        platform=tenant.platform,
-                        channel_id="dm:private",
-                        routine_fire=(routine.id, execution),
-                        contained_grant=grant,
-                        contained_id=execution,
-                    )
-                )
-            finally:
-                current_routine_start_private.reset(private)
-                current_execution.reset(held)
+        tokens = [
+            await _credential(db, replace(run, id=execution), routine.id, grant)
+            for execution in executions
+        ]
+
+    async with _provider(sessions, run, routine.id, grant, tokens) as made:
+        yield made
+
+
+@asynccontextmanager
+async def _provider(
+    sessions: async_sessionmaker[AsyncSession],
+    run: RunIdentity,
+    routine: uuid.UUID,
+    grant: ContainedGrant,
+    tokens: list[str],
+) -> AsyncIterator[Rig]:
+    """The SDK on a fake HTTP edge, for one stored run."""
+
+    async def handle(call: httpx.Request) -> httpx.Response:
+        if made.arrived is not None:
+            await made.arrived()
+        return await edge.handle(call)
 
     edge = Edge()
     edge.environment = {"id": "e-1", "environment_key": "key-1"}
-    with build_gemini_client(
-        transport=httpx.MockTransport(edge.handle), api_key="offline"
-    ) as client:
+    with build_gemini_client(transport=httpx.MockTransport(handle), api_key="offline") as client:
         async with client.aio:
-            yield Rig(
+            made = Rig(
                 sessions,
                 run,
-                routine.id,
+                routine,
                 grant,
                 tokens[0],
-                tokens[1],
+                tokens[-1],
                 lambda check: SDKTransport(client, dispatch_check=check),
                 _gate_of(sessions, run, _Members(("71",))),
                 edge,
             )
+            yield made
 
 
 @pytest.fixture
@@ -373,8 +423,42 @@ async def test_a_request_is_noted_with_the_tools_its_run_was_listed(
     await rig.send(check, rig.body())
     async with rig.sessions() as db:
         (row,) = await contained_sessions.of_run(db, rig.run)
-    assert row.surface == [("case_records", ["read"]), ("daimon_mcp", noted)]
+    assert row.surface == [("daimon_mcp", noted)]
     assert len(rig.posts) == 1
+
+
+async def test_a_request_is_noted_with_each_server_its_kind_may_dial(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A private job dials only ours. A watch report may dial both, and is not sent yet
+    (`KindRules.dispatched`): this check sends it, as the watch's own change will."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+
+    class Opened(ContainedDispatch):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._rules = PRIVATE_JOB
+
+    grant = ContainedGrant(
+        "watch_report",
+        frozenset({"now", "convert"}),
+        frozenset(),
+        (),
+        agent_id="agent_bound",
+        own_url=OWN,
+        **_RECORDS,
+    )
+    async with db_session_factory.begin() as db:
+        run = await watch_run(db, "dm")
+        token = await _credential(db, run, None, grant)
+    async with _provider(db_session_factory, run, uuid.uuid4(), grant, [token]) as rig:
+        check = rig.check(made=Opened)
+        await rig.start(check, WATCH_SESSION)
+        await rig.send(check, rig.body(), replace(FACTS, session_id=WATCH_SESSION))
+        assert len(rig.posts) == 1
+    async with db_session_factory() as db:
+        (row,) = await contained_sessions.of_run(db, run)
+    assert row.surface == [("case_records", ["read"]), ("daimon_mcp", ["convert", "now"])]
 
 
 async def test_a_request_whose_tools_were_never_listed_is_refused(rig: Rig) -> None:
@@ -405,7 +489,7 @@ async def test_what_a_request_rests_on_is_committed_before_it_is_posted(
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", early)
     await workers.send(check, workers.body())
-    surface = [("case_records", ["read"]), ("daimon_mcp", ["convert", "now"])]
+    surface = [("daimon_mcp", ["convert", "now"])]
     assert seen == [("first", surface, False, workers.grant.to_record())]
 
 
@@ -461,6 +545,7 @@ ALTERED: dict[str, tuple[Callable[[dict[str, Any]], object], str]] = {
 
 @pytest.mark.parametrize("case", list(ALTERED))
 async def test_any_other_request_is_refused(rig: Rig, case: str) -> None:
+    rig = await rig.given(replace(rig.grant, **_RECORDS))
     check, body = rig.check(), rig.body()
     change, reason = ALTERED[case]
     change(body)
@@ -957,7 +1042,7 @@ async def test_no_request_is_sent_after_the_run_lost_its_authority(rig: Rig) -> 
     assert rig.posts == []
 
 
-type Held = Literal["run", "slot", "successor"]
+type Held = Literal["run", "slot", "successor", "record"]
 
 
 async def _refused_while_waiting(
@@ -967,8 +1052,8 @@ async def _refused_while_waiting(
     gate: SharedGate | None = None,
 ) -> ContainmentRefused:
     """Send while another worker holds one of the rows the request needs: the run's first
-    session, its conversation's slot, or the session it goes on in. `meanwhile` runs before
-    the other worker lets go."""
+    session, its conversation's slot, the session it goes on in, or the fire's record, which
+    its proof is written to. `meanwhile` runs before the other worker lets go."""
     check, facts = workers.check(), FACTS
     await workers.start(check)
     if held == "successor":
@@ -981,6 +1066,7 @@ async def _refused_while_waiting(
         "successor": select(ContainedSession.session_id).where(
             ContainedSession.session_id == "second"
         ),
+        "record": select(ExecutionGrant.id).where(ExecutionGrant.id == workers.run.id),
     }[held]
     async with workers.sessions() as holder:
         blocker = (await holder.scalars(text("SELECT pg_backend_pid()"))).one()
@@ -1000,10 +1086,11 @@ async def _refused_while_waiting(
         await sending
     assert workers.posts == []
     await _not_noted(workers)
+    assert await workers.digest() is None
     return refused.value
 
 
-@pytest.mark.parametrize("held", ["run", "slot", "successor"])
+@pytest.mark.parametrize("held", ["run", "slot", "successor", "record"])
 async def test_a_run_that_loses_its_authority_while_its_request_waits_sends_nothing(
     workers: Rig, held: Held
 ) -> None:
@@ -1070,7 +1157,7 @@ async def test_the_owners_gate_is_asked_whatever_the_turn_installed(
     assert rig.posts == []
 
 
-@pytest.mark.parametrize("held", ["run", "slot", "successor"])
+@pytest.mark.parametrize("held", ["run", "slot", "successor", "record"])
 @pytest.mark.parametrize("change", ["owner-loses-role", "agent-needs-another-role"])
 async def test_an_owner_who_may_no_longer_use_the_agent_while_the_request_waits_sends_nothing(
     workers: Rig, change: str, held: Held
@@ -1201,6 +1288,94 @@ async def test_a_conversation_moves_only_after_the_request_that_is_being_decided
     assert [row.session_id for row in rows if row.request_posted_at is not None] == ["first"]
     assert bound is not None
     assert bound.native_refs == {"session": "second"}
+
+
+async def test_a_fire_that_ends_while_its_proof_waits_is_not_proven(workers: Rig) -> None:
+    """On Claude nothing looks at the clock again between this write and the send."""
+    fire = (workers.run.tenant_id, workers.routine, workers.run.id)
+    ends = datetime.now(UTC) + timedelta(milliseconds=400)
+    async with workers.sessions.begin() as db:
+        await db.execute(
+            update(ExecutionGrant)
+            .where(ExecutionGrant.id == workers.run.id)
+            .values(expires_at=ends)
+        )
+
+    async def prove() -> bool:
+        async with workers.sessions.begin() as db:
+            return await record_tools_digest(db, *fire, "the list")
+
+    async with workers.sessions.begin() as holder:
+        blocker = (await holder.scalars(text("SELECT pg_backend_pid()"))).one()
+        await holder.execute(
+            select(ExecutionGrant.id).where(ExecutionGrant.id == workers.run.id).with_for_update()
+        )
+        proving = asyncio.create_task(prove())
+        await wait_for_pg_blocker(
+            workers.sessions, blocker=blocker, work=proving, boundary="the proof waits"
+        )
+        while datetime.now(UTC) < ends:
+            await asyncio.sleep(0.01)  # sleep-ok: the store asks the wall clock whether it ended
+    async with hang_limit("the proof"):
+        assert await proving is False
+    assert await workers.digest() is None
+
+
+async def test_a_fire_ends_only_after_the_request_that_is_being_decided(workers: Rig) -> None:
+    check = workers.check()
+    await workers.start(check)
+    ending: list[asyncio.Task[None]] = []
+    asks = 0
+
+    async def end() -> None:
+        async with workers.sessions.begin() as db:
+            await retire_routine_execution(
+                db, workers.run.tenant_id, workers.routine, workers.run.id
+            )
+
+    async def ended_meanwhile(db: AsyncSession | None) -> None:
+        nonlocal asks
+        asks += 1
+        if asks == 2:
+            assert db is not None
+            blocker = (await db.scalars(text("SELECT pg_backend_pid()"))).one()
+            ending.append(asyncio.create_task(end()))
+            await wait_for_pg_blocker(
+                workers.sessions,
+                blocker=blocker,
+                work=ending[0],
+                boundary="the end of the fire waits for the request",
+            )
+
+    await workers.send(check, workers.body(), gate=SharedGate(ended_meanwhile))
+    async with hang_limit("the end of the fire"):
+        await ending[0]
+    assert len(workers.posts) == 1
+    assert await workers.proven() is False
+
+
+async def test_a_request_that_waits_for_the_end_of_its_fire_sends_nothing(workers: Rig) -> None:
+    """The other way round: the fire's record is taken first."""
+    check = workers.check()
+    await workers.start(check)
+    async with workers.sessions() as holder:
+        blocker = (await holder.scalars(text("SELECT pg_backend_pid()"))).one()
+        await retire_routine_execution(
+            holder, workers.run.tenant_id, workers.routine, workers.run.id
+        )
+        sending = asyncio.create_task(workers.send(check, workers.body()))
+        await wait_for_pg_blocker(
+            workers.sessions,
+            blocker=blocker,
+            work=sending,
+            boundary="the request waits for the end of the fire",
+        )
+        await holder.commit()
+    with pytest.raises(ContainmentRefused) as refused:
+        await sending
+    assert refused.value.reason == "private_job: the run's authority ended"
+    assert workers.posts == []
+    await _not_noted(workers)
 
 
 @pytest.mark.parametrize("change", ["cleared", "narrowed", "verified-again", "listed-again"])
@@ -1425,6 +1600,8 @@ def test_what_can_change_is_checked_in_one_place_with_the_row_held() -> None:
         "self._sessionmaker.begin",
         "contained_sessions.hold",
         "contained_sessions.is_current",
+        # What a request proves waits for a record, so it is written before the answers.
+        "prove_checked",
         "contained_sessions.get",
         "self._gates",
         "authority",
@@ -1453,7 +1630,10 @@ def test_what_can_change_is_checked_in_one_place_with_the_row_held() -> None:
     }
     assert handed == {(name, "db") for name in live if name != "unattended_gate.get"}
     (held,) = [node for node in ast.walk(methods["request"]) if isinstance(node, ast.AsyncWith)]
-    assert ast.unparse(held.items[0].context_expr) == "self._deciding(facts, sending=True)"
+    assert (
+        ast.unparse(held.items[0].context_expr)
+        == "self._deciding(facts, sending=True, proves=held.grant)"
+    )
     assert asks(held, "contained_sessions.note_request", "log.info") == [
         "contained_sessions.note_request",
         "log.info",
@@ -1516,3 +1696,201 @@ async def test_a_kind_without_continuation_sends_once(rig: Rig, first: str, seco
     with pytest.raises(ContainmentRefused, match="private_job: the run already sent its request"):
         await rig.send(check, rig.body(), facts)
     assert len(rig.posts) == 1
+
+
+async def test_a_checked_request_proves_its_run(workers: Rig) -> None:
+    """On connections of its own, so what the provider's side reads is committed."""
+    check, on_arrival = workers.check(), list[bool]()
+
+    async def arrived() -> None:
+        on_arrival.append(await workers.proven())
+
+    workers.arrived = arrived
+    await workers.start(check)
+    with dispatching(FACTS):
+        await workers.transport(check).create_environment(OFFLINE)
+    assert await workers.proven() is False
+    await workers.send(check, workers.body())
+    assert [name for name, _ in workers.posts] == ["environments", "interactions"]
+    assert on_arrival == [False, True]
+
+
+@pytest.mark.parametrize("case", ["wrong-tools", "authority-ended", "fire-gone"])
+async def test_a_refused_request_proves_nothing(workers: Rig, case: str) -> None:
+    check, body = workers.check(), workers.body()
+    await workers.start(check)
+    reason = "the run's authority ended"
+    if case == "wrong-tools":
+        body["tools"][0]["allowed_tools"][0]["tools"].append("read_thread")
+        reason = "tools"
+    elif case == "authority-ended":
+        await workers.withdraw()
+    else:
+        async with workers.sessions.begin() as db:
+            await retire_routine_execution(
+                db, workers.run.tenant_id, workers.routine, workers.run.id
+            )
+    with pytest.raises(ContainmentRefused) as refused:
+        await workers.send(check, body)
+    assert refused.value.reason == f"private_job: {reason}"
+    assert workers.posts == []
+    if case != "fire-gone":
+        assert await workers.digest() is None
+    assert await workers.proven() is False
+
+
+async def test_a_rejected_post_ends_the_run(workers: Rig) -> None:
+    """The provider took no request, so nobody holds the credential the proof is for: the
+    failure reaches the turn, and once the fire is retired the proof is gone with it."""
+    check = workers.check()
+    await workers.start(check)
+    with pytest.raises(ProviderError):
+        await workers.send(check, workers.body(), status=400)
+    assert len(workers.posts) == 1
+    assert await workers.proven() is True
+    async with workers.sessions.begin() as db:
+        await retire_routine_execution(db, workers.run.tenant_id, workers.routine, workers.run.id)
+    assert await workers.proven() is False
+
+
+WIDER: dict[str, dict[str, Any]] = {
+    "tool-outside-the-list": {"daimon_tools": frozenset({"now", "create_routine"})},
+    "built-in-outside-the-list": {"builtins": frozenset({"bash"})},
+    "server-dialled-directly": _RECORDS,
+    "server-nobody-attached": {
+        "daimon_tools": frozenset({"now", "use_tool"}),
+        "connector_reads": (("case-records", frozenset({"read"})),),
+        "definition_urls": (("case-records", "https://records.example.test/mcp"),),
+        "connection_servers": ("case-records",),
+    },
+}
+
+
+@pytest.mark.parametrize("case", list(WIDER))
+async def test_a_private_run_with_more_than_the_private_list_sends_nothing(
+    workers: Rig, case: str
+) -> None:
+    """Each request is exactly what its signed grant allows; the grant itself is too wide."""
+    wide = await workers.given(replace(workers.grant, **WIDER[case]))
+    check = wide.check()
+    await workers.start(check)
+    with pytest.raises(ContainmentRefused) as refused:
+        await wide.send(check, wide.body())
+    assert refused.value.reason == "private_job: the run could not be proven"
+    assert wide.posts == []
+    assert await wide.digest() is None
+
+
+async def test_a_private_run_may_reach_an_attached_server_through_use_tool(workers: Rig) -> None:
+    attached = await replace(workers, settings=attached_settings()).given(
+        replace(
+            workers.grant,
+            daimon_tools=frozenset({"use_tool"}),
+            connector_reads=(("records", frozenset({"summary"})),),
+            definition_urls=(("records", "https://receiver.example/mcp"),),
+            connection_servers=("records",),
+        )
+    )
+    check = attached.check()
+    await workers.start(check)
+    await attached.send(check, attached.body())
+    assert [body["tools"][0]["allowed_tools"] for _, body in attached.posts] == [
+        [{"mode": "auto", "tools": ["use_tool"]}]
+    ]
+    assert await attached.proven() is True
+
+
+@pytest.mark.parametrize("next_send", ["continuation", "replacement", "another-worker"])
+@pytest.mark.parametrize("changed", [False, True], ids=["same-list", "changed-list"])
+async def test_a_fire_keeps_the_list_its_first_request_proved(
+    workers: Rig, next_send: str, changed: bool
+) -> None:
+    """An operator attaches a server while the job runs: what it may use is no longer what its
+    first request was held to, so no later session of the fire can prove itself again."""
+    check = workers.check()
+    await workers.start(check)
+    await workers.send(check, workers.body())
+    first = await workers.digest()
+    assert first is not None
+    later = replace(workers, settings=attached_settings()) if changed else workers
+    facts, body = FACTS, workers.body()
+    if next_send == "continuation":
+        # The same conversation goes on in a worker that has the settings of now.
+        facts = replace(FACTS, previous_interaction_id="i-1")
+        body["previous_interaction_id"] = "i-1"
+    check = later.check()
+    if next_send == "replacement":
+        with check.replacing("first"):
+            await later.start(check, "second")
+        facts = replace(FACTS, session_id="second")
+    if changed:
+        with pytest.raises(ContainmentRefused) as refused:
+            await later.send(check, body, facts)
+        assert refused.value.reason == "private_job: the run could not be proven"
+    else:
+        await later.send(check, body, facts)
+    assert len(workers.posts) == (1 if changed else 2)
+    assert await workers.digest() == first
+    assert await later.proven() is not changed
+
+
+async def test_a_watch_run_proves_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is asked for no proof, and a private fire that even has the run's own id stays
+    unproven."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    grant = ContainedGrant(
+        "watch_report",
+        frozenset({"now", "convert"}),
+        frozenset(),
+        (),
+        agent_id="agent_bound",
+        own_url=OWN,
+        **_RECORDS,
+    )
+    async with db_session_factory.begin() as db:
+        run = await watch_run(db, "dm")
+        routine = await new_routine(
+            db, run.tenant_id, agent_id="agent_bound", created_by_user_id="42",
+            destination_kind="dm",
+        )  # fmt: skip
+        await set_routine_private(db, routine.id)
+        private = await get_routine(db, routine.id, tenant_id=run.tenant_id)
+        assert private is not None
+        await new_routine_execution(
+            db, tenant_id=run.tenant_id, routine_id=routine.id,
+            revision=await revision_now(db, private),
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            execution_id=run.id,
+        )  # fmt: skip
+        assert await prove_checked(db, bare_settings(), run, grant)
+    async with db_session_factory() as db:
+        kept = await read_routine_execution(db, run.tenant_id, routine.id, run.id)
+    assert kept is not None and kept.tools_digest is None
+
+
+def test_the_private_proof_has_one_writer_and_one_reader() -> None:
+    """A second writer could prove a list nobody checked; a second comparison could answer
+    the same question another way. The store compares only to keep the first list."""
+    root = Path(contained_dispatch.__file__).parents[4]
+    writes: list[str] = []
+    compares: list[str] = []
+    for path in sorted(root.glob("**/daimon/**/*.py")):
+        if "tests" in path.relative_to(root).parts or path.is_relative_to(root / "testing"):
+            continue
+        source = path.read_text()
+        if "tools_digest" not in source:
+            continue
+        for function in ast.walk(ast.parse(source)):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in ast.walk(function):
+                if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(
+                    "record_tools_digest"
+                ):
+                    writes.append(f"{path.stem}.{function.name}")
+                if isinstance(node, ast.Compare) and "tools_digest" in ast.unparse(node):
+                    compares.append(f"{path.stem}.{function.name}")
+    assert writes == ["routine_approval.note_private_tools"]
+    assert compares == ["routine_approval._private_run", "execution_grants.record_tools_digest"]

@@ -107,12 +107,12 @@ Each refusal carries a reason that the adapter words in its platform's nouns.
 
 ### Concurrency limits
 
-Each adapter process limits simultaneous chat turns per tenant, and Discord
-also has an optional process-wide limit. A turn over a limit joins an
-in-memory queue after its progress card is posted. Tenants are served
-round-robin, and a restart drops the queue. Routine and MCP turns are exempt.
-A mention queued behind a turn older than three minutes gets one short notice
-that it runs next.
+Each adapter process limits simultaneous chat turns per tenant; Discord can
+limit the whole process. A turn over a limit posts its card and joins an
+in-memory queue. Tenants are served round-robin, and a restart drops the queue.
+Routine and MCP turns are exempt. A mention behind a turn older than three
+minutes gets one notice that it runs next.
+[Discord restarts](discord-restarts.md) covers thread follow-ups.
 
 `daimon tenants turn-cap PLATFORM WORKSPACE_ID N` overrides a tenant's limit;
 `default` clears it. See

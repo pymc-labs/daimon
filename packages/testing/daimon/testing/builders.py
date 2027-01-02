@@ -67,8 +67,9 @@ async def new_routine_execution(
     expires_at: datetime,
     revision: str | None,
     tools_digest: str | None = None,
+    execution_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    execution_id = uuid.uuid4()
+    execution_id = execution_id or uuid.uuid4()
     session.add(
         ExecutionGrant(
             tenant_id=tenant_id,
@@ -102,6 +103,21 @@ async def update_routine_execution(
         update(ExecutionGrant)
         .where(ExecutionGrant.tenant_id == tenant_id, ExecutionGrant.id == execution_id)
         .values(expires_at=expires_at, routine_revision=revision)
+    )
+
+
+async def set_routine_execution_tools_digest(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    execution_id: uuid.UUID,
+    tools_digest: str,
+) -> None:
+    """Set the stored digest to simulate a different tool list in the test fixture."""
+    await session.execute(
+        update(ExecutionGrant)
+        .where(ExecutionGrant.tenant_id == tenant_id, ExecutionGrant.id == execution_id)
+        .values(tools_digest=tools_digest)
     )
 
 

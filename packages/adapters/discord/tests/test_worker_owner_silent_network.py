@@ -255,7 +255,11 @@ async def test_a_clean_stop_cut_off_from_its_database_ends_in_time(
         assert process.path.held.is_set()
         await process.nothing_is_left()
         assert not process.lost.is_set()
-        assert await process.ask(_SEEN, key=process.key), "a successor waits out the grace"
+        seen = await process.ask(_SEEN, key=process.key)
+        if statement == "unlock":
+            assert seen is None, "recorded before the unlock: nobody waits out the grace"
+        else:
+            assert seen, "a successor waits out the grace"
 
 
 async def test_a_clean_stop_lets_a_running_heartbeat_finish(

@@ -24,6 +24,7 @@ _GATED = {
     ("discord", "bot", "_replay_missed_messages"),
     ("discord", "bot", "_remember_served_channels"),
     ("discord", "bot", "_list_served_guilds"),
+    ("discord", "bot", "_may_send"),
     ("teams", "app", "catch_up_graph_messages"),
     ("teams", "app", "handle_graph_message"),
     ("teams", "app", "_reclaim"),
@@ -41,6 +42,9 @@ _NEED_NOT_CHECK = {
     ("discord", "bot", "_archive_when_idle"): (
         "hands back a mention that already passed the way-in gate"
     ),
+    ("discord", "bot", "_resumer"): "the same, where messages are recorded",
+    ("discord", "bot", "resume"): "the same, where messages are recorded",
+    ("discord", "bot", "admit_again"): "the same, where messages are recorded",
     ("discord", "bot", "dispatch"): "the way-in gate itself",
     ("teams", "app", "_reclaim_rows"): "called by `_reclaim`, after its check",
     ("teams", "app", "_recover"): "its replay entry points (_reclaim, catch-up) check",

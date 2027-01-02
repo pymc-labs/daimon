@@ -383,6 +383,18 @@ async def test_a_failed_release_reaches_the_caller(failure: type[BaseException])
     bot.close.assert_awaited_once()
 
 
+async def test_an_error_while_serving_ends_the_intake_before_anything_waits() -> None:
+    events: list[str] = []
+    bot = _started_bot(events)
+    bot.start = AsyncMock(side_effect=RuntimeError("the gateway broke"))
+    bot.is_closed = MagicMock(return_value=True)
+    bot.stop_intake = MagicMock(side_effect=lambda: events.append("intake"))
+    bot.close = AsyncMock(side_effect=lambda: events.append("close"))
+    with pytest.raises(RuntimeError, match="the gateway broke"):
+        await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+    assert events == ["acquire_begin", "acquired", "intake", "close", "release"]
+
+
 async def test_bot_does_not_start_before_the_lease_is_held() -> None:
     events: list[str] = []
     gate, entered = asyncio.Event(), asyncio.Event()
@@ -614,6 +626,52 @@ async def test_own_unreleased_row_is_retaken_at_once(
             await session.commit()
         await asyncio.wait_for(lease.acquire(asyncio.Event()), timeout=2)
         assert lease.held
+
+
+async def test_a_take_whose_answer_was_lost_does_not_hold_the_next_process_up(
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row names a process that lives but is not connected: two would wait for ever."""
+    next_poll, _ = lease_poll
+    next_beat = controlled_waits(monkeypatch, runtime_module)
+    execute, commit = AsyncConnection.execute, AsyncConnection.commit
+    took: list[AsyncConnection] = []
+
+    async def watch(self: AsyncConnection, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "INSERT INTO discord_gateway_lease" in str(statement) and not took:
+            took.append(self)
+        return await execute(self, statement, *args, **kwargs)
+
+    async def lose_one_answer(self: AsyncConnection) -> None:
+        await commit(self)
+        if took == [self]:
+            took.append(self)
+            raise ConnectionResetError("the commit landed, its answer did not")
+
+    monkeypatch.setattr(AsyncConnection, "execute", watch)
+    monkeypatch.setattr(AsyncConnection, "commit", lose_one_answer)
+    async with _process(db_nullpool_engine, lock_key, probe_interval_s=0) as (first, first_lost):
+        first_beat = await next_beat(0)
+        async with _standby(first) as first_wait:
+            first_poll = await next_poll()
+            assert not first.held
+            assert (await _row(db_nullpool_engine)) == (first.owner_key, None)
+            await _kill_owner_backend(db_nullpool_engine, first.owner_key)
+            async with _process(db_nullpool_engine, lock_key, probe_interval_s=0) as (second, _):
+                await next_beat(0)
+                async with _standby(second) as second_wait:
+                    second_poll = await next_poll()
+                    assert await _lock_granted(db_nullpool_engine, lock_key)
+                    first_beat.set()
+                    await next_beat(0)  # the first process is back, and alive
+                    first_poll.set()
+                    await next_poll()
+                    second_poll.set()
+                    async with hang_limit("the second process to connect"):
+                        await second_wait
+                    assert second.held and not first.held and not first_wait.done()
+                    assert not first_lost.is_set()
+                    assert (await _row(db_nullpool_engine)) == (second.owner_key, None)
 
 
 async def test_leaving_the_runtime_without_release_frees_the_successor_at_once(
