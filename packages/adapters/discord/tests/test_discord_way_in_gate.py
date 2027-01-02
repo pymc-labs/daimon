@@ -10,6 +10,7 @@ import asyncio
 import uuid
 from dataclasses import replace
 from decimal import Decimal
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -364,21 +365,27 @@ def _says_hello(bot: DaimonBot) -> None:
 
 
 async def _handled(bot: DaimonBot) -> None:
-    async with hang_limit("the gate and the handlers"):
+    """What was received is done with, and so is what it left to write in the background: a
+    write that outlives the test loses its connection halfway. Each has its own connection, so
+    these tests take `committing_sessionmaker`."""
+    async with hang_limit("the gate, the handlers and their writes"):
         await _settle(bot)
         handlers = [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.py: on_")]
         await asyncio.gather(*handlers)
+        while writes := list(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+            await asyncio.gather(*writes)
+        await bot._audience_sync.settle()  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("then", ["nothing", "loses a role", "leaves"])
 @pytest.mark.parametrize("gated", [True, False])
 async def test_what_discord_sent_after_a_message_is_not_undone_by_it(
-    db_session_factory: async_sessionmaker[AsyncSession], gated: bool, then: str
+    committing_sessionmaker: async_sessionmaker[AsyncSession], gated: bool, then: str
 ) -> None:
     """Both events are read from the socket before anything the first one starts can run. With
     a list that does not name the server, the message also waits for the server's row."""
-    await _world(db_session_factory)
-    bot = _bot(db_session_factory, (str(_LISTED),) if gated else None)
+    await _world(committing_sessionmaker)
+    bot = _bot(committing_sessionmaker, (str(_LISTED),) if gated else None)
     await _load_cogs(bot)
     _guild(bot)
     now = Membership(is_member=then != "leaves")
@@ -409,11 +416,11 @@ async def test_what_discord_sent_after_a_message_is_not_undone_by_it(
     "then", ["leaves", "a role changes", "a role goes", "a new owner", "an outage", "the bot goes"]
 )
 async def test_what_ends_a_membership_counts_before_the_gate_answers(
-    db_session_factory: async_sessionmaker[AsyncSession], then: str
+    committing_sessionmaker: async_sessionmaker[AsyncSession], then: str
 ) -> None:
     """The gate then cannot read the server's row, so no handler ever hears of either event."""
-    await _world(db_session_factory)
-    bot = _bot(db_session_factory, (str(_LISTED),))
+    await _world(committing_sessionmaker)
+    bot = _bot(committing_sessionmaker, (str(_LISTED),))
     await _load_cogs(bot)
     _guild(bot)
     now = Membership(is_member=then != "leaves")
@@ -422,6 +429,8 @@ async def test_what_ends_a_membership_counts_before_the_gate_answers(
     bot._audience_sync = MagicMock(spec=AudienceSync)  # pyright: ignore[reportPrivateUsage]
     sessions = MagicMock(side_effect=ConnectionError("the database is away"))
     bot.runtime = replace(bot.runtime, sessionmaker=sessions)
+    at_once = partial(bot._invalidate_admission, pause=AsyncMock())  # pyright: ignore[reportPrivateUsage]
+    bot._invalidate_admission = at_once  # pyright: ignore[reportPrivateUsage]
     _says_hello(bot)
     if then == "leaves":
         _receive(bot, "GUILD_MEMBER_REMOVE", user=_user())
@@ -441,11 +450,11 @@ async def test_what_ends_a_membership_counts_before_the_gate_answers(
 
 @pytest.mark.parametrize("event", ["disconnect", "connect"])
 async def test_nobody_is_believed_from_before_a_gap_in_what_discord_sent(
-    db_session_factory: async_sessionmaker[AsyncSession], event: str
+    committing_sessionmaker: async_sessionmaker[AsyncSession], event: str
 ) -> None:
     """While the connection is down, or after it began afresh, a lost role is never heard of. A
     lookup that was under way began before the gap, too."""
-    bot = _bot(db_session_factory, None)
+    bot = _bot(committing_sessionmaker, None)
     await _load_cogs(bot)
     asking, answer = asyncio.Event(), asyncio.Event()
 
@@ -472,12 +481,12 @@ async def test_nobody_is_believed_from_before_a_gap_in_what_discord_sent(
 
 @pytest.mark.parametrize("then", ["resumed", "connect"])
 async def test_what_discord_sends_late_is_not_taken_for_now(
-    db_session_factory: async_sessionmaker[AsyncSession], then: str
+    committing_sessionmaker: async_sessionmaker[AsyncSession], then: str
 ) -> None:
     """After a broken connection Discord first sends what was missed. The role was lost since:
     a lookup made before those events come knows it, and they do not undo that."""
-    await _world(db_session_factory)
-    bot = _bot(db_session_factory, None)
+    await _world(committing_sessionmaker)
+    bot = _bot(committing_sessionmaker, None)
     await _load_cogs(bot)
     _guild(bot)
     bot._audience_sync = MagicMock(spec=AudienceSync)  # pyright: ignore[reportPrivateUsage]
@@ -497,9 +506,9 @@ async def test_what_discord_sends_late_is_not_taken_for_now(
 
 
 async def test_a_message_goes_on_when_its_author_cannot_be_recorded(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bot = _bot(db_session_factory, None)
+    bot = _bot(committing_sessionmaker, None)
     await _load_cogs(bot)
     _guild(bot)
     heard = _spy_on_every_listener(bot, monkeypatch)
@@ -512,9 +521,9 @@ async def test_a_message_goes_on_when_its_author_cannot_be_recorded(
 
 
 async def test_a_message_from_outside_the_bots_lane_records_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    bot = _bot(db_session_factory, None)
+    bot = _bot(committing_sessionmaker, None)
     bot.runtime.settings.environment.name = "staging"
     bot.runtime.settings.discord.command_guild_ids = (1,)  # type: ignore[union-attr]
     await _load_cogs(bot)
