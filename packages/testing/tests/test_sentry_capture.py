@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import nullcontext
 
 import pytest
 import sentry_sdk
 from daimon.testing.sentry_capture import capture_sentry
+from sentry_sdk.integrations.asyncio import AsyncioIntegration
 
 
 @pytest.mark.parametrize("raise_on_exit", [False, True], ids=["normal", "exceptional"])
@@ -40,3 +42,13 @@ def test_capture_sentry_restores_previous_client(raise_on_exit: bool) -> None:
             "outer transport should contain the message sent after inner exit"
         )
         assert sentry_sdk.get_client() is outer_client, "outer client should be selected again"
+
+
+async def test_capture_sentry_stops_wrapping_the_loops_tasks() -> None:
+    loop = asyncio.get_running_loop()
+    before = loop.get_task_factory()
+
+    with capture_sentry(integrations=[AsyncioIntegration()]):
+        assert loop.get_task_factory() is not before, "the integration should wrap tasks"
+
+    assert loop.get_task_factory() is before

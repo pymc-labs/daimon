@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
@@ -36,12 +37,32 @@ class CapturingTransport(Transport):
 
 
 @contextmanager
+def _task_factory_kept() -> Iterator[None]:
+    """Sentry's asyncio integration wraps every task of the running loop and never stops;
+    the tests share one loop, so a later test would get its tasks wrapped too."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        yield
+        return
+    factory = loop.get_task_factory()
+    try:
+        yield
+    finally:
+        loop.set_task_factory(factory)
+
+
+@contextmanager
 def capture_sentry(*, integrations: Sequence[Integration] = ()) -> Iterator[CapturingTransport]:
     transport = CapturingTransport()
     global_scope = sentry_sdk.get_global_scope()
     previous_client = global_scope.client
 
-    with sentry_sdk.isolation_scope(), pytest.MonkeyPatch.context() as monkeypatch:
+    with (
+        _task_factory_kept(),
+        sentry_sdk.isolation_scope(),
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
         monkeypatch.setattr(sentry_sdk, "init", partial(sentry_sdk.init, transport=transport))
         try:
             init_sentry(
